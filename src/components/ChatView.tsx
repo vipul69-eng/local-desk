@@ -1,22 +1,29 @@
 import { useEffect, useMemo, useRef, useState } from "react";
-import { open } from "@tauri-apps/plugin-shell";
+import { invoke } from "@tauri-apps/api/core";
+import { listen } from "@tauri-apps/api/event";
+import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { LANGUAGE_OPTIONS } from "../hooks/useLocalAi";
 import type {
   AssistantModeId,
   AttachedFile,
   ChatThreadSummary,
   FriendlyError,
+  IndexedDocument,
   LanguageOption,
+  RagProgressPayload,
   ServerStatus,
   TimerUpdatePayload,
   UiChatMessage,
 } from "../types";
 import { ChatSidebar } from "./ChatSidebar";
 import { MarkdownMessage } from "./MarkdownMessage";
-import { invoke } from "@tauri-apps/api/core";
-import { listen } from "@tauri-apps/api/event";
-import { getCurrentWebview } from "@tauri-apps/api/webview";
-import type { IndexedDocument, RagProgressPayload } from "../types";
+
+interface PendingImage {
+  id: string;
+  name: string;
+  dataUrl: string;
+  docId?: string;
+}
 
 interface Props {
   serverStatus: ServerStatus;
@@ -33,7 +40,7 @@ interface Props {
   isStreaming: boolean;
   error: FriendlyError | null;
   timers: TimerUpdatePayload[];
-  onSend: (text: string, attachments?: AttachedFile[]) => void;
+  onSend: (text: string, attachments?: AttachedFile[], images?: string[]) => void;
   onStop: () => void;
   onNewChat: () => void;
   onSelectThread: (threadId: string) => void;
@@ -60,38 +67,58 @@ const EXAMPLE_QUERIES = [
   "Write a short riddle with the answer 'time'",
 ];
 
-const SUPPORTED_TEXT_EXTENSIONS = [
-  ".txt",
-  ".md",
-  ".csv",
-  ".json",
-  ".log",
-  ".xml",
-  ".html",
-  ".eml",
-  ".js",
-  ".ts",
-  ".tsx",
-  ".py",
-  ".rs",
-  ".yaml",
-  ".yml",
-];
-
-function formatFileSize(bytes: number): string {
-  if (bytes < 1024) return `${bytes} B`;
-  return `${(bytes / 1024).toFixed(1)} KB`;
-}
-
 function formatCountdown(secs: number): string {
   const m = Math.floor(secs / 60);
   const s = secs % 60;
   return `${m}:${s.toString().padStart(2, "0")}`;
 }
 
-/// Builds context-aware dashed follow-up pills ONLY when they match what actually happened,
-/// avoiding out-of-context chips like "3 quicker options" after adding a shopping item.
-function getContextualFollowUps(lastAssistant: UiChatMessage): Array<{ label: string; prompt: string }> {
+function isImageFile(file: File): boolean {
+  if (file.type.startsWith("image/")) return true;
+  return /\.(png|jpe?g|webp|heic|heif|tiff?|bmp)$/i.test(file.name);
+}
+
+function fileToBase64Native(file: File): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => {
+      const dataUrl = String(reader.result ?? "");
+      const commaIdx = dataUrl.indexOf(",");
+      resolve(commaIdx >= 0 ? dataUrl.slice(commaIdx + 1) : dataUrl);
+    };
+    reader.onerror = () => reject(reader.error ?? new Error("Failed reading file"));
+    reader.readAsDataURL(file);
+  });
+}
+
+async function resizeImageFileToDataUrl(file: File, maxDim = 1280): Promise<string | null> {
+  try {
+    const bitmap = await createImageBitmap(file);
+    const scale = Math.min(1, maxDim / Math.max(bitmap.width, bitmap.height));
+    const w = Math.max(1, Math.round(bitmap.width * scale));
+    const h = Math.max(1, Math.round(bitmap.height * scale));
+    const canvas = document.createElement("canvas");
+    canvas.width = w;
+    canvas.height = h;
+    const ctx = canvas.getContext("2d");
+    if (!ctx) {
+      bitmap.close();
+      return null;
+    }
+    ctx.fillStyle = "#ffffff";
+    ctx.fillRect(0, 0, w, h);
+    ctx.drawImage(bitmap, 0, 0, w, h);
+    bitmap.close();
+    return canvas.toDataURL("image/jpeg", 0.85);
+  } catch {
+    // HEIC/TIFF may not decode on HTML canvas in some WebViews; native OS OCR still runs in Rust
+    return null;
+  }
+}
+
+function getContextualFollowUps(
+  lastAssistant: UiChatMessage
+): Array<{ label: string; prompt: string }> {
   const stepsText = (lastAssistant.toolSteps ?? []).map((s) => s.label.toLowerCase()).join(" ");
   const contentLen = lastAssistant.content.trim().length;
 
@@ -171,18 +198,22 @@ export function ChatView({
   onDismissError,
 }: Props) {
   const [input, setInput] = useState("");
-  const [attachments, setAttachments] = useState<AttachedFile[]>([]);
   const [historyOpen, setHistoryOpen] = useState(false);
   const [modeMenuOpen, setModeMenuOpen] = useState(false);
   const [langMenuOpen, setLangMenuOpen] = useState(false);
   const [profileModalOpen, setProfileModalOpen] = useState(false);
   const [draftName, setDraftName] = useState(userName);
-  const [infoModal, setInfoModal] = useState<"privacy" | "terms" | "help" | null>(null);
   const [copiedId, setCopiedId] = useState<string | null>(null);
   const [showTechDetail, setShowTechDetail] = useState(false);
+
   const [indexedDocs, setIndexedDocs] = useState<IndexedDocument[]>([]);
   const [indexingStatus, setIndexingStatus] = useState<string | null>(null);
+  const [isDraggingFile, setIsDraggingFile] = useState(false);
+  const [isPreparingAttachments, setIsPreparingAttachments] = useState(false);
+  const [pendingImages, setPendingImages] = useState<PendingImage[]>([]);
 
+  const activeThreadIdRef = useRef(activeThreadId);
+  const isIngestingRef = useRef(false);
   const bottomRef = useRef<HTMLDivElement | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
@@ -190,94 +221,112 @@ export function ChatView({
   const isHome = messages.length === 0;
   const activeModeObj =
     ASSISTANT_MODES.find((m) => m.id === assistantMode) ?? ASSISTANT_MODES[0];
-  
 
+  // Sync indexed documents and reset pending image thumbnails when switching chats
   useEffect(() => {
-  invoke<IndexedDocument[]>("list_thread_documents", { threadId: activeThreadId })
-    .then(setIndexedDocs)
-    .catch(() => setIndexedDocs([]));
-}, [activeThreadId]);
+    activeThreadIdRef.current = activeThreadId;
+    setPendingImages([]);
+    setIndexingStatus(null);
+    invoke<IndexedDocument[]>("list_thread_documents", { threadId: activeThreadId })
+      .then(setIndexedDocs)
+      .catch(() => setIndexedDocs([]));
+  }, [activeThreadId]);
 
+  // Listen for live RAG/OCR progress events and native desktop drag-and-drop
   useEffect(() => {
-  const unlistenProgress = listen<RagProgressPayload>("rag-index-progress", (e) => {
-    const p = e.payload;
-    if (p.threadId !== activeThreadId) return;
-    if (p.stage === "parsing") {
-      setIndexingStatus(`Parsing ${p.fileName}...`);
-    } else if (p.stage === "embedding") {
-      setIndexingStatus(`Embedding ${p.fileName} (${p.completedChunks}/${p.totalChunks} chunks)...`);
-    } else if (p.stage === "ready") {
-      setIndexingStatus(null);
-    } else if (p.stage === "error") {
-      setIndexingStatus(p.message ?? `Failed indexing ${p.fileName}`);
-    }
-  });
+    let disposed = false;
+    let unlistenProgressFn: (() => void) | null = null;
+    let unlistenDropFn: (() => void) | null = null;
 
-  const unlistenDrop = getCurrentWebview().onDragDropEvent(async (event) => {
-    if (event.payload.type === "drop" && event.payload.paths.length > 0) {
-      try {
-        await invoke<IndexedDocument[]>("ingest_document_paths", {
-          threadId: activeThreadId,
-          paths: event.payload.paths,
-        });
-        const refreshed = await invoke<IndexedDocument[]>("list_thread_documents", {
-          threadId: activeThreadId,
-        });
-        setIndexedDocs(refreshed);
-      } catch (err) {
-        setIndexingStatus(String(err));
+    const preventBrowserFileNav = (ev: DragEvent) => {
+      ev.preventDefault();
+    };
+    window.addEventListener("dragover", preventBrowserFileNav);
+    window.addEventListener("drop", preventBrowserFileNav);
+
+    listen<RagProgressPayload>("rag-index-progress", (e) => {
+      if (disposed) return;
+      const p = e.payload;
+      if (p.threadId !== activeThreadIdRef.current) return;
+
+      if (p.stage === "parsing") {
+        setIndexingStatus(
+          p.totalChunks > 0
+            ? `Reading ${p.fileName} — page ${p.completedChunks} of ${p.totalChunks}...`
+            : `Reading ${p.fileName}...`
+        );
+      } else if (p.stage === "ocr") {
+        setIndexingStatus(
+          `Reading ${p.fileName} — page ${p.completedChunks} of ${p.totalChunks}...`
+        );
+      } else if (p.stage === "embedding") {
+        const pct =
+          p.totalChunks > 0 ? Math.round((p.completedChunks / p.totalChunks) * 100) : 0;
+        setIndexingStatus(`Getting ${p.fileName} ready... ${pct}%`);
+      } else if (p.stage === "ready") {
+        setIndexingStatus(null);
+      } else if (p.stage === "error") {
+        setIndexingStatus(`Couldn't add "${p.fileName}". Please check the file and try again.`);
       }
-    }
-  });
+    }).then((fn) => {
+      if (disposed) fn();
+      else unlistenProgressFn = fn;
+    });
 
-  return () => {
-    unlistenProgress.then((fn) => fn());
-    unlistenDrop.then((fn) => fn());
-  };
-}, [activeThreadId]);
+    getCurrentWebview()
+      .onDragDropEvent(async (event) => {
+        if (disposed) return;
+        const kind = event.payload.type;
 
-  function arrayBufferToBase64(buffer: ArrayBuffer): string {
-  const bytes = new Uint8Array(buffer);
-  const chunkSize = 0x8000;
-  let binary = "";
-  for (let i = 0; i < bytes.length; i += chunkSize) {
-    binary += String.fromCharCode(...bytes.subarray(i, i + chunkSize));
-  }
-  return btoa(binary);
-}
+        if (kind === "enter" || kind === "over") {
+          setIsDraggingFile(true);
+          return;
+        }
+        if (kind === "leave") {
+          setIsDraggingFile(false);
+          return;
+        }
+        if (kind === "drop") {
+          setIsDraggingFile(false);
+          const paths = event.payload.paths ?? [];
+          if (paths.length === 0 || isIngestingRef.current) return;
 
-async function handleFileSelect(e: React.ChangeEvent<HTMLInputElement>) {
-  const files = Array.from(e.target.files ?? []);
-  e.target.value = "";
-  if (files.length === 0) return;
-
-  for (const file of files) {
-    try {
-      const buf = await file.arrayBuffer();
-      const bytesBase64 = arrayBufferToBase64(buf);
-      await invoke<IndexedDocument>("ingest_document_bytes", {
-        threadId: activeThreadId,
-        fileName: file.name,
-        bytesBase64,
+          isIngestingRef.current = true;
+          setIsPreparingAttachments(true);
+          const targetThread = activeThreadIdRef.current;
+          try {
+            await invoke<IndexedDocument[]>("ingest_document_paths", {
+              threadId: targetThread,
+              paths,
+            });
+            const refreshed = await invoke<IndexedDocument[]>("list_thread_documents", {
+              threadId: targetThread,
+            });
+            if (activeThreadIdRef.current === targetThread) {
+              setIndexedDocs(refreshed);
+            }
+          } catch (err) {
+            setIndexingStatus(String(err));
+            onReportError("Could not index dropped file.", String(err));
+          } finally {
+            isIngestingRef.current = false;
+            setIsPreparingAttachments(false);
+          }
+        }
+      })
+      .then((fn) => {
+        if (disposed) fn();
+        else unlistenDropFn = fn;
       });
-    } catch (err) {
-      setIndexingStatus(String(err));
-    }
-  }
 
-  const refreshed = await invoke<IndexedDocument[]>("list_thread_documents", {
-    threadId: activeThreadId,
-  });
-  setIndexedDocs(refreshed);
-}
-
-async function handleRemoveDoc(docId: string) {
-  const updated = await invoke<IndexedDocument[]>("remove_thread_document", {
-    threadId: activeThreadId,
-    docId,
-  });
-  setIndexedDocs(updated);
-}
+    return () => {
+      disposed = true;
+      window.removeEventListener("dragover", preventBrowserFileNav);
+      window.removeEventListener("drop", preventBrowserFileNav);
+      if (unlistenProgressFn) unlistenProgressFn();
+      if (unlistenDropFn) unlistenDropFn();
+    };
+  }, [onReportError]);
 
   useEffect(() => {
     if (!isHome) {
@@ -294,55 +343,163 @@ async function handleRemoveDoc(docId: string) {
     return () => window.removeEventListener("click", closeMenus);
   }, []);
 
-  async function handleFilesSelected(fileList: FileList | null) {
-    if (!fileList || fileList.length === 0) return;
+  async function attachImageFile(file: File): Promise<void> {
+    const targetThread = activeThreadIdRef.current;
 
-    for (const file of Array.from(fileList)) {
-      const lowerName = file.name.toLowerCase();
-      const isTextType =
-        file.type.startsWith("text/") ||
-        file.type === "application/json" ||
-        SUPPORTED_TEXT_EXTENSIONS.some((ext) => lowerName.endsWith(ext));
-
-      if (!isTextType) {
-        onReportError(
-          `Couldn't attach "${file.name}". Attach text, Markdown, CSV, JSON, or email (.eml) files.`
-        );
-        continue;
-      }
-
-      if (file.size > 512 * 1024) {
-        onReportError(`"${file.name}" is larger than 512 KB. Try attaching a shorter excerpt.`);
-        continue;
-      }
-
-      try {
-        const rawText = await file.text();
-        const trimmedContent = rawText.slice(0, 12000);
-        setAttachments((prev) => [
-          ...prev.slice(-2),
-          {
-            id: crypto.randomUUID(),
-            name: file.name,
-            content: trimmedContent,
-            sizeLabel: formatFileSize(file.size),
-          },
-        ]);
-      } catch (err) {
-        onReportError(`Could not read "${file.name}".`, String(err));
-      }
+    // 1. Resize for fast local Gemma 4 Vision input (keep up to 4 images per message)
+    const dataUrl = await resizeImageFileToDataUrl(file);
+    let pendingImageId: string | undefined;
+    if (dataUrl) {
+      const id =
+        typeof crypto !== "undefined" && "randomUUID" in crypto
+          ? crypto.randomUUID()
+          : `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+      pendingImageId = id;
+      setPendingImages((prev) => [...prev.slice(-3), { id, name: file.name, dataUrl }]);
     }
 
-    if (fileInputRef.current) {
-      fileInputRef.current.value = "";
+    // 2. Run native OS OCR + spatial table reconstruction and store in this chat's local RAG index
+    setIndexingStatus(`Reading ${file.name}...`);
+    const bytesBase64 = await fileToBase64Native(file);
+    const indexedImage = await invoke<IndexedDocument>("ingest_document_bytes", {
+      threadId: targetThread,
+      fileName: file.name,
+      bytesBase64,
+    });
+    if (pendingImageId) {
+      setPendingImages((prev) =>
+        prev.map((image) =>
+          image.id === pendingImageId ? { ...image, docId: indexedImage.docId } : image
+        )
+      );
+    }
+
+    const refreshed = await invoke<IndexedDocument[]>("list_thread_documents", {
+      threadId: targetThread,
+    });
+    if (activeThreadIdRef.current === targetThread) {
+      setIndexedDocs(refreshed);
+    }
+  }
+
+  async function handleFileSelect(e: React.ChangeEvent<HTMLInputElement>) {
+    const files = Array.from(e.target.files ?? []);
+    e.target.value = "";
+    if (files.length === 0 || isIngestingRef.current) return;
+
+    isIngestingRef.current = true;
+    setIsPreparingAttachments(true);
+    const targetThread = activeThreadIdRef.current;
+    try {
+      for (const file of files) {
+        if (isImageFile(file)) {
+          await attachImageFile(file);
+        } else {
+          setIndexingStatus(`Reading ${file.name}...`);
+          const bytesBase64 = await fileToBase64Native(file);
+          await invoke<IndexedDocument>("ingest_document_bytes", {
+            threadId: targetThread,
+            fileName: file.name,
+            bytesBase64,
+          });
+        }
+      }
+      const refreshed = await invoke<IndexedDocument[]>("list_thread_documents", {
+        threadId: targetThread,
+      });
+      if (activeThreadIdRef.current === targetThread) {
+        setIndexedDocs(refreshed);
+      }
+    } catch (err) {
+      setIndexingStatus(String(err));
+      onReportError("Could not process attached file.", String(err));
+    } finally {
+      isIngestingRef.current = false;
+      setIsPreparingAttachments(false);
+    }
+  }
+
+  async function handleComposerPaste(e: React.ClipboardEvent<HTMLTextAreaElement>) {
+    const items = Array.from(e.clipboardData?.items ?? []);
+    const imageItems = items.filter((it) => it.type.startsWith("image/"));
+    if (imageItems.length === 0 || isIngestingRef.current) return;
+
+    e.preventDefault();
+    isIngestingRef.current = true;
+    setIsPreparingAttachments(true);
+    try {
+      for (const item of imageItems) {
+        const blob = item.getAsFile();
+        if (!blob) continue;
+        const ext = blob.type.split("/")[1]?.replace("jpeg", "jpg") || "png";
+        const namedFile = new File([blob], `screenshot-${Date.now()}.${ext}`, {
+          type: blob.type || "image/png",
+        });
+        await attachImageFile(namedFile);
+      }
+    } catch (err) {
+      setIndexingStatus(String(err));
+      onReportError("Could not process pasted image.", String(err));
+    } finally {
+      isIngestingRef.current = false;
+      setIsPreparingAttachments(false);
+    }
+  }
+
+  async function handleRemovePendingImage(id: string) {
+    const image = pendingImages.find((img) => img.id === id);
+    if (!image) return;
+
+    const remainingImages = pendingImages.filter((img) => img.id !== id);
+      if (remainingImages.some((img) => img.name === image.name)) {
+        setPendingImages(remainingImages);
+        return;
+      }
+
+    const indexedDocId =
+      image.docId ?? indexedDocs.find((doc) => doc.fileName === image.name)?.docId;
+      if (!indexedDocId) {
+        setPendingImages(remainingImages);
+        return;
+      }
+
+      isIngestingRef.current = true;
+      setIsPreparingAttachments(true);
+      setIndexingStatus("Removing image from this chat...");
+      try {
+        await handleRemoveDoc(indexedDocId);
+        setPendingImages((prev) => prev.filter((pending) => pending.id !== id));
+      } catch (err) {
+        onReportError("Could not remove this image from the chat's document context.", String(err));
+      } finally {
+        isIngestingRef.current = false;
+        setIsPreparingAttachments(false);
+        setIndexingStatus(null);
+    }
+  }
+
+  async function handleRemoveDoc(docId: string) {
+    const targetThread = activeThreadIdRef.current;
+    const updated = await invoke<IndexedDocument[]>("remove_thread_document", {
+      threadId: targetThread,
+      docId,
+    });
+    if (activeThreadIdRef.current === targetThread) {
+      setIndexedDocs(updated);
+      setPendingImages((prev) => prev.filter((image) => image.docId !== docId));
     }
   }
 
   function handleSubmit() {
-    if ((!input.trim() && attachments.length === 0) || isStreaming) return;
-    onSend(input, attachments);
+    const trimmed = input.trim();
+    if ((!trimmed && pendingImages.length === 0) || isStreaming || isPreparingAttachments) return;
+
+    const imagesToSend = pendingImages.map((img) => img.dataUrl);
+    const promptText = trimmed || "Analyze the attached image(s).";
+
+    onSend(promptText, undefined, imagesToSend.length > 0 ? imagesToSend : undefined);
     setInput("");
-    setAttachments([]);
+    setPendingImages([]);
   }
 
   async function copyReply(id: string, text: string) {
@@ -355,14 +512,6 @@ async function handleRemoveDoc(docId: string) {
     }
   }
 
-  async function openExternal(url: string) {
-    try {
-      await open(url);
-    } catch {
-      window.open(url, "_blank", "noopener,noreferrer");
-    }
-  }
-
   const followUpPills = useMemo(() => {
     if (isStreaming || messages.length === 0) return [];
     const last = messages[messages.length - 1];
@@ -370,31 +519,150 @@ async function handleRemoveDoc(docId: string) {
     return getContextualFollowUps(last);
   }, [isStreaming, messages]);
 
+  const canSend =
+    !isStreaming &&
+    !isPreparingAttachments &&
+    (input.trim().length > 0 || pendingImages.length > 0);
+
   const composerCard = (
     <div
       className="composer-card"
-      onDragOver={(e) => e.preventDefault()}
-      onDrop={(e) => {
-        e.preventDefault();
-        void handleFilesSelected(e.dataTransfer.files);
-      }}
+      aria-busy={isPreparingAttachments}
+      style={
+        isDraggingFile
+          ? { outline: "2px dashed rgba(0, 0, 0, 0.45)", outlineOffset: "2px" }
+          : undefined
+      }
     >
-      {attachments.length > 0 && (
-        <div className="attachment-strip">
-          {attachments.map((att) => (
-            <span key={att.id} className="attachment-chip">
-              <span>📄 {att.name}</span>
-              <span className="attachment-size">{att.sizeLabel}</span>
+      {/* Removable pending image thumbnails queued for Gemma 4 Vision */}
+      {pendingImages.length > 0 && (
+        <div
+          style={{
+            display: "flex",
+            flexWrap: "wrap",
+            gap: 8,
+            padding: "8px 12px 2px",
+          }}
+        >
+          {pendingImages.map((img) => (
+            <div
+              key={img.id}
+              style={{
+                position: "relative",
+                width: 56,
+                height: 56,
+                borderRadius: 10,
+                overflow: "hidden",
+                border: "1px solid rgba(0,0,0,0.12)",
+                background: "#f5f5f5",
+                flexShrink: 0,
+              }}
+              title={img.name}
+            >
+              <img
+                src={img.dataUrl}
+                alt={img.name}
+                style={{
+                  width: "100%",
+                  height: "100%",
+                  objectFit: "cover",
+                  display: "block",
+                }}
+              />
               <button
                 type="button"
-                className="attachment-remove"
-                onClick={() => setAttachments((prev) => prev.filter((x) => x.id !== att.id))}
-                title="Remove attachment"
+                onClick={() => void handleRemovePendingImage(img.id)}
+                disabled={isPreparingAttachments}
+                aria-label={`Remove ${img.name}`}
+                style={{
+                  position: "absolute",
+                  top: 2,
+                  right: 2,
+                  width: 18,
+                  height: 18,
+                  borderRadius: "50%",
+                  border: "none",
+                  background: "rgba(0,0,0,0.72)",
+                  color: "#ffffff",
+                  fontSize: "12px",
+                  lineHeight: "18px",
+                  textAlign: "center",
+                  cursor: "pointer",
+                  padding: 0,
+                }}
+              >
+                ×
+              </button>
+            </div>
+          ))}
+        </div>
+      )}
+
+      {/* Files added to this chat and their progress */}
+      {(indexedDocs.length > 0 || indexingStatus || isDraggingFile) && (
+        <div
+          style={{
+            display: "flex",
+            flexWrap: "wrap",
+            alignItems: "center",
+            gap: 6,
+            padding: "6px 12px 0",
+          }}
+        >
+          {isDraggingFile && (
+            <span
+              style={{
+                fontSize: "0.76rem",
+                fontWeight: 500,
+                padding: "3px 9px",
+                borderRadius: 999,
+                background: "rgba(0,0,0,0.08)",
+              }}
+            >
+              Drop PDF, Word, image, or text files to add them to this chat
+            </span>
+          )}
+          {indexedDocs.map((doc) => (
+            <span
+              key={doc.docId}
+              style={{
+                display: "inline-flex",
+                alignItems: "center",
+                gap: 6,
+                fontSize: "0.76rem",
+                padding: "3px 9px",
+                borderRadius: 999,
+                background: "rgba(0,0,0,0.06)",
+              }}
+            >
+              <span>
+                📄 {doc.fileName}
+                {doc.pageCount > 0 && (
+                  <span>
+                    {" · "}
+                    {doc.pageCount} {doc.pageCount === 1 ? "page" : "pages"}
+                  </span>
+                )}
+              </span>
+              <button
+                type="button"
+                onClick={() => void handleRemoveDoc(doc.docId)}
+                disabled={isPreparingAttachments}
+                style={{
+                  border: "none",
+                  background: "transparent",
+                  cursor: "pointer",
+                  padding: 0,
+                }}
+                title="Remove document from this chat"
               >
                 ×
               </button>
             </span>
           ))}
+          {indexingStatus && (
+            <span style={{ fontSize: "0.76rem", opacity: 0.75 }}>{indexingStatus}</span>
+          )}
         </div>
       )}
 
@@ -402,9 +670,10 @@ async function handleRemoveDoc(docId: string) {
         ref={textareaRef}
         rows={isHome ? 2 : 1}
         className="composer-input"
-        placeholder="Ask AI anything"
+        placeholder="Ask AI anything, paste a screenshot, or drop a PDF/image"
         value={input}
         onChange={(e) => setInput(e.target.value)}
+        onPaste={(e) => void handleComposerPaste(e)}
         onKeyDown={(e) => {
           if (e.key === "Enter" && !e.shiftKey) {
             e.preventDefault();
@@ -495,53 +764,22 @@ async function handleRemoveDoc(docId: string) {
         </div>
 
         <div className="composer-tools-right">
-<input
-  ref={fileInputRef}
-  type="file"
-  multiple
-  accept=".pdf,.docx,.txt,.md,.csv,.tsv,.json,.yaml,.yml,.toml,.html,.htm,.log,.rs,.py,.js,.ts,.tsx"
-  style={{ display: "none" }}
-  onChange={handleFileSelect}
-/>
+          <input
+            ref={fileInputRef}
+            type="file"
+            multiple
+            accept=".pdf,.docx,.txt,.md,.csv,.tsv,.json,.yaml,.yml,.toml,.html,.htm,.log,.rs,.py,.js,.ts,.tsx,.png,.jpg,.jpeg,.webp,.heic,.tiff,.bmp"
+            style={{ display: "none" }}
+            onChange={(e) => void handleFileSelect(e)}
+          />
 
-{(indexedDocs.length > 0 || indexingStatus) && (
-  <div style={{ display: "flex", flexWrap: "wrap", gap: 6, padding: "6px 12px 0" }}>
-    {indexedDocs.map((doc) => (
-      <span
-        key={doc.docId}
-        style={{
-          display: "inline-flex",
-          alignItems: "center",
-          gap: 6,
-          fontSize: "0.76rem",
-          padding: "3px 9px",
-          borderRadius: 999,
-          background: "rgba(0,0,0,0.06)",
-        }}
-      >
-        <span>📄 {doc.fileName} ({doc.chunkCount} chunks)</span>
-        <button
-          type="button"
-          onClick={() => handleRemoveDoc(doc.docId)}
-          style={{ border: "none", background: "transparent", cursor: "pointer", padding: 0 }}
-          title="Remove document from this chat"
-        >
-          ×
-        </button>
-      </span>
-    ))}
-    {indexingStatus && (
-      <span style={{ fontSize: "0.76rem", opacity: 0.75 }}>{indexingStatus}</span>
-    )}
-  </div>
-)}
-
-          {/* Paperclip File Attachment Button */}
+          {/* Paperclip File & Image Attachment Button */}
           <button
             type="button"
             className="circle-soft-btn"
+            disabled={isPreparingAttachments}
             onClick={() => fileInputRef.current?.click()}
-            title="Attach a text, CSV, Markdown, or email file"
+            title="Attach PDF, Word, image, CSV, Markdown, or text files"
           >
             <svg
               width="15"
@@ -572,6 +810,7 @@ async function handleRemoveDoc(docId: string) {
               type="button"
               className="circle-send-btn"
               onClick={handleSubmit}
+              disabled={!canSend}
               title="Send message"
             >
               <svg
@@ -596,7 +835,10 @@ async function handleRemoveDoc(docId: string) {
 
   return (
     <div className="craft-root">
-      <div className={`ambient-glow ${isHome ? "" : "ambient-glow-subtle"}`} aria-hidden="true" />
+      <div
+        className={`ambient-glow ${isHome ? "" : "ambient-glow-subtle"}`}
+        aria-hidden="true"
+      />
 
       <ChatSidebar
         isOpen={historyOpen}
@@ -684,7 +926,7 @@ async function handleRemoveDoc(docId: string) {
             </div>
           ))}
 
-          {/* Language Selector Pill (🇺🇸 ENG) */}
+          {/* Language Selector Pill */}
           <div className="dropdown-anchor" onClick={(e) => e.stopPropagation()}>
             <button
               type="button"
@@ -770,6 +1012,7 @@ async function handleRemoveDoc(docId: string) {
                     key={q}
                     type="button"
                     className="dashed-query-pill"
+                    disabled={isPreparingAttachments}
                     onClick={() => onSend(q)}
                   >
                     <span>{q}</span>
@@ -800,6 +1043,33 @@ async function handleRemoveDoc(docId: string) {
                     )}
 
                     <div className="msg-content-wrap">
+                      {m.images && m.images.length > 0 && (
+                        <div
+                          style={{
+                            display: "flex",
+                            flexWrap: "wrap",
+                            gap: 6,
+                            marginBottom: 6,
+                          }}
+                        >
+                          {m.images.map((src, i) => (
+                            <img
+                              key={i}
+                              src={src}
+                              alt={`Attached image ${i + 1}`}
+                              style={{
+                                maxWidth: 220,
+                                maxHeight: 160,
+                                borderRadius: 8,
+                                objectFit: "cover",
+                                display: "block",
+                                border: "1px solid rgba(0,0,0,0.1)",
+                              }}
+                            />
+                          ))}
+                        </div>
+                      )}
+
                       {m.attachments && m.attachments.length > 0 && (
                         <div className="msg-attachments">
                           {m.attachments.map((name) => (
@@ -855,6 +1125,7 @@ async function handleRemoveDoc(docId: string) {
                                 key={item.label}
                                 type="button"
                                 className="dashed-query-pill"
+                                disabled={isPreparingAttachments}
                                 onClick={() => onSend(item.prompt)}
                               >
                                 <span>{item.label}</span>
@@ -876,58 +1147,6 @@ async function handleRemoveDoc(docId: string) {
           </div>
         </main>
       )}
-
-      {/* Minimal Bottom Footer */}
-      <footer className="craft-footer">
-        <div className="footer-socials">
-          <button
-            type="button"
-            className="social-icon-btn"
-            onClick={() => void openExternal("https://x.com")}
-            title="X"
-          >
-            <svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor">
-              <path d="M18.244 2.25h3.308l-7.227 8.26 8.502 11.24H16.17l-5.214-6.817L4.99 21.75H1.68l7.73-8.835L1.254 2.25H8.08l4.713 6.231zm-1.161 17.52h1.833L7.084 4.126H5.117z" />
-            </svg>
-          </button>
-
-          <button
-            type="button"
-            className="social-icon-btn"
-            onClick={() => void openExternal("https://github.com")}
-            title="GitHub"
-          >
-            <svg width="15" height="15" viewBox="0 0 24 24" fill="currentColor">
-              <path d="M12 .5C5.65.5.5 5.65.5 12c0 5.09 3.29 9.4 7.86 10.93.58.1.79-.25.79-.56v-2c-3.2.7-3.88-1.37-3.88-1.37-.52-1.33-1.28-1.69-1.28-1.69-1.05-.71.08-.7.08-.7 1.16.08 1.77 1.19 1.77 1.19 1.03 1.76 2.7 1.25 3.36.96.1-.75.4-1.25.73-1.54-2.55-.29-5.24-1.28-5.24-5.68 0-1.26.45-2.28 1.18-3.09-.12-.29-.51-1.46.11-3.05 0 0 .97-.31 3.17 1.18a11.02 11.02 0 0 1 5.78 0c2.2-1.49 3.16-1.18 3.16-1.18.63 1.59.24 2.76.12 3.05.74.81 1.18 1.83 1.18 3.09 0 4.41-2.69 5.38-5.26 5.67.41.36.78 1.06.78 2.14v3.17c0 .31.21.67.8.56A11.51 11.51 0 0 0 23.5 12C23.5 5.65 18.35.5 12 .5Z" />
-            </svg>
-          </button>
-
-          <button
-            type="button"
-            className="social-icon-btn"
-            onClick={() => void openExternal("https://discord.com")}
-            title="Discord"
-          >
-            <svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor">
-              <path d="M19.27 5.33C17.94 4.71 16.5 4.26 15 4a.09.09 0 0 0-.07.03c-.18.33-.39.76-.53 1.09a16.09 16.09 0 0 0-4.8 0c-.14-.34-.35-.76-.54-1.09-.01-.02-.04-.03-.07-.03-1.5.26-2.93.71-4.27 1.33-.01 0-.02.01-.03.02-2.72 4.07-3.47 8.03-3.1 11.95 0 .02.01.04.03.05 1.8 1.32 3.53 2.12 5.24 2.65.03.01.06 0 .07-.02.4-.55.76-1.13 1.07-1.74.02-.04 0-.08-.04-.09-.57-.22-1.11-.48-1.64-.78-.04-.02-.04-.08-.01-.11.11-.08.22-.17.33-.25.02-.02.05-.02.07-.01 3.44 1.57 7.15 1.57 10.55 0 .02-.01.05-.01.07.01.11.09.22.17.33.26.04.03.04.09-.01.11-.52.31-1.07.56-1.64.78-.04.01-.05.06-.04.09.32.61.68 1.19 1.07 1.74.03.01.06.02.09.01 1.72-.53 3.45-1.33 5.25-2.65.02-.01.03-.03.03-.05.44-4.53-.73-8.46-3.1-11.95-.01-.01-.02-.02-.04-.02ZM8.52 14.91c-1.03 0-1.89-.95-1.89-2.12s.84-2.12 1.89-2.12c1.06 0 1.9.96 1.89 2.12 0 1.17-.84 2.12-1.89 2.12Zm6.97 0c-1.03 0-1.89-.95-1.89-2.12s.84-2.12 1.89-2.12c1.06 0 1.9.96 1.89 2.12 0 1.17-.83 2.12-1.89 2.12Z" />
-            </svg>
-          </button>
-        </div>
-
-        <div className="footer-links">
-          <button type="button" onClick={() => setInfoModal("privacy")}>
-            Privacy
-          </button>
-          <span>/</span>
-          <button type="button" onClick={() => setInfoModal("terms")}>
-            Terms
-          </button>
-          <span>/</span>
-          <button type="button" onClick={() => setInfoModal("help")}>
-            Help center
-          </button>
-        </div>
-      </footer>
 
       {/* Local Profile ("Log In") Modal */}
       {profileModalOpen && (
@@ -981,51 +1200,6 @@ async function handleRemoveDoc(docId: string) {
         </div>
       )}
 
-      {/* Privacy / Terms / Help Center Info Modal */}
-      {infoModal && (
-        <div className="modal-backdrop" onClick={() => setInfoModal(null)}>
-          <div className="modal-card" onClick={(e) => e.stopPropagation()}>
-            {infoModal === "privacy" && (
-              <>
-                <h3>Local-First Privacy</h3>
-                <p className="muted">
-                  Your conversations, attached files, shopping lists, and notes run and stay stored
-                  directly on this computer. When the globe button is toggled on, only short public
-                  search queries (like weather, currency, or release dates) reach web search.
-                </p>
-              </>
-            )}
-            {infoModal === "terms" && (
-              <>
-                <h3>Everyday Usage Notes</h3>
-                <p className="muted">
-                  Great for drafting, meal ideas, organizing lists, and quick explanations. Always
-                  verify exact prices, opening hours, or medical, legal, and financial details with
-                  official sources.
-                </p>
-              </>
-            )}
-            {infoModal === "help" && (
-              <>
-                <h3>Quick Tips</h3>
-                <p className="muted">
-                  • Switch between <strong>Everyday</strong>, <strong>Quick</strong>,{" "}
-                  <strong>Detailed</strong>, and <strong>Writing</strong> modes inside the prompt
-                  box.
-                  <br />• Toggle the <strong>Globe</strong> icon to turn live web lookups on or off.
-                  <br />• Click the <strong>Paperclip</strong> icon to attach local text, CSV, or
-                  Markdown files.
-                </p>
-              </>
-            )}
-            <div className="modal-actions">
-              <button type="button" className="btn-dark" onClick={() => setInfoModal(null)}>
-                Got it
-              </button>
-            </div>
-          </div>
-        </div>
-      )}
     </div>
   );
 }

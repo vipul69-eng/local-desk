@@ -213,6 +213,7 @@ button:disabled {
 /* --- Unified Floating Composer Card --- */
 
 .composer-card {
+  position: relative;
   width: 100%;
   background: rgba(255, 255, 255, 0.96);
   border: 1px solid var(--border-light);
@@ -230,6 +231,120 @@ button:disabled {
   box-shadow:
     0 12px 34px rgba(0, 0, 0, 0.06),
     0 2px 8px rgba(0, 0, 0, 0.03);
+}
+
+.document-drop-overlay {
+  position: absolute;
+  inset: 0;
+  z-index: 5;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  border: 2px dashed #8b5cf6;
+  border-radius: 15px;
+  background: rgba(255, 255, 255, 0.94);
+  color: #5b21b6;
+  font-size: 0.88rem;
+  font-weight: 500;
+  pointer-events: none;
+}
+
+.document-drop-icon {
+  display: grid;
+  width: 32px;
+  height: 32px;
+  place-items: center;
+  border-radius: 50%;
+  background: #f3e8ff;
+  font-size: 1.3rem;
+}
+
+.chat-document-list {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 7px;
+  padding: 10px 14px 0;
+}
+
+.chat-document-chip {
+  display: inline-flex;
+  min-width: 0;
+  max-width: 100%;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 8px;
+  border: 1px solid var(--border-light);
+  border-radius: 9px;
+  background: var(--surface-hover);
+  color: var(--text-body);
+  font-size: 0.76rem;
+  line-height: 1.25;
+}
+
+.chat-document-icon {
+  flex: 0 0 auto;
+}
+
+.chat-document-name {
+  overflow: hidden;
+  max-width: min(240px, 42vw);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.chat-document-ready {
+  flex: 0 0 auto;
+  color: #15803d;
+  font-weight: 700;
+}
+
+.chat-document-remove {
+  flex: 0 0 auto;
+  padding: 0 2px;
+  color: var(--text-muted);
+  font-size: 1rem;
+  line-height: 1;
+}
+
+.chat-document-remove:hover {
+  color: var(--text-main);
+}
+
+.chat-document-status {
+  display: inline-flex;
+  min-height: 28px;
+  align-items: center;
+  gap: 7px;
+  padding: 4px 2px;
+  color: var(--text-muted);
+  font-size: 0.76rem;
+}
+
+.chat-document-status.is-error {
+  color: #b91c1c;
+}
+
+.chat-document-spinner {
+  width: 13px;
+  height: 13px;
+  flex: 0 0 auto;
+  border: 2px solid #ddd6fe;
+  border-top-color: #7c3aed;
+  border-radius: 50%;
+  animation: document-spin 800ms linear infinite;
+}
+
+@keyframes document-spin {
+  to { transform: rotate(360deg); }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .chat-document-spinner {
+    animation-duration: 1800ms;
+  }
 }
 
 .attachment-strip {
@@ -665,54 +780,6 @@ button:disabled {
 .docked-composer-inner {
   max-width: 680px;
   margin: 0 auto;
-}
-
-/* --- Minimal Bottom Footer --- */
-
-.craft-footer {
-  position: relative;
-  z-index: 15;
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  padding: 10px 26px 14px;
-  flex-shrink: 0;
-}
-
-.footer-socials {
-  display: flex;
-  align-items: center;
-  gap: 12px;
-}
-
-.social-icon-btn {
-  color: var(--text-faint);
-  padding: 3px;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-}
-
-.social-icon-btn:hover {
-  color: #4b5563;
-}
-
-.footer-links {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  font-size: 0.76rem;
-  color: var(--text-faint);
-}
-
-.footer-links button {
-  font-size: 0.76rem;
-  color: var(--text-faint);
-  padding: 2px 4px;
-}
-
-.footer-links button:hover {
-  color: #4b5563;
 }
 
 /* --- Saved Chats Overlay Drawer --- */
@@ -1204,4 +1271,274 @@ button:disabled {
 
 .markdown-body tr:last-child td {
   border-bottom: none;
+}
+
+html.quickbar-transparent,
+body.quickbar-transparent {
+  background: transparent !important;
+  overflow: hidden;
+  margin: 0;
+  padding: 0;
+}
+
+.quickbar-shell {
+  width: 100vw;
+  height: 100vh;
+  padding: 10px;
+  box-sizing: border-box;
+  display: flex;
+  flex-direction: column;
+}
+
+.quickbar-card {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  background: rgba(255, 255, 255, 0.95);
+  backdrop-filter: blur(22px);
+  -webkit-backdrop-filter: blur(22px);
+  border: 1px solid rgba(0, 0, 0, 0.12);
+  border-radius: 16px;
+  box-shadow: none;
+  overflow: hidden;
+  color: #141414;
+}
+
+.quickbar-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 8px 12px 6px;
+  border-bottom: 1px solid rgba(0, 0, 0, 0.06);
+  cursor: grab;
+  user-select: none;
+  font-size: 0.78rem;
+}
+
+.quickbar-brand {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  font-weight: 600;
+}
+
+.quickbar-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: #16a34a;
+}
+
+.quickbar-kbd {
+  font-size: 0.68rem;
+  font-weight: 500;
+  padding: 1px 6px;
+  border-radius: 5px;
+  background: rgba(0, 0, 0, 0.06);
+  color: #555;
+}
+
+.quickbar-actions {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+}
+
+.quickbar-icon-btn,
+.quickbar-text-btn {
+  border: none;
+  background: transparent;
+  border-radius: 7px;
+  padding: 3px 7px;
+  font-size: 0.75rem;
+  color: #444;
+  cursor: pointer;
+}
+
+.quickbar-icon-btn {
+  display: inline-grid;
+  place-items: center;
+}
+
+.quickbar-with-icon {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.quickbar-icon-btn:hover,
+.quickbar-text-btn:hover {
+  background: rgba(0, 0, 0, 0.07);
+  color: #111;
+}
+
+.quickbar-icon-btn.active {
+  background: rgba(0, 0, 0, 0.1);
+}
+
+.quickbar-images {
+  display: flex;
+  gap: 8px;
+  padding: 8px 14px 0;
+}
+
+.quickbar-thumb {
+  position: relative;
+  width: 48px;
+  height: 48px;
+  border-radius: 8px;
+  overflow: hidden;
+  border: 1px solid rgba(0, 0, 0, 0.12);
+}
+
+.quickbar-thumb img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+}
+
+.quickbar-thumb button {
+  position: absolute;
+  top: 2px;
+  right: 2px;
+  width: 16px;
+  height: 16px;
+  border-radius: 50%;
+  border: none;
+  background: rgba(0, 0, 0, 0.72);
+  color: #fff;
+  font-size: 11px;
+  line-height: 16px;
+  padding: 0;
+  display: grid;
+  place-items: center;
+  cursor: pointer;
+}
+
+.quickbar-input-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 10px 14px;
+}
+
+.quickbar-input {
+  flex: 1;
+  border: none;
+  outline: none;
+  resize: none;
+  background: transparent;
+  font-size: 0.96rem;
+  line-height: 1.4;
+  font-family: inherit;
+  color: inherit;
+}
+
+.quickbar-send-btn {
+  width: 30px;
+  height: 30px;
+  border-radius: 50%;
+  border: none;
+  background: #111;
+  color: #fff;
+  font-size: 0.9rem;
+  cursor: pointer;
+  flex-shrink: 0;
+  display: grid;
+  place-items: center;
+}
+
+.quickbar-send-btn:disabled {
+  opacity: 0.35;
+  cursor: default;
+}
+
+.quickbar-body {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 10px 14px 12px;
+  border-top: 1px solid rgba(0, 0, 0, 0.06);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  font-size: 0.88rem;
+}
+
+.quickbar-user-bubble {
+  align-self: flex-end;
+  background: rgba(0, 0, 0, 0.06);
+  padding: 7px 11px;
+  border-radius: 11px;
+  max-width: 85%;
+  margin-left: auto;
+}
+
+.quickbar-msg-imgs {
+  display: flex;
+  gap: 6px;
+  justify-content: flex-end;
+  margin-bottom: 4px;
+}
+
+.quickbar-msg-imgs img {
+  max-width: 140px;
+  max-height: 100px;
+  border-radius: 8px;
+  object-fit: cover;
+}
+
+.quickbar-tools {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+  margin-bottom: 6px;
+}
+
+.quickbar-tool-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 0.72rem;
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: rgba(0, 0, 0, 0.06);
+  color: #444;
+}
+
+.quickbar-icon-spin {
+  animation: quickbar-spin 900ms linear infinite;
+}
+
+@keyframes quickbar-spin {
+  to { transform: rotate(360deg); }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .quickbar-icon-spin {
+    animation: none;
+  }
+}
+
+.quickbar-thinking {
+  color: #666;
+  font-style: italic;
+}
+
+.quickbar-error {
+  color: #b91c1c;
+  background: rgba(220, 38, 38, 0.08);
+  padding: 8px 10px;
+  border-radius: 8px;
+  font-size: 0.8rem;
+}
+
+.quickbar-footer {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+  padding: 6px 12px;
+  border-top: 1px solid rgba(0, 0, 0, 0.06);
+  background: rgba(0, 0, 0, 0.02);
 }

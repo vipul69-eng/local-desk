@@ -66,6 +66,7 @@ export interface UiChatMessage {
   role: "user" | "assistant";
   content: string;
   attachments?: string[];
+  images?: string[];
   toolSteps?: ToolStep[];
 }
 
@@ -100,13 +101,20 @@ export interface IndexedDocument {
   chunkCount: number;
   totalChars: number;
   addedAt: string;
+  outline?: string[];
 }
 
 export interface RagProgressPayload {
   threadId: string;
   fileName: string;
-  stage: "parsing" | "embedding" | "ready" | "error";
+  stage: "parsing" | "embedding" | "ready" | "error" | "ocr";
   completedChunks: number;
   totalChunks: number;
   message?: string | null;
+}
+
+export interface ChatMessage {
+  role: "user" | "assistant";
+  content: string;
+  images?: string[];
 }

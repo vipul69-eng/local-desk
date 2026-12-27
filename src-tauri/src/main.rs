@@ -3,11 +3,11 @@
 use tauri::RunEvent;
 
 fn main() {
-    let app = local_ai_desk_lib::build_app();
+    let app = local_desk_lib::build_app();
     app.run(|app_handle, event| {
         match event {
             RunEvent::ExitRequested { .. } | RunEvent::Exit => {
-                local_ai_desk_lib::kill_sidecar_sync(app_handle);
+                local_desk_lib::kill_sidecar_sync(app_handle);
             }
             _ => {}
         }

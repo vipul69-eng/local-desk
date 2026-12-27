@@ -1,10 +1,16 @@
 import { ChatView } from "./components/ChatView";
 import { ModelSetupCard } from "./components/ModalSetupCard";
 import { useLocalAi } from "./hooks/useLocalAi";
+import { getCurrentWindow } from "@tauri-apps/api/window";
+import { QuickBarView } from "./components/QuickBarView";
 import "./styles.css";
 
 export default function App() {
   const ai = useLocalAi();
+
+  if (getCurrentWindow().label === "quick-bar") {
+    return <QuickBarView />;
+  }
 
   if (ai.loadingInit) {
     return (

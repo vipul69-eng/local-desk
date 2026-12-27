@@ -15,8 +15,8 @@ use tokio::sync::oneshot;
 static NEXT_TIMER_ID: AtomicU64 = AtomicU64::new(1);
 static NEXT_WEBVIEW_ID: AtomicU64 = AtomicU64::new(1);
 
-/// Optional developer-hosted remote SearXNG URL (e.g. Some("https://search.yourdomain.com")).
-/// When None (default), `web_search` uses Tauri's built-in invisible OS WebView with no Docker or keys.
+/// Optional remote SearXNG URL (e.g. Some("https://search.yourdomain.com")).
+/// When None, `web_search` runs via Tauri's hidden native OS WebView with zero Docker or keys.
 const DEFAULT_REMOTE_SEARXNG_URL: Option<&str> = None;
 
 const MAX_WEBPAGE_BYTES: usize = 1_500_000;
@@ -93,7 +93,7 @@ pub fn build_system_prompt(
     let online_guidance = if allow_online {
         "- Online tools (`web_search`, `read_webpage`, `get_weather`, `convert_currency`) are enabled for external public facts. Never send private local document excerpts to `web_search`."
     } else {
-        "- Online web tools are disabled, while all local tools (including local document RAG tools `index_local_document`, `search_documents`, and `read_document_chunks`) remain active offline."
+        "- Online web tools are disabled, while all local tools (including local document RAG and visual PDF inspection) remain active offline."
     };
 
     let mut prompt = format!(
@@ -105,7 +105,7 @@ Current local clock: {today_human} ({today_iso}), {time_now}.\n\
 Operating principles:\n\
 - Maintain multi-turn continuity across the conversation.\n\
 - Anchor temporal reasoning to {today_iso}: dates earlier than {today_iso} are in the past; dates after {today_iso} are in the future.\n\
-- Decide autonomously when tools help: use `index_local_document` if the user gives a file path on their computer/Desktop to read; use `search_documents` or `read_document_chunks` to explore indexed documents in depth; use `evaluate_math` for exact calculations; `manage_records` for persistent lists/notes; and `set_timer` for countdowns.\n\
+- Decide autonomously when tools help: use `index_local_document` if the user provides a file path on their computer/Desktop; use `search_documents`, `read_document_pages`, `read_document_chunks`, or `inspect_pdf_page_visually` to inspect indexed documents, tables, charts, or diagrams in depth; use `evaluate_math` for exact arithmetic and scaling; `manage_records` for persistent lists/notes; and `set_timer` for countdowns.\n\
 - When answering from attached local documents, cite the document name and page number (e.g., `[report.pdf, p. 4]`).\n\
 - Present responses in clean Markdown without exposing raw JSON tool payloads.\n\
 {online_guidance}"
@@ -118,13 +118,16 @@ Operating principles:\n\
                 "- {} (doc_id: {}, pages: {}, chunks: {})\n",
                 doc.file_name, doc.doc_id, doc.page_count, doc.chunk_count
             ));
+            if !doc.outline.is_empty() {
+                prompt.push_str(&format!("  Outline: {}\n", doc.outline.join(" | ")));
+            }
         }
     }
 
     if !rag_passages.is_empty() {
         prompt.push_str(
             "\n=== TOP RETRIEVED PASSAGES FROM ATTACHED DOCUMENTS (LOCAL VECTOR RAG) ===\n\
-Use these retrieved passages directly when relevant, or call `search_documents` / `read_document_chunks` if you need different sections:\n",
+Use these retrieved passages directly when relevant, or call `search_documents`, `read_document_pages`, or `inspect_pdf_page_visually` if you need full pages, tables, or visual charts:\n",
         );
         for (i, p) in rag_passages.iter().enumerate() {
             let loc = match p.page_number {
@@ -146,7 +149,7 @@ Use these retrieved passages directly when relevant, or call `search_documents` 
 
 // ---------------- 2. GENERIC TOOL DEFINITIONS ----------------
 
-pub fn tool_definitions(allow_online: bool, has_indexed_docs:bool) -> Vec<Value> {
+pub fn tool_definitions(allow_online: bool, has_indexed_docs: bool) -> Vec<Value> {
     let mut tools = vec![
         json!({
             "type": "function",
@@ -240,7 +243,126 @@ pub fn tool_definitions(allow_online: bool, has_indexed_docs:bool) -> Vec<Value>
                 }
             }
         }),
+        json!({
+            "type": "function",
+            "function": {
+                "name": "index_local_document",
+                "description": "Parse, OCR (for scanned pages/images), chunk, and create local vector embeddings for a document or image on the user's computer (supports PDF, DOCX, PNG/JPG/WEBP/HEIC/TIFF/BMP, TXT, MD, CSV, JSON, HTML, and source code). Accepts paths like '~/Desktop/report.pdf'.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "file_path": {
+                            "type": "string",
+                            "description": "Local filesystem path to the document or image (supports '~/...')."
+                        }
+                    },
+                    "required": ["file_path"]
+                }
+            }
+        }),
     ];
+
+    if has_indexed_docs {
+        tools.push(json!({
+            "type": "function",
+            "function": {
+                "name": "search_documents",
+                "description": "Run local hybrid vector + keyword RAG search across documents and images indexed in this chat.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "query": {
+                            "type": "string",
+                            "description": "Semantic and keyword search query."
+                        },
+                        "file_name": {
+                            "type": "string",
+                            "description": "Optional filename filter when searching one specific document."
+                        },
+                        "top_k": {
+                            "type": "integer",
+                            "description": "Number of passages to retrieve (1 to 10, default 5)."
+                        }
+                    },
+                    "required": ["query"]
+                }
+            }
+        }));
+
+        tools.push(json!({
+            "type": "function",
+            "function": {
+                "name": "read_document_pages",
+                "description": "Read full contiguous pages (up to 4 pages per call, 1-based) from an indexed multi-page PDF or document. Use this for specific page numbers, full tables on a page, or chapter summaries.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "file_name": {
+                            "type": "string",
+                            "description": "Document file name or doc_id."
+                        },
+                        "start_page": {
+                            "type": "integer",
+                            "description": "1-based starting page number."
+                        },
+                        "end_page": {
+                            "type": "integer",
+                            "description": "1-based ending page number (inclusive, max start_page + 3)."
+                        }
+                    },
+                    "required": ["file_name", "start_page"]
+                }
+            }
+        }));
+
+        tools.push(json!({
+            "type": "function",
+            "function": {
+                "name": "read_document_chunks",
+                "description": "Read sequential chunks from an indexed document starting at a 0-based chunk index.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "file_name": {
+                            "type": "string",
+                            "description": "Document file name or doc_id."
+                        },
+                        "start_chunk": {
+                            "type": "integer",
+                            "description": "0-based starting chunk index."
+                        },
+                        "count": {
+                            "type": "integer",
+                            "description": "Number of consecutive chunks to read (1 to 6, default 3)."
+                        }
+                    },
+                    "required": ["file_name", "start_chunk"]
+                }
+            }
+        }));
+
+        tools.push(json!({
+            "type": "function",
+            "function": {
+                "name": "inspect_pdf_page_visually",
+                "description": "Render a specific 1-based page of an indexed PDF as an image and run high-resolution OCR/table extraction so you can visually inspect charts, diagrams, photos, formulas, or complex tables on that page.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "file_name": {
+                            "type": "string",
+                            "description": "PDF file name or doc_id."
+                        },
+                        "page_number": {
+                            "type": "integer",
+                            "description": "1-based page number to inspect visually."
+                        }
+                    },
+                    "required": ["file_name", "page_number"]
+                }
+            }
+        }));
+    }
 
     if allow_online {
         tools.push(json!({
@@ -270,7 +392,7 @@ pub fn tool_definitions(allow_online: bool, has_indexed_docs:bool) -> Vec<Value>
             "type": "function",
             "function": {
                 "name": "read_webpage",
-                "description": "Open and extract rendered text and Markdown tables from a specific http:// or https:// URL (including JavaScript-rendered product, spec, or documentation pages).",
+                "description": "Open and extract rendered text and Markdown tables from a specific http:// or https:// URL.",
                 "parameters": {
                     "type": "object",
                     "properties": {
@@ -334,84 +456,54 @@ pub fn tool_definitions(allow_online: bool, has_indexed_docs:bool) -> Vec<Value>
         }));
     }
 
-    // Always available offline: lets the user point to any file on their Desktop/computer in chat
-    tools.push(json!({
-        "type": "function",
-        "function": {
-            "name": "index_local_document",
-            "description": "Parse, chunk, and create local vector embeddings for a document file on the user's computer (supports PDF, DOCX, TXT, MD, CSV, JSON, HTML, and source code). Accepts paths like '~/Desktop/report.pdf'.",
-            "parameters": {
-                "type": "object",
-                "properties": {
-                    "file_path": {
-                        "type": "string",
-                        "description": "Local filesystem path to the document (supports '~/...')."
-                    }
-                },
-                "required": ["file_path"]
-            }
-        }
-    }));
-
-    if has_indexed_docs {
-        tools.push(json!({
-            "type": "function",
-            "function": {
-                "name": "search_documents",
-                "description": "Run local hybrid vector + keyword RAG search across documents indexed in this chat. Use this for targeted lookups, specific clauses/figures, or comparing multiple attached documents.",
-                "parameters": {
-                    "type": "object",
-                    "properties": {
-                        "query": {
-                            "type": "string",
-                            "description": "Semantic and keyword search query."
-                        },
-                        "file_name": {
-                            "type": "string",
-                            "description": "Optional filename filter when searching one specific document."
-                        },
-                        "top_k": {
-                            "type": "integer",
-                            "description": "Number of passages to retrieve (1 to 10, default 5)."
-                        }
-                    },
-                    "required": ["query"]
-                }
-            }
-        }));
-
-        tools.push(json!({
-            "type": "function",
-            "function": {
-                "name": "read_document_chunks",
-                "description": "Read sequential chunks from an indexed document (useful for reading executive summaries at start_chunk = 0 or reading adjacent chunks around a retrieved table).",
-                "parameters": {
-                    "type": "object",
-                    "properties": {
-                        "file_name": {
-                            "type": "string",
-                            "description": "Document file name (or doc_id)."
-                        },
-                        "start_chunk": {
-                            "type": "integer",
-                            "description": "0-based starting chunk index."
-                        },
-                        "count": {
-                            "type": "integer",
-                            "description": "Number of consecutive chunks to read (1 to 6, default 3)."
-                        }
-                    },
-                    "required": ["file_name", "start_chunk"]
-                }
-            }
-        }));
-    }
-
     tools
 }
 
 pub fn friendly_tool_label(name: &str, args: &Value, done: bool) -> String {
     match name {
+        "index_local_document" => {
+            let p = args["file_path"].as_str().unwrap_or("document").trim();
+            if done {
+                format!("Indexed local document \"{p}\"")
+            } else {
+                format!("Parsing & embedding \"{p}\" locally...")
+            }
+        }
+        "search_documents" => {
+            let q = args["query"].as_str().unwrap_or("documents").trim();
+            if done {
+                format!("Searched local documents for \"{q}\"")
+            } else {
+                format!("Searching attached documents for \"{q}\"...")
+            }
+        }
+        "read_document_pages" => {
+            let f = args["file_name"].as_str().unwrap_or("document").trim();
+            let sp = args["start_page"].as_u64().unwrap_or(1);
+            let ep = args["end_page"].as_u64().unwrap_or(sp);
+            if done {
+                format!("Read page(s) {sp}–{ep} of \"{f}\"")
+            } else {
+                format!("Reading page(s) {sp}–{ep} of \"{f}\"...")
+            }
+        }
+        "read_document_chunks" => {
+            let f = args["file_name"].as_str().unwrap_or("document").trim();
+            if done {
+                format!("Read section from \"{f}\"")
+            } else {
+                format!("Reading section from \"{f}\"...")
+            }
+        }
+        "inspect_pdf_page_visually" => {
+            let f = args["file_name"].as_str().unwrap_or("PDF").trim();
+            let p = args["page_number"].as_u64().unwrap_or(1);
+            if done {
+                format!("Visually inspected page {p} of \"{f}\"")
+            } else {
+                format!("Rendering page {p} of \"{f}\" for visual inspection...")
+            }
+        }
         "web_search" => {
             let q = args["query"].as_str().unwrap_or("web").trim();
             if done {
@@ -481,30 +573,6 @@ pub fn friendly_tool_label(name: &str, args: &Value, done: bool) -> String {
                 "Checking clock...".into()
             }
         }
-        "index_local_document" => {
-            let p = args["file_path"].as_str().unwrap_or("document").trim();
-            if done {
-                format!("Indexed local document \"{p}\"")
-            } else {
-                format!("Parsing & embedding \"{p}\" locally...")
-            }
-        }
-        "search_documents" => {
-            let q = args["query"].as_str().unwrap_or("documents").trim();
-            if done {
-                format!("Searched local documents for \"{q}\"")
-            } else {
-                format!("Searching attached documents for \"{q}\"...")
-            }
-        }
-        "read_document_chunks" => {
-            let f = args["file_name"].as_str().unwrap_or("document").trim();
-            if done {
-                format!("Read section from \"{f}\"")
-            } else {
-                format!("Reading section from \"{f}\"...")
-            }
-        }
         _ => {
             if done {
                 format!("Completed {name}")
@@ -515,59 +583,43 @@ pub fn friendly_tool_label(name: &str, args: &Value, done: bool) -> String {
     }
 }
 
+/// Executes a tool and returns `(tool_json_string, optional_jpeg_data_url_for_vision)`.
 pub async fn execute_tool(
     app: &AppHandle,
     state: &crate::AppState,
     thread_id: &str,
     name: &str,
     args: &Value,
-) -> String {
+) -> (String, Option<String>) {
     let http = &state.http;
     match name {
-        "get_current_datetime" => run_datetime(),
-        "evaluate_math" => run_math(args["expression"].as_str().unwrap_or("")),
-        "manage_records" => run_manage_records(app, args).await,
-        "set_timer" => run_set_timer(app, args),
+        "get_current_datetime" => (run_datetime(), None),
+        "evaluate_math" => (run_math(args["expression"].as_str().unwrap_or("")), None),
+        "manage_records" => (run_manage_records(app, args).await, None),
+        "set_timer" => (run_set_timer(app, args), None),
         "index_local_document" => {
             let path = args["file_path"].as_str().unwrap_or("").trim();
             if path.is_empty() {
-                return json!({ "error": "Parameter 'file_path' is required." }).to_string();
+                return (
+                    json!({ "error": "Parameter 'file_path' is required." }).to_string(),
+                    None,
+                );
             }
-            let embed_port = match crate::ensure_embedding_sidecar(app, state).await {
-                Ok(p) => p,
-                Err(e) => return json!({ "error": e }).to_string(),
-            };
-            match crate::rag::ingest_file_from_path(
-                app,
-                http,
-                &state.rag_cache,
-                embed_port,
-                thread_id,
-                path,
-            )
-            .await
-            {
+            let out = match crate::rag::ingest_file_from_path(app, state, thread_id, path).await {
                 Ok(doc) => json!({ "status": "indexed", "document": doc }).to_string(),
                 Err(e) => json!({ "error": e }).to_string(),
-            }
+            };
+            (out, None)
         }
         "search_documents" => {
             let query = args["query"].as_str().unwrap_or("").trim();
-            let file_name = args["file_name"].as_str().map(str::trim).filter(|s| !s.is_empty());
+            let file_name = args["file_name"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
             let top_k = args["top_k"].as_u64().unwrap_or(5) as usize;
-            let embed_port = match crate::ensure_embedding_sidecar(app, state).await {
-                Ok(p) => p,
-                Err(e) => return json!({ "error": e }).to_string(),
-            };
-            match crate::rag::search_thread_documents(
-                app,
-                http,
-                &state.rag_cache,
-                embed_port,
-                thread_id,
-                query,
-                file_name,
-                top_k,
+            let out = match crate::rag::search_thread_documents(
+                app, state, thread_id, query, file_name, top_k,
             )
             .await
             {
@@ -587,13 +639,33 @@ pub async fn execute_tool(
                     json!({ "query": query, "passages": formatted }).to_string()
                 }
                 Err(e) => json!({ "error": e }).to_string(),
-            }
+            };
+            (out, None)
+        }
+        "read_document_pages" => {
+            let file_name = args["file_name"].as_str().unwrap_or("");
+            let start_page = args["start_page"].as_u64().unwrap_or(1) as usize;
+            let end_page = args["end_page"].as_u64().unwrap_or(start_page as u64) as usize;
+            let out = match crate::rag::read_document_pages(
+                app,
+                &state.rag_cache,
+                thread_id,
+                file_name,
+                start_page,
+                end_page,
+            )
+            .await
+            {
+                Ok(val) => val.to_string(),
+                Err(e) => json!({ "error": e }).to_string(),
+            };
+            (out, None)
         }
         "read_document_chunks" => {
             let file_name = args["file_name"].as_str().unwrap_or("");
             let start_chunk = args["start_chunk"].as_u64().unwrap_or(0) as usize;
             let count = args["count"].as_u64().unwrap_or(3) as usize;
-            match crate::rag::read_sequential_chunks(
+            let out = match crate::rag::read_sequential_chunks(
                 app,
                 &state.rag_cache,
                 thread_id,
@@ -605,13 +677,44 @@ pub async fn execute_tool(
             {
                 Ok(val) => val.to_string(),
                 Err(e) => json!({ "error": e }).to_string(),
+            };
+            (out, None)
+        }
+        "inspect_pdf_page_visually" => {
+            let file_name = args["file_name"].as_str().unwrap_or("");
+            let page_no = args["page_number"].as_u64().unwrap_or(1) as usize;
+            match crate::rag::inspect_pdf_page_visually(
+                app,
+                &state.rag_cache,
+                thread_id,
+                file_name,
+                page_no,
+            )
+            .await
+            {
+                Ok((ocr_md, jpeg_bytes)) => {
+                    let b64 = base64::engine::general_purpose::STANDARD.encode(&jpeg_bytes);
+                    let data_url = format!("data:image/jpeg;base64,{b64}");
+                    let payload = json!({
+                        "status": "rendered",
+                        "file_name": file_name,
+                        "page_number": page_no,
+                        "ocr_markdown": ocr_md
+                    })
+                    .to_string();
+                    (payload, Some(data_url))
+                }
+                Err(e) => (json!({ "error": e }).to_string(), None),
             }
         }
-        "web_search" => run_web_search(app, http, args).await,
-        "read_webpage" => run_read_webpage(app, http, args).await,
-        "get_weather" => run_weather(http, args).await,
-        "convert_currency" => run_currency(http, args).await,
-        other => json!({ "error": format!("Unrecognized tool '{other}'") }).to_string(),
+        "web_search" => (run_web_search(app, http, args).await, None),
+        "read_webpage" => (run_read_webpage(app, http, args).await, None),
+        "get_weather" => (run_weather(http, args).await, None),
+        "convert_currency" => (run_currency(http, args).await, None),
+        other => (
+            json!({ "error": format!("Unrecognized tool '{other}'") }).to_string(),
+            None,
+        ),
     }
 }
 
@@ -650,7 +753,9 @@ pub async fn save_searxng_url(app: &AppHandle, url: Option<String>) -> Result<St
         searxng_url: cleaned.clone(),
     };
     let serialized = serde_json::to_string_pretty(&cfg).map_err(|e| e.to_string())?;
-    fs::write(&path, serialized).await.map_err(|e| e.to_string())?;
+    fs::write(&path, serialized)
+        .await
+        .map_err(|e| e.to_string())?;
     Ok(cleaned.unwrap_or_else(|| "built-in-webview".into()))
 }
 
@@ -674,9 +779,11 @@ async fn run_web_search(app: &AppHandle, http: &reqwest::Client, args: &Value) -
     if query.is_empty() {
         return json!({ "error": "Parameter 'query' cannot be empty." }).to_string();
     }
-    let time_range = args["time_range"].as_str().map(str::trim).filter(|s| !s.is_empty());
+    let time_range = args["time_range"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
 
-    // 1. If a remote cloud SearXNG endpoint is configured, query its JSON API first
     let cfg = load_assistant_config(app).await;
     if let Some(remote_base) = configured_remote_searxng(&cfg) {
         if let Ok(searx_json) = query_remote_searxng(http, &remote_base, query, time_range).await {
@@ -684,7 +791,6 @@ async fn run_web_search(app: &AppHandle, http: &reqwest::Client, args: &Value) -
         }
     }
 
-    // 2. Built-in Zero-Docker Native OS WebView search (DuckDuckGo primary -> Brave fallback)
     let ddg_df = match time_range {
         Some("day") => Some("d"),
         Some("week") => Some("w"),
@@ -708,7 +814,11 @@ async fn run_web_search(app: &AppHandle, http: &reqwest::Client, args: &Value) -
         .await
         {
             if let Ok(parsed) = serde_json::from_str::<Value>(&raw_json) {
-                if parsed["results"].as_array().map(|a| !a.is_empty()).unwrap_or(false) {
+                if parsed["results"]
+                    .as_array()
+                    .map(|a| !a.is_empty())
+                    .unwrap_or(false)
+                {
                     return json!({
                         "query": query,
                         "results": parsed["results"]
@@ -742,7 +852,11 @@ async fn run_web_search(app: &AppHandle, http: &reqwest::Client, args: &Value) -
         .await
         {
             if let Ok(parsed) = serde_json::from_str::<Value>(&raw_json) {
-                if parsed["results"].as_array().map(|a| !a.is_empty()).unwrap_or(false) {
+                if parsed["results"]
+                    .as_array()
+                    .map(|a| !a.is_empty())
+                    .unwrap_or(false)
+                {
                     return json!({
                         "query": query,
                         "results": parsed["results"]
@@ -760,9 +874,6 @@ async fn run_web_search(app: &AppHandle, http: &reqwest::Client, args: &Value) -
     .to_string()
 }
 
-/// Spawns an invisible, unfocused, incognito OS WebView (`WKWebView` / `WebView2` / `WebKitGTK`),
-/// runs `js_script` once the page loads, captures the Base64-encoded JSON result via `on_navigation`
-/// without exposing Tauri IPC to external sites, and immediately destroys the WebView on exit.
 async fn run_hidden_webview_script(
     app: &AppHandle,
     url_str: &str,
@@ -786,7 +897,7 @@ async fn run_hidden_webview_script(
         .incognito(true)
         .inner_size(1280.0, 900.0)
         .on_navigation(move |nav_url| {
-            if nav_url.host_str() == Some("craftgpt.local") {
+            if nav_url.host_str() == Some("cgpt.invalid") {
                 if let Some(query) = nav_url.query() {
                     for pair in query.split('&') {
                         if let Some(b64) = pair.strip_prefix("d=") {
@@ -811,7 +922,7 @@ async fn run_hidden_webview_script(
         .on_page_load(move |webview, payload| {
             if matches!(payload.event(), PageLoadEvent::Finished) {
                 let loaded = payload.url().as_str();
-                if loaded != "about:blank" && !loaded.contains("craftgpt.local") {
+                if loaded != "about:blank" && !loaded.contains("cgpt.invalid") {
                     let _ = webview.eval(&script_owned);
                 }
             }
@@ -838,7 +949,7 @@ const SERP_EXTRACTOR_JS: &str = r#"
       let bin = "";
       for (let i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);
       const b64 = btoa(bin).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
-      window.location.replace("http://craftgpt.local/capture?d=" + b64);
+      window.location.replace("https://cgpt.invalid/capture?d=" + b64);
     } catch (_) {}
   }
 
@@ -969,7 +1080,6 @@ async fn run_read_webpage(app: &AppHandle, http: &reqwest::Client, args: &Value)
     let start_char = args["start_char"].as_u64().unwrap_or(0) as usize;
     let chunk_len = DEFAULT_PAGE_CHUNK_CHARS;
 
-    // 1. Render in hidden native OS WebView first so JS SPAs and dynamic HTML tables populate
     let page_js = build_page_extractor_js(start_char, chunk_len);
     if let Ok(raw_json) =
         run_hidden_webview_script(app, url_str, &page_js, Duration::from_secs(10)).await
@@ -985,7 +1095,6 @@ async fn run_read_webpage(app: &AppHandle, http: &reqwest::Client, args: &Value)
         }
     }
 
-    // 2. Fallback to direct HTTP + `html2text` (handles raw JSON, plain text, Markdown, or non-HTML endpoints)
     run_http_fallback_reader(http, parsed_url, url_str, start_char, chunk_len).await
 }
 
@@ -1002,7 +1111,7 @@ fn build_page_extractor_js(start_char: usize, chunk_len: usize) -> String {
       let bin = "";
       for (let i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);
       const b64 = btoa(bin).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
-      window.location.replace("http://craftgpt.local/capture?d=" + b64);
+      window.location.replace("https://cgpt.invalid/capture?d=" + b64);
     }} catch (_) {{}}
   }}
 
@@ -1474,7 +1583,9 @@ async fn run_weather(http: &reqwest::Client, args: &Value) -> String {
     let mut daily = Vec::new();
     if let Some(dates) = wx_json["daily"]["time"].as_array() {
         for (i, d) in dates.iter().enumerate() {
-            let d_code = wx_json["daily"]["weather_code"][i].as_i64().unwrap_or(cur_code);
+            let d_code = wx_json["daily"]["weather_code"][i]
+                .as_i64()
+                .unwrap_or(cur_code);
             daily.push(json!({
                 "date": d.as_str().unwrap_or(""),
                 "condition": wmo_weather_description(d_code),

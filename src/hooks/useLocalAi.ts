@@ -52,7 +52,7 @@ function toFriendlyError(raw: string): FriendlyError {
   if (lower.includes("storage") || lower.includes("disk write") || lower.includes("space")) {
     return {
       summary:
-        "Your computer appears low on storage space. Free up around 3 GB of disk space and try again.",
+        "Your computer appears low on storage space. Free up around 3.5 GB of disk space and try again.",
       detail: raw,
     };
   }
@@ -139,13 +139,18 @@ export function useLocalAi() {
       );
       if (nonEmpty.length === 0) return;
 
+      // Strip base64 vision data URLs before persisting so thread JSON files stay lightweight
+      const lightweightMessages: UiChatMessage[] = nonEmpty.map(
+        ({ images: _images, ...rest }) => rest
+      );
+
       try {
         const payload: StoredChatThread = {
           id: meta.id,
           title: meta.title,
           createdAt: meta.createdAt,
           updatedAt: Date.now(),
-          messages: nonEmpty,
+          messages: lightweightMessages,
         };
         const summary = await invoke<ChatThreadSummary>("save_chat_thread", {
           thread: payload,
@@ -256,6 +261,32 @@ export function useLocalAi() {
       }
       unlisteners.push(unTimer);
 
+            const unOpenThread = await listen<string>("open-thread-in-main", async (e) => {
+        if (disposed) return;
+        const threadId = e.payload;
+        try {
+          const [loaded, refreshedThreads] = await Promise.all([
+            invoke<StoredChatThread>("load_chat_thread", { threadId }),
+            invoke<ChatThreadSummary[]>("list_chat_threads").catch(() => []),
+          ]);
+          if (disposed) return;
+          setThreads(refreshedThreads);
+          activeThreadMetaRef.current = {
+            id: loaded.id,
+            title: loaded.title,
+            createdAt: loaded.createdAt,
+          };
+          setActiveThreadId(loaded.id);
+          updateMessages(() => loaded.messages);
+        } catch {
+          // Ignore if thread was empty
+        }
+      });
+      if (disposed) {
+        unOpenThread();
+        return;
+      }
+      unlisteners.push(unOpenThread);
       try {
         const [boot, savedThreads] = await Promise.all([
           invoke<AppBootstrap>("get_initial_state"),
@@ -415,15 +446,24 @@ export function useLocalAi() {
   );
 
   const sendMessage = useCallback(
-    async (rawText: string, attachedFiles: AttachedFile[] = []) => {
+    async (
+      rawText: string,
+      attachedFiles: AttachedFile[] = [],
+      images: string[] = []
+    ) => {
       const text = rawText.trim();
-      if ((!text && attachedFiles.length === 0) || isStreaming) return;
+      if ((!text && attachedFiles.length === 0 && images.length === 0) || isStreaming) {
+        return;
+      }
 
       setError(null);
       const currentMeta = activeThreadMetaRef.current;
 
       const visiblePrompt =
-        text || `Analyze attached ${attachedFiles.length === 1 ? "file" : "files"}`;
+        text ||
+        (images.length > 0
+          ? `Analyze attached ${images.length === 1 ? "image" : "images"}`
+          : `Analyze attached ${attachedFiles.length === 1 ? "file" : "files"}`);
 
       let fullApiContent = visiblePrompt;
       if (attachedFiles.length > 0) {
@@ -438,6 +478,7 @@ export function useLocalAi() {
         role: "user",
         content: visiblePrompt,
         attachments: attachedFiles.length > 0 ? attachedFiles.map((f) => f.name) : undefined,
+        images: images.length > 0 ? images : undefined,
       };
 
       const assistantId = crypto.randomUUID();
@@ -448,10 +489,20 @@ export function useLocalAi() {
         toolSteps: [],
       };
 
-      const priorNonEmpty = messagesRef.current.filter((m) => m.content.trim().length > 0);
+      const priorNonEmpty = messagesRef.current.filter(
+        (m) => m.content.trim().length > 0 || (m.images && m.images.length > 0)
+      );
       const historyForApi = [
-        ...priorNonEmpty.map(({ role, content }) => ({ role, content })),
-        { role: "user" as const, content: fullApiContent },
+        ...priorNonEmpty.map(({ role, content, images: prevImages }) => ({
+          role,
+          content,
+          images: prevImages ?? [],
+        })),
+        {
+          role: "user" as const,
+          content: fullApiContent,
+          images,
+        },
       ];
 
       activeRequestIdRef.current = assistantId;

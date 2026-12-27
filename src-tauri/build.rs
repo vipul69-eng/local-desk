@@ -1,3 +1,18 @@
 fn main() {
-    tauri_build::build()
+    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("macos") {
+        println!("cargo:rerun-if-changed=native/macos_ocr.m");
+        println!("cargo:rerun-if-changed=native/macos_window.m");
+        cc::Build::new()
+            .file("native/macos_ocr.m")
+            .file("native/macos_window.m")
+            .flag("-fobjc-arc")
+            .compile("macos_native");
+        println!("cargo:rustc-link-lib=framework=AppKit");
+        println!("cargo:rustc-link-lib=framework=Foundation");
+        println!("cargo:rustc-link-lib=framework=CoreGraphics");
+        println!("cargo:rustc-link-lib=framework=ImageIO");
+        println!("cargo:rustc-link-lib=framework=Vision");
+    }
+
+    tauri_build::build();
 }

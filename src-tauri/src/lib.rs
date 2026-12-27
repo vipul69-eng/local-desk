@@ -1,3 +1,4 @@
+mod ocr;
 mod rag;
 mod threads;
 mod tools;
@@ -18,6 +19,8 @@ use tauri_plugin_shell::ShellExt;
 use tokio::fs::{self, OpenOptions};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::{Mutex as AsyncMutex, RwLock};
+use tauri::{PhysicalPosition, Position, WebviewUrl, WebviewWindow, WebviewWindowBuilder, WindowEvent};
+use tauri_plugin_global_shortcut::{Code, GlobalShortcutExt, Modifiers, Shortcut, ShortcutState};
 
 const REMOTE_MANIFEST_URL: Option<&str> = None;
 const PREFERRED_PORT: u16 = 38080;
@@ -30,7 +33,7 @@ const MIN_CONTEXT_WINDOW: u32 = 16384;
 const MAX_HISTORY_MESSAGES: usize = 20;
 
 const DEFAULT_MANIFEST_JSON: &str = r#"{
-  "version": "2026.12-rag",
+  "version": "2026.12-rag-vision",
   "profiles": {
     "default": {
       "model_id": "gemma-4-e2b-it-q4_0",
@@ -43,6 +46,13 @@ const DEFAULT_MANIFEST_JSON: &str = r#"{
           "url": "https://huggingface.co/ggml-org/gemma-4-E2B-it-GGUF/resolve/main/gemma-4-E2B-it-Q4_0.gguf",
           "sha256": "8e30dff3ac4c8434c49a7036fa15564bdbb6044e42bf04550bf1a096ad7e6a52",
           "bytes": 2840000000
+        },
+        {
+          "name": "mmproj-gemma-4-E2B-it-Q8_0.gguf",
+          "role": "mmproj",
+          "url": "https://huggingface.co/ggml-org/gemma-4-E2B-it-GGUF/resolve/main/mmproj-gemma-4-E2B-it-Q8_0.gguf",
+          "sha256": "",
+          "bytes": 620000000
         },
         {
           "name": "bge-small-en-v1.5-f16.gguf",
@@ -107,6 +117,8 @@ pub struct SidecarStatusPayload {
 pub struct ChatMessage {
     pub role: String,
     pub content: String,
+    #[serde(default)]
+    pub images: Vec<String>,
 }
 
 #[derive(Serialize, Clone)]
@@ -238,11 +250,13 @@ pub struct AppState {
     pub embed_process: Arc<StdMutex<ProcessSlot>>,
     pub start_lock: Arc<AsyncMutex<()>>,
     pub embed_start_lock: Arc<AsyncMutex<()>>,
+    pub embed_request_lock: Arc<AsyncMutex<()>>,
     pub rag_cache: Arc<rag::RagCache>,
     pub is_downloading: Arc<AtomicBool>,
     pub download_cancel: Arc<AtomicBool>,
     pub chat_cancel: Arc<AtomicBool>,
     pub active_streams: Arc<AtomicUsize>,
+    pub active_embeddings: Arc<AtomicUsize>,
     pub shutting_down: Arc<AtomicBool>,
     pub http: reqwest::Client,
 }
@@ -259,6 +273,31 @@ struct StreamCountGuard {
     process: Arc<StdMutex<ProcessSlot>>,
 }
 impl Drop for StreamCountGuard {
+    fn drop(&mut self) {
+        self.counter.fetch_sub(1, Ordering::SeqCst);
+        if let Ok(mut slot) = self.process.lock() {
+            slot.last_active = Instant::now();
+        }
+    }
+}
+
+pub struct EmbedActivityGuard {
+    counter: Arc<AtomicUsize>,
+    process: Arc<StdMutex<ProcessSlot>>,
+}
+impl EmbedActivityGuard {
+    pub fn new(state: &AppState) -> Self {
+        state.active_embeddings.fetch_add(1, Ordering::SeqCst);
+        if let Ok(mut slot) = state.embed_process.lock() {
+            slot.last_active = Instant::now();
+        }
+        Self {
+            counter: state.active_embeddings.clone(),
+            process: state.embed_process.clone(),
+        }
+    }
+}
+impl Drop for EmbedActivityGuard {
     fn drop(&mut self) {
         self.counter.fetch_sub(1, Ordering::SeqCst);
         if let Ok(mut slot) = self.process.lock() {
@@ -331,7 +370,7 @@ fn normalize_chat_history(raw: &[ChatMessage]) -> Vec<ChatMessage> {
 
     for msg in raw {
         let text = msg.content.trim();
-        if text.is_empty() {
+        if text.is_empty() && msg.images.is_empty() {
             continue;
         }
         let role = if msg.role == "assistant" {
@@ -346,8 +385,13 @@ fn normalize_chat_history(raw: &[ChatMessage]) -> Vec<ChatMessage> {
 
         if let Some(prev) = cleaned.last_mut() {
             if prev.role == role {
-                prev.content.push_str("\n\n");
-                prev.content.push_str(text);
+                if !text.is_empty() {
+                    if !prev.content.is_empty() {
+                        prev.content.push_str("\n\n");
+                    }
+                    prev.content.push_str(text);
+                }
+                prev.images.extend(msg.images.iter().cloned());
                 continue;
             }
         }
@@ -355,6 +399,7 @@ fn normalize_chat_history(raw: &[ChatMessage]) -> Vec<ChatMessage> {
         cleaned.push(ChatMessage {
             role: role.to_string(),
             content: text.to_string(),
+            images: msg.images.clone(),
         });
     }
 
@@ -367,6 +412,14 @@ fn normalize_chat_history(raw: &[ChatMessage]) -> Vec<ChatMessage> {
     }
 
     cleaned
+}
+
+async fn is_valid_gguf_header(path: &Path) -> bool {
+    let Ok(mut f) = fs::File::open(path).await else {
+        return false;
+    };
+    let mut magic = [0u8; 4];
+    f.read_exact(&mut magic).await.is_ok() && &magic == b"GGUF"
 }
 
 async fn sha256_file_streaming(
@@ -403,8 +456,22 @@ async fn is_file_verified(dir: &Path, mf: &ModelFile) -> bool {
     let Ok(meta) = fs::metadata(&file_path).await else {
         return false;
     };
-    let expected_stamp = format!("{}:{}", mf.sha256.to_lowercase(), meta.len());
 
+    if mf.sha256.trim().is_empty() {
+        let expected_stamp = format!("gguf:{}", meta.len());
+        if let Ok(saved_stamp) = fs::read_to_string(&stamp_path).await {
+            if saved_stamp.trim() == expected_stamp {
+                return true;
+            }
+        }
+        if meta.len() > 1024 * 1024 && is_valid_gguf_header(&file_path).await {
+            let _ = fs::write(&stamp_path, expected_stamp).await;
+            return true;
+        }
+        return false;
+    }
+
+    let expected_stamp = format!("{}:{}", mf.sha256.to_lowercase(), meta.len());
     if let Ok(saved_stamp) = fs::read_to_string(&stamp_path).await {
         if saved_stamp.trim() == expected_stamp {
             return true;
@@ -437,6 +504,14 @@ fn chat_weight_path(dir: &Path, profile: &ModelProfile) -> PathBuf {
         .find(|f| f.role == "chat" || (f.role.is_empty() && f.name.ends_with(".gguf")))
         .map(|f| dir.join(&f.name))
         .unwrap_or_else(|| dir.join(&profile.files[0].name))
+}
+
+fn mmproj_weight_path(dir: &Path, profile: &ModelProfile) -> Option<PathBuf> {
+    profile
+        .files
+        .iter()
+        .find(|f| f.role == "mmproj")
+        .map(|f| dir.join(&f.name))
 }
 
 fn embedding_weight_path(dir: &Path, profile: &ModelProfile) -> Option<PathBuf> {
@@ -504,10 +579,29 @@ async fn start_sidecar_and_wait(
     let port = pick_available_port(PREFERRED_PORT)?;
     emit_sidecar_status(app, "starting", None);
 
-    let model_arg = weight_path.to_string_lossy().to_string();
     let effective_ctx = profile.context_cap.max(MIN_CONTEXT_WINDOW);
-    let ctx_arg = effective_ctx.to_string();
-    let port_arg = port.to_string();
+    let mut server_args = vec![
+        "--host".to_string(),
+        "127.0.0.1".to_string(),
+        "--port".to_string(),
+        port.to_string(),
+        "-m".to_string(),
+        weight_path.to_string_lossy().to_string(),
+        "-c".to_string(),
+        effective_ctx.to_string(),
+        "-np".to_string(),
+        "1".to_string(),
+        "-ngl".to_string(),
+        "99".to_string(),
+        "--jinja".to_string(),
+    ];
+
+    if let Some(mmproj) = mmproj_weight_path(&dir, profile) {
+        if fs::try_exists(&mmproj).await.unwrap_or(false) {
+            server_args.push("--mmproj".to_string());
+            server_args.push(mmproj.to_string_lossy().to_string());
+        }
+    }
 
     let sidecar_cmd = app
         .shell()
@@ -517,21 +611,7 @@ async fn start_sidecar_and_wait(
                 "Assistant engine binary missing ({e}). Check that llama-server is placed in src-tauri/binaries/."
             )
         })?
-        .args([
-            "--host",
-            "127.0.0.1",
-            "--port",
-            &port_arg,
-            "-m",
-            &model_arg,
-            "-c",
-            &ctx_arg,
-            "-np",
-            "1",
-            "-ngl",
-            "99",
-            "--jinja",
-        ]);
+        .args(&server_args);
 
     let (mut rx, child) = sidecar_cmd
         .spawn()
@@ -637,8 +717,16 @@ async fn start_sidecar_and_wait(
     Err(msg)
 }
 
-/// Starts the lightweight local embedding sidecar (`bge-small-en-v1.5-f16.gguf`) on demand
-/// and automatically unloads it after 90 seconds of inactivity to keep RAM usage minimal.
+pub async fn restart_embedding_sidecar(app: &AppHandle, state: &AppState) -> Result<u16, String> {
+    if let Ok(mut slot) = state.embed_process.lock() {
+        slot.ready = false;
+        if let Some(child) = slot.child.take() {
+            let _ = child.kill();
+        }
+    }
+    ensure_embedding_sidecar(app, state).await
+}
+
 pub async fn ensure_embedding_sidecar(app: &AppHandle, state: &AppState) -> Result<u16, String> {
     let _guard = state.embed_start_lock.lock().await;
 
@@ -691,14 +779,14 @@ pub async fn ensure_embedding_sidecar(app: &AppHandle, state: &AppState) -> Resu
             "--embeddings",
             "--pooling",
             "cls",
+            "-np",
+            "4",
             "-c",
             "2048",
             "-b",
             "2048",
             "-ub",
             "2048",
-            "-np",
-            "1",
             "-ngl",
             "99",
         ]);
@@ -867,7 +955,11 @@ async fn download_model(app: AppHandle, state: State<'_, AppState>) -> Result<()
 
     for mf in &profile.files {
         if is_file_verified(&dir, mf).await {
-            completed_prior_files += mf.bytes;
+            let final_len = fs::metadata(dir.join(&mf.name))
+                .await
+                .map(|m| m.len())
+                .unwrap_or(mf.bytes);
+            completed_prior_files += final_len;
             continue;
         }
 
@@ -888,17 +980,28 @@ async fn download_model(app: AppHandle, state: State<'_, AppState>) -> Result<()
             .map_err(|e| format!("Network connection error: {e}"))?;
 
         if resp.status() == reqwest::StatusCode::RANGE_NOT_SATISFIABLE {
-            if let Ok(hash) = sha256_file_streaming(&part_path, Some(&state.download_cancel)).await {
-                if hash == mf.sha256.to_lowercase() {
-                    fs::rename(&part_path, &final_path)
-                        .await
-                        .map_err(|e| format!("Could not finalize assistant files: {e}"))?;
-                    let len = fs::metadata(&final_path).await.map(|m| m.len()).unwrap_or(0);
-                    let _ =
-                        fs::write(&stamp_path, format!("{}:{len}", mf.sha256.to_lowercase())).await;
-                    completed_prior_files += mf.bytes;
-                    continue;
-                }
+            let part_ok = if mf.sha256.trim().is_empty() {
+                existing_len > 1024 * 1024 && is_valid_gguf_header(&part_path).await
+            } else {
+                sha256_file_streaming(&part_path, Some(&state.download_cancel))
+                    .await
+                    .map(|h| h == mf.sha256.to_lowercase())
+                    .unwrap_or(false)
+            };
+
+            if part_ok {
+                fs::rename(&part_path, &final_path)
+                    .await
+                    .map_err(|e| format!("Could not finalize assistant files: {e}"))?;
+                let len = fs::metadata(&final_path).await.map(|m| m.len()).unwrap_or(0);
+                let stamp = if mf.sha256.trim().is_empty() {
+                    format!("gguf:{len}")
+                } else {
+                    format!("{}:{len}", mf.sha256.to_lowercase())
+                };
+                let _ = fs::write(&stamp_path, stamp).await;
+                completed_prior_files += len;
+                continue;
             }
             let _ = fs::remove_file(&part_path).await;
             existing_len = 0;
@@ -970,15 +1073,13 @@ async fn download_model(app: AppHandle, state: State<'_, AppState>) -> Result<()
                 return Err("Download paused.".into());
             }
 
-            let next_chunk = tokio::time::timeout(
-                Duration::from_secs(CHUNK_TIMEOUT_SECS),
-                stream.next(),
-            )
-            .await
-            .map_err(|_| {
-                "Connection stalled. Progress is saved — check your Wi-Fi and click Continue."
-                    .to_string()
-            })?;
+            let next_chunk =
+                tokio::time::timeout(Duration::from_secs(CHUNK_TIMEOUT_SECS), stream.next())
+                    .await
+                    .map_err(|_| {
+                        "Connection stalled. Progress is saved — check your Wi-Fi and click Continue."
+                            .to_string()
+                    })?;
 
             let Some(chunk_res) = next_chunk else {
                 break;
@@ -1030,24 +1131,48 @@ async fn download_model(app: AppHandle, state: State<'_, AppState>) -> Result<()
             },
         );
 
-        let actual_hash = sha256_file_streaming(&part_path, Some(&state.download_cancel)).await?;
-        if actual_hash != mf.sha256.to_lowercase() {
-            let _ = fs::remove_file(&part_path).await;
-            let err =
-                "Downloaded file was incomplete or corrupted and has been reset. Please try again."
-                    .to_string();
-            let _ = app.emit(
-                "model-download-progress",
-                DownloadProgressPayload {
-                    downloaded: completed_prior_files,
-                    total: grand_total,
-                    speed_bps: 0,
-                    status: "error".into(),
-                    message: Some(err.clone()),
-                },
-            );
-            return Err(err);
-        }
+        let stamp_prefix = if mf.sha256.trim().is_empty() {
+            if !is_valid_gguf_header(&part_path).await {
+                let _ = fs::remove_file(&part_path).await;
+                let err = format!(
+                    "Downloaded file '{}' was not a valid GGUF file and has been reset. Please try again.",
+                    mf.name
+                );
+                let _ = app.emit(
+                    "model-download-progress",
+                    DownloadProgressPayload {
+                        downloaded: completed_prior_files,
+                        total: grand_total,
+                        speed_bps: 0,
+                        status: "error".into(),
+                        message: Some(err.clone()),
+                    },
+                );
+                return Err(err);
+            }
+            "gguf".to_string()
+        } else {
+            let actual_hash =
+                sha256_file_streaming(&part_path, Some(&state.download_cancel)).await?;
+            if actual_hash != mf.sha256.to_lowercase() {
+                let _ = fs::remove_file(&part_path).await;
+                let err =
+                    "Downloaded file was incomplete or corrupted and has been reset. Please try again."
+                        .to_string();
+                let _ = app.emit(
+                    "model-download-progress",
+                    DownloadProgressPayload {
+                        downloaded: completed_prior_files,
+                        total: grand_total,
+                        speed_bps: 0,
+                        status: "error".into(),
+                        message: Some(err.clone()),
+                    },
+                );
+                return Err(err);
+            }
+            mf.sha256.to_lowercase()
+        };
 
         fs::rename(&part_path, &final_path)
             .await
@@ -1056,11 +1181,7 @@ async fn download_model(app: AppHandle, state: State<'_, AppState>) -> Result<()
             .await
             .map(|m| m.len())
             .unwrap_or(downloaded);
-        let _ = fs::write(
-            &stamp_path,
-            format!("{}:{final_len}", mf.sha256.to_lowercase()),
-        )
-        .await;
+        let _ = fs::write(&stamp_path, format!("{stamp_prefix}:{final_len}")).await;
         completed_prior_files += final_len;
     }
 
@@ -1102,7 +1223,7 @@ async fn set_searxng_url(app: AppHandle, url: Option<String>) -> Result<String, 
     tools::save_searxng_url(&app, url).await
 }
 
-// --- Local Document RAG Commands ---
+// --- Local Document & OCR RAG Commands ---
 
 #[tauri::command]
 async fn ingest_document_bytes(
@@ -1116,21 +1237,7 @@ async fn ingest_document_bytes(
         .decode(bytes_base64.trim())
         .map_err(|e| format!("Invalid Base64 file payload: {e}"))?;
 
-    let embed_port = ensure_embedding_sidecar(&app, &state).await?;
-    if let Ok(mut slot) = state.embed_process.lock() {
-        slot.last_active = Instant::now();
-    }
-
-    rag::ingest_bytes(
-        &app,
-        &state.http,
-        &state.rag_cache,
-        embed_port,
-        &thread_id,
-        &file_name,
-        raw_bytes,
-    )
-    .await
+    rag::ingest_bytes(&app, &state, &thread_id, &file_name, raw_bytes).await
 }
 
 #[tauri::command]
@@ -1140,22 +1247,9 @@ async fn ingest_document_paths(
     thread_id: String,
     paths: Vec<String>,
 ) -> Result<Vec<rag::IndexedDocument>, String> {
-    let embed_port = ensure_embedding_sidecar(&app, &state).await?;
-    if let Ok(mut slot) = state.embed_process.lock() {
-        slot.last_active = Instant::now();
-    }
-
     let mut indexed = Vec::with_capacity(paths.len());
     for p in paths {
-        let doc = rag::ingest_file_from_path(
-            &app,
-            &state.http,
-            &state.rag_cache,
-            embed_port,
-            &thread_id,
-            &p,
-        )
-        .await?;
+        let doc = rag::ingest_file_from_path(&app, &state, &thread_id, &p).await?;
         indexed.push(doc);
     }
     Ok(indexed)
@@ -1254,7 +1348,6 @@ async fn send_chat_stream(
         process: state.process.clone(),
     };
 
-    // Check if this chat thread has local indexed RAG documents
     let attached_docs = rag::list_documents(&app, &state.rag_cache, &thread_id)
         .await
         .unwrap_or_default();
@@ -1274,24 +1367,17 @@ async fn send_chat_stream(
                 },
             );
 
-            if let Ok(embed_port) = ensure_embedding_sidecar(&app, &state).await {
-                if let Ok(mut slot) = state.embed_process.lock() {
-                    slot.last_active = Instant::now();
-                }
-                if let Ok(hits) = rag::search_thread_documents(
-                    &app,
-                    &state.http,
-                    &state.rag_cache,
-                    embed_port,
-                    &thread_id,
-                    &last_user.content,
-                    None,
-                    6,
-                )
-                .await
-                {
-                    auto_rag_passages = hits;
-                }
+            if let Ok(hits) = rag::search_thread_documents(
+                &app,
+                &state,
+                &thread_id,
+                &last_user.content,
+                None,
+                6,
+            )
+            .await
+            {
+                auto_rag_passages = hits;
             }
 
             let _ = app.emit(
@@ -1326,11 +1412,43 @@ async fn send_chat_stream(
         )
     }));
 
-    for m in &clean_history {
-        api_messages.push(serde_json::json!({
-            "role": m.role,
-            "content": m.content
-        }));
+    let model_dir = models_base_dir(&app)?.join(&profile.model_id);
+    let vision_ready = match mmproj_weight_path(&model_dir, &profile) {
+        Some(p) => fs::try_exists(&p).await.unwrap_or(false),
+        None => false,
+    };
+
+    let msg_count = clean_history.len();
+    for (idx, m) in clean_history.iter().enumerate() {
+        let include_images =
+            vision_ready && m.role == "user" && !m.images.is_empty() && idx + 3 >= msg_count;
+        if include_images {
+            let mut parts = Vec::with_capacity(m.images.len() + 1);
+            for data_url in &m.images {
+                parts.push(serde_json::json!({
+                    "type": "image_url",
+                    "image_url": { "url": data_url }
+                }));
+            }
+            let text_body = if m.content.trim().is_empty() {
+                "Analyze the attached image(s)."
+            } else {
+                m.content.as_str()
+            };
+            parts.push(serde_json::json!({
+                "type": "text",
+                "text": text_body
+            }));
+            api_messages.push(serde_json::json!({
+                "role": "user",
+                "content": parts
+            }));
+        } else {
+            api_messages.push(serde_json::json!({
+                "role": m.role,
+                "content": m.content
+            }));
+        }
     }
 
     for round in 0..=MAX_TOOL_ROUNDS {
@@ -1529,6 +1647,8 @@ async fn send_chat_stream(
             "tool_calls": assistant_tool_calls
         }));
 
+        let mut pending_visual_pages: Vec<String> = Vec::new();
+
         for (call_id, fn_name, args_val) in resolved_calls {
             let _ = app.emit(
                 "chat-tool-activity",
@@ -1540,12 +1660,17 @@ async fn send_chat_stream(
                 },
             );
 
-            let tool_output =
+            let (tool_output, visual_followup_b64) =
                 tools::execute_tool(&app, &state, &thread_id, &fn_name, &args_val).await;
 
-            // If the LLM just indexed a desktop document in Round 0, unlock `search_documents` for Round 1
             if fn_name == "index_local_document" && tool_output.contains("\"status\":\"indexed\"") {
                 has_indexed_docs = true;
+            }
+
+            if vision_ready {
+                if let Some(jpeg_data_url) = visual_followup_b64 {
+                    pending_visual_pages.push(jpeg_data_url);
+                }
             }
 
             let _ = app.emit(
@@ -1563,6 +1688,26 @@ async fn send_chat_stream(
                 "tool_call_id": call_id,
                 "name": fn_name,
                 "content": tool_output
+            }));
+        }
+
+        if !pending_visual_pages.is_empty() {
+            let mut parts: Vec<serde_json::Value> = pending_visual_pages
+                .into_iter()
+                .map(|url| {
+                    serde_json::json!({
+                        "type": "image_url",
+                        "image_url": { "url": url }
+                    })
+                })
+                .collect();
+            parts.push(serde_json::json!({
+                "type": "text",
+                "text": "Here is the rendered visual image of the requested document page(s). Analyze any charts, diagrams, figures, or visual tables shown above."
+            }));
+            api_messages.push(serde_json::json!({
+                "role": "user",
+                "content": parts
             }));
         }
     }
@@ -1599,21 +1744,181 @@ pub fn kill_sidecar_sync(app: &AppHandle) {
     }
 }
 
+const QUICK_BAR_LABEL: &str = "quick-bar";
+const QUICK_BAR_WIDTH: f64 = 640.0;
+const QUICK_BAR_COMPACT_HEIGHT: f64 = 124.0;
+
+#[cfg(target_os = "macos")]
+extern "C" {
+    fn macos_configure_floating_window(ns_window_ptr: *mut std::ffi::c_void);
+    fn macos_show_floating_window(ns_window_ptr: *mut std::ffi::c_void);
+}
+
+fn create_quick_bar_window(app: &AppHandle) -> Result<WebviewWindow, String> {
+    if let Some(existing) = app.get_webview_window(QUICK_BAR_LABEL) {
+        return Ok(existing);
+    }
+
+    let win = WebviewWindowBuilder::new(
+        app,
+        QUICK_BAR_LABEL,
+        WebviewUrl::App("index.html".into()),
+    )
+    .title("Local Desk Quick Bar")
+    .inner_size(QUICK_BAR_WIDTH, QUICK_BAR_COMPACT_HEIGHT)
+    .resizable(false)
+    .decorations(false)
+    .transparent(true)
+    .always_on_top(true)
+    .skip_taskbar(true)
+    .visible(false)
+    .visible_on_all_workspaces(true)
+    .build()
+    .map_err(|e| format!("Failed creating floating quick bar: {e}"))?;
+
+    #[cfg(target_os = "macos")]
+    if let Ok(ns_win) = win.ns_window() {
+        unsafe {
+            macos_configure_floating_window(ns_win);
+        }
+    }
+
+    // Intercept OS close (e.g. Cmd+W) and hide instead so the hotkey reopens instantly
+    let win_for_close = win.clone();
+    win.on_window_event(move |event| {
+        if let WindowEvent::CloseRequested { api, .. } = event {
+            api.prevent_close();
+            let _ = win_for_close.hide();
+        }
+    });
+
+    Ok(win)
+}
+
+/// Centers the floating bar near the top of whichever display currently holds the mouse cursor.
+fn position_on_active_monitor(app: &AppHandle, win: &WebviewWindow) {
+    let cursor = app.cursor_position().ok();
+    let monitors = app.available_monitors().unwrap_or_default();
+
+    let target_monitor = cursor
+        .and_then(|pos| {
+            monitors.iter().find(|m| {
+                let mp = m.position();
+                let ms = m.size();
+                let x = pos.x;
+                let y = pos.y;
+                x >= mp.x as f64
+                    && x < (mp.x + ms.width as i32) as f64
+                    && y >= mp.y as f64
+                    && y < (mp.y + ms.height as i32) as f64
+            })
+        })
+        .cloned()
+        .or_else(|| app.primary_monitor().ok().flatten());
+
+    if let Some(mon) = target_monitor {
+        let mp = mon.position();
+        let ms = mon.size();
+        let scale = mon.scale_factor();
+        let win_phys_w = (QUICK_BAR_WIDTH * scale).round() as i32;
+
+        let x = mp.x + ((ms.width as i32 - win_phys_w) / 2).max(0);
+        let y = mp.y + ((ms.height as f64) * 0.16).round() as i32;
+        let _ = win.set_position(Position::Physical(PhysicalPosition::new(x, y)));
+    }
+}
+
+fn toggle_quick_bar(app: &AppHandle) {
+    let main_is_fullscreen = app
+        .get_webview_window("main")
+        .and_then(|main| main.is_fullscreen().ok())
+        .unwrap_or(false);
+    if main_is_fullscreen {
+        if let Some(win) = app.get_webview_window(QUICK_BAR_LABEL) {
+            let _ = win.hide();
+        }
+        return;
+    }
+
+    let Ok(win) = create_quick_bar_window(app) else {
+        return;
+    };
+
+    if win.is_visible().unwrap_or(false) {
+        let _ = win.hide();
+        return;
+    }
+
+    position_on_active_monitor(app, &win);
+    let _ = win.show();
+
+    #[cfg(target_os = "macos")]
+    if let Ok(ns_win) = win.ns_window() {
+        unsafe {
+            macos_show_floating_window(ns_win);
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = win.set_focus();
+    }
+
+    let _ = win.emit("quick-bar-shown", ());
+}
+
+#[tauri::command]
+async fn hide_quick_bar(app: AppHandle) -> Result<(), String> {
+    if let Some(win) = app.get_webview_window(QUICK_BAR_LABEL) {
+        let _ = win.hide();
+    }
+    Ok(())
+}
+
+#[tauri::command]
+async fn open_main_window(app: AppHandle, thread_id: Option<String>) -> Result<(), String> {
+    if let Some(qb) = app.get_webview_window(QUICK_BAR_LABEL) {
+        let _ = qb.hide();
+    }
+    if let Some(main_win) = app.get_webview_window("main") {
+        let _ = main_win.unminimize();
+        let _ = main_win.show();
+        let _ = main_win.set_focus();
+        if let Some(tid) = thread_id {
+            let _ = main_win.emit("open-thread-in-main", tid);
+        }
+    }
+    Ok(())
+}
+
+#[tauri::command]
+fn get_hotkey_label() -> String {
+    #[cfg(target_os = "macos")]
+    {
+        "⌥ Space".into()
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        "Ctrl+Shift+Space".into()
+    }
+}
+
 pub fn build_app() -> tauri::App {
     let http = reqwest::Client::builder()
         .connect_timeout(Duration::from_secs(10))
-        .user_agent("CraftGPTDesktop/0.9.0")
+        .user_agent("LocalDesk/0.9.0")
         .build()
         .expect("Failed to construct HTTP client");
 
     let process = Arc::new(StdMutex::new(ProcessSlot::new()));
     let embed_process = Arc::new(StdMutex::new(ProcessSlot::new()));
     let active_streams = Arc::new(AtomicUsize::new(0));
+    let active_embeddings = Arc::new(AtomicUsize::new(0));
     let shutting_down = Arc::new(AtomicBool::new(false));
 
     let idle_process = process.clone();
     let idle_embed_process = embed_process.clone();
     let idle_streams = active_streams.clone();
+    let idle_embeddings = active_embeddings.clone();
     let idle_shutting_down = shutting_down.clone();
 
     let app_state = AppState {
@@ -1621,19 +1926,40 @@ pub fn build_app() -> tauri::App {
         embed_process,
         start_lock: Arc::new(AsyncMutex::new(())),
         embed_start_lock: Arc::new(AsyncMutex::new(())),
+        embed_request_lock: Arc::new(AsyncMutex::new(())),
         rag_cache: Arc::new(RwLock::new(HashMap::new())),
         is_downloading: Arc::new(AtomicBool::new(false)),
         download_cancel: Arc::new(AtomicBool::new(false)),
         chat_cancel: Arc::new(AtomicBool::new(false)),
         active_streams,
+        active_embeddings,
         shutting_down,
         http,
     };
 
     tauri::Builder::default()
         .plugin(tauri_plugin_shell::init())
+        .plugin(
+            tauri_plugin_global_shortcut::Builder::new()
+                .with_handler(|app, _shortcut, event| {
+                    if event.state() == ShortcutState::Pressed {
+                        toggle_quick_bar(app);
+                    }
+                })
+                .build(),
+        )
         .manage(app_state)
         .setup(move |app| {
+            let _ = create_quick_bar_window(app.handle());
+
+            #[cfg(target_os = "macos")]
+            let hotkey = Shortcut::new(Some(Modifiers::ALT), Code::Space);
+            #[cfg(not(target_os = "macos"))]
+            let hotkey = Shortcut::new(Some(Modifiers::CONTROL | Modifiers::SHIFT), Code::Space);
+
+            if let Err(err) = app.global_shortcut().register(hotkey) {
+                eprintln!("Could not register global hotkey: {err}");
+            }
             let boot_handle = app.handle().clone();
             tauri::async_runtime::spawn(async move {
                 let state = boot_handle.state::<AppState>();
@@ -1652,21 +1978,21 @@ pub fn build_app() -> tauri::App {
                         break;
                     }
 
-                    // 1. Unload embedding sidecar after 90s of inactivity
-                    if let Ok(mut emb) = idle_embed_process.lock() {
-                        if emb.child.is_some()
-                            && emb.ready
-                            && emb.last_active.elapsed()
-                                > Duration::from_secs(EMBED_IDLE_UNLOAD_SECS)
-                        {
-                            emb.ready = false;
-                            if let Some(child) = emb.child.take() {
-                                let _ = child.kill();
+                    if idle_embeddings.load(Ordering::SeqCst) == 0 {
+                        if let Ok(mut emb) = idle_embed_process.lock() {
+                            if emb.child.is_some()
+                                && emb.ready
+                                && emb.last_active.elapsed()
+                                    > Duration::from_secs(EMBED_IDLE_UNLOAD_SECS)
+                            {
+                                emb.ready = false;
+                                if let Some(child) = emb.child.take() {
+                                    let _ = child.kill();
+                                }
                             }
                         }
                     }
 
-                    // 2. Unload primary chat LLM sidecar after 180s of inactivity
                     if idle_streams.load(Ordering::SeqCst) > 0 {
                         continue;
                     }
@@ -1715,7 +2041,10 @@ pub fn build_app() -> tauri::App {
             load_chat_thread,
             save_chat_thread,
             rename_chat_thread,
-            delete_chat_thread
+            delete_chat_thread,
+            hide_quick_bar,
+            open_main_window,
+            get_hotkey_label,
         ])
         .build(tauri::generate_context!())
         .expect("error while building tauri application")

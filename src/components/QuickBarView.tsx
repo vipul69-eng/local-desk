@@ -1,9 +1,13 @@
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { getCurrentWindow, LogicalSize } from "@tauri-apps/api/window";
 import type {
   ChatStreamPayload,
+  QuickBarShownPayload,
+  ScreenCapturePayload,
+  ScreenPermissions,
+  ScreenTurnContext,
   StoredChatThread,
   ToolActivityPayload,
   UiChatMessage,
@@ -11,8 +15,19 @@ import type {
 import { MarkdownMessage } from "./MarkdownMessage";
 
 const QUICK_WIDTH = 640;
+const SEE_SCREEN_STORAGE_KEY = "local_desk_quickbar_see_screen";
 
-type QuickBarIconName = "pin" | "open" | "close" | "send" | "stop" | "check" | "loading";
+type QuickBarIconName =
+  | "screen"
+  | "refresh"
+  | "globe"
+  | "pin"
+  | "open"
+  | "close"
+  | "send"
+  | "stop"
+  | "check"
+  | "loading";
 
 function QuickBarIcon({
   name,
@@ -37,6 +52,27 @@ function QuickBarIcon({
       aria-hidden="true"
       focusable="false"
     >
+      {name === "screen" && (
+        <>
+          <rect x="2.5" y="3.75" width="19" height="13.5" rx="2.2" />
+          <path d="M8.5 20.25h7M12 17.25v3" />
+          <path d="M8.2 10.5s1.6-2.4 3.8-2.4 3.8 2.4 3.8 2.4-1.6 2.4-3.8 2.4-3.8-2.4-3.8-2.4Z" />
+          <circle cx="12" cy="10.5" r="1.1" fill="currentColor" />
+        </>
+      )}
+      {name === "refresh" && (
+        <>
+          <path d="M20 11a8 8 0 1 0 2 5.3" />
+          <path d="M20 4v7h-7" />
+        </>
+      )}
+      {name === "globe" && (
+        <>
+          <circle cx="12" cy="12" r="9" />
+          <path d="M3 12h18" />
+          <path d="M12 3a14.5 14.5 0 0 1 0 18 14.5 14.5 0 0 1 0-18" />
+        </>
+      )}
       {name === "pin" && (
         <>
           <path d="m16 3 5 5-4 1-4 4-1 4-5-5 4-1 4-4 1-4Z" />
@@ -68,6 +104,18 @@ function QuickBarIcon({
   );
 }
 
+function readInitialSeeScreen(): boolean {
+  try {
+    return localStorage.getItem(SEE_SCREEN_STORAGE_KEY) === "1";
+  } catch {
+    return false;
+  }
+}
+
+function stripBase64DataUrls(text: string): string {
+  return text.replace(/data:image\/[a-zA-Z0-9.+-]+;base64,[A-Za-z0-9+/=]+/g, "").trim();
+}
+
 async function resizeImageToDataUrl(file: File, maxDim = 1280): Promise<string | null> {
   try {
     const bitmap = await createImageBitmap(file);
@@ -96,6 +144,11 @@ export function QuickBarView() {
   const [input, setInput] = useState("");
   const [messages, setMessages] = useState<UiChatMessage[]>([]);
   const [pendingImages, setPendingImages] = useState<{ id: string; dataUrl: string }[]>([]);
+  const [allowOnline, setAllowOnline] = useState(true);
+  const [seeScreen, setSeeScreen] = useState<boolean>(readInitialSeeScreen);
+  const [screenCapture, setScreenCapture] = useState<ScreenCapturePayload | null>(null);
+  const [isCapturingScreen, setIsCapturingScreen] = useState(false);
+  const [permissionMissing, setPermissionMissing] = useState(false);
   const [isStreaming, setIsStreaming] = useState(false);
   const [pinned, setPinned] = useState(false);
   const [hotkeyLabel, setHotkeyLabel] = useState("⌥ Space");
@@ -108,37 +161,102 @@ export function QuickBarView() {
   const messagesRef = useRef<UiChatMessage[]>([]);
   const pinnedRef = useRef(false);
   const streamingRef = useRef(false);
+  const seeScreenRef = useRef(seeScreen);
+  const permissionMissingRef = useRef(permissionMissing);
+  const openingSettingsRef = useRef(false);
   const inputRef = useRef<HTMLTextAreaElement | null>(null);
   const cardRef = useRef<HTMLDivElement | null>(null);
   const scrollEndRef = useRef<HTMLDivElement | null>(null);
 
   pinnedRef.current = pinned;
   streamingRef.current = isStreaming;
+  seeScreenRef.current = seeScreen;
+  permissionMissingRef.current = permissionMissing;
 
-  // Transparent background only for the floating quick-bar window
+  const refreshScreenCapture = useCallback(async (promptPermission = false) => {
+    setIsCapturingScreen(true);
+    setErrorText(null);
+    try {
+      const perms = await invoke<ScreenPermissions>("check_screen_permissions", {
+        prompt: promptPermission,
+      });
+      if (!perms.screenRecording) {
+        setPermissionMissing(true);
+        setScreenCapture(null);
+        return;
+      }
+
+      setPermissionMissing(false);
+      const captured = await invoke<ScreenCapturePayload>("capture_active_screen", {
+        includeOcr: true,
+      });
+      setScreenCapture(captured);
+    } catch (err) {
+      const msg = String(err);
+      if (msg.toLowerCase().includes("permission")) {
+        setPermissionMissing(true);
+        setScreenCapture(null);
+      } else {
+        setErrorText(msg);
+      }
+    } finally {
+      setIsCapturingScreen(false);
+    }
+  }, []);
+
+  // Transparent window class, hotkey badge, theme sync, and initial See Screen sync with Rust
   useEffect(() => {
     document.documentElement.classList.add("quickbar-transparent");
     document.body.classList.add("quickbar-transparent");
+
     invoke<string>("get_hotkey_label")
       .then(setHotkeyLabel)
       .catch(() => {});
 
+    invoke("set_quick_bar_see_screen", { enabled: seeScreenRef.current }).catch(() => {});
+
+    const onStorage = (e: StorageEvent) => {
+      if (e.key === "local_desk_theme") {
+        document.documentElement.dataset.theme = e.newValue === "dark" ? "dark" : "light";
+      }
+    };
+    window.addEventListener("storage", onStorage);
+
     return () => {
+      window.removeEventListener("storage", onStorage);
       document.documentElement.classList.remove("quickbar-transparent");
       document.body.classList.remove("quickbar-transparent");
     };
   }, []);
 
-  // Auto-size the OS window to fit compact bar vs. expanded answer card
+  // Auto-size the OS window to fit compact bar, screen preview pill, permission banner, or chat body
   useEffect(() => {
     const hasConversation = messages.length > 0 || Boolean(errorText);
     const hasImages = pendingImages.length > 0;
-    const targetHeight = hasConversation ? 480 : hasImages ? 186 : 124;
+    const showPermBanner = seeScreen && permissionMissing;
+    const showScreenBar = seeScreen && !permissionMissing;
+
+    let targetHeight = 124;
+    if (hasConversation) {
+      targetHeight = 500;
+    } else {
+      if (showPermBanner) targetHeight += 72;
+      if (showScreenBar) targetHeight += 52;
+      if (hasImages) targetHeight += 64;
+    }
 
     getCurrentWindow()
       .setSize(new LogicalSize(QUICK_WIDTH, targetHeight))
       .catch(() => {});
-  }, [messages.length, pendingImages.length, errorText]);
+  }, [
+    messages.length,
+    pendingImages.length,
+    errorText,
+    seeScreen,
+    permissionMissing,
+    screenCapture,
+    isCapturingScreen,
+  ]);
 
   useEffect(() => {
     if (messages.length > 0) {
@@ -146,7 +264,7 @@ export function QuickBarView() {
     }
   }, [messages]);
 
-  // Focus input on hotkey show, auto-hide on Esc or blur (unless pinned/streaming)
+  // Focus input & load pre-open screen capture on hotkey show; auto-hide on Esc or blur
   useEffect(() => {
     let disposed = false;
     const unsubs: Array<() => void> = [];
@@ -163,8 +281,25 @@ export function QuickBarView() {
     window.addEventListener("keydown", onKeyDown);
 
     async function wireEvents() {
-      const unShown = await listen("quick-bar-shown", () => {
+      const unShown = await listen<QuickBarShownPayload | null>("quick-bar-shown", (e) => {
         if (disposed) return;
+        const payload = e.payload;
+
+        if (seeScreenRef.current && payload) {
+          if (payload.permissionMissing) {
+            setPermissionMissing(true);
+            setScreenCapture(null);
+          } else if (payload.capture) {
+            setPermissionMissing(false);
+            setScreenCapture(payload.capture);
+            setErrorText(null);
+          } else if (payload.error) {
+            setErrorText(payload.error);
+          } else {
+            void refreshScreenCapture(false);
+          }
+        }
+
         setTimeout(() => inputRef.current?.focus(), 30);
       });
       if (disposed) return unShown();
@@ -172,7 +307,19 @@ export function QuickBarView() {
 
       const unFocus = await getCurrentWindow().onFocusChanged(({ payload: focused }) => {
         if (disposed) return;
-        if (!focused && !pinnedRef.current && !streamingRef.current) {
+        if (focused) {
+          // If the user just returned from System Settings while See Screen is enabled, re-check permission
+          if (seeScreenRef.current && permissionMissingRef.current) {
+            void refreshScreenCapture(false);
+          }
+          return;
+        }
+        if (
+          !focused &&
+          !pinnedRef.current &&
+          !streamingRef.current &&
+          !openingSettingsRef.current
+        ) {
           void invoke("hide_quick_bar");
         }
       });
@@ -231,7 +378,48 @@ export function QuickBarView() {
       window.removeEventListener("keydown", onKeyDown);
       unsubs.forEach((fn) => fn());
     };
-  }, []);
+  }, [refreshScreenCapture]);
+
+  async function handleToggleSeeScreen() {
+    const next = !seeScreen;
+    setSeeScreen(next);
+    seeScreenRef.current = next;
+
+    try {
+      localStorage.setItem(SEE_SCREEN_STORAGE_KEY, next ? "1" : "0");
+    } catch {
+      // Ignore storage write errors
+    }
+    void invoke("set_quick_bar_see_screen", { enabled: next }).catch(() => {});
+
+    if (!next) {
+      setScreenCapture(null);
+      setPermissionMissing(false);
+      return;
+    }
+
+    await refreshScreenCapture(true);
+    inputRef.current?.focus();
+  }
+
+  async function handleOpenPermissionSettings() {
+    openingSettingsRef.current = true;
+    try {
+      // Trigger one OS registration check so Local Desk appears in macOS Screen Recording settings
+      await invoke<ScreenPermissions>("check_screen_permissions", { prompt: true }).catch(
+        () => {}
+      );
+      await invoke("open_screen_permission_settings", {
+        permission: "screen_recording",
+      });
+    } catch (err) {
+      setErrorText(String(err));
+    } finally {
+      setTimeout(() => {
+        openingSettingsRef.current = false;
+      }, 600);
+    }
+  }
 
   async function handlePaste(e: React.ClipboardEvent<HTMLTextAreaElement>) {
     const items = Array.from(e.clipboardData?.items ?? []);
@@ -251,17 +439,45 @@ export function QuickBarView() {
 
   async function handleSend() {
     const trimmed = input.trim();
-    if ((!trimmed && pendingImages.length === 0) || isStreaming) return;
+    const activeScreen = seeScreen && !permissionMissing ? screenCapture : null;
+
+    if (
+      (!trimmed && pendingImages.length === 0 && !activeScreen) ||
+      isStreaming ||
+      isCapturingScreen
+    ) {
+      return;
+    }
 
     setErrorText(null);
-    const imagesToSend = pendingImages.map((img) => img.dataUrl);
-    const promptText = trimmed || "Analyze the attached image(s).";
+
+    const isScreenTurn = Boolean(activeScreen);
+    const promptText =
+      trimmed ||
+      (isScreenTurn
+        ? "Explain what is currently on my screen."
+        : "Analyze the attached image(s).");
+
+    // 1-screenshot sliding window: only send the latest screen JPEG on the current turn,
+    // and strip any prior-turn images from both UI memory and API history.
+    const currentTurnImages = isScreenTurn && activeScreen
+      ? [activeScreen.imageDataUrl]
+      : pendingImages.map((img) => img.dataUrl);
+
+    const screenContext: ScreenTurnContext | null =
+      isScreenTurn && activeScreen
+        ? {
+            frontmostApp: activeScreen.frontmostApp,
+            ocrText: activeScreen.ocrText ?? null,
+          }
+        : null;
 
     const userMsg: UiChatMessage = {
       id: crypto.randomUUID(),
       role: "user",
       content: promptText,
-      images: imagesToSend.length > 0 ? imagesToSend : undefined,
+      images: !isScreenTurn && currentTurnImages.length > 0 ? currentTurnImages : undefined,
+      screenApp: isScreenTurn && activeScreen ? activeScreen.frontmostApp : undefined,
     };
     const assistantId = crypto.randomUUID();
     const assistantPlaceholder: UiChatMessage = {
@@ -271,16 +487,21 @@ export function QuickBarView() {
       toolSteps: [],
     };
 
-    const prior = messagesRef.current.filter(
-      (m) => m.content.trim().length > 0 || (m.images && m.images.length > 0)
-    );
+    const prior = messagesRef.current
+      .filter((m) => m.content.trim().length > 0 || (m.images && m.images.length > 0))
+      .map((m) => (isScreenTurn ? { ...m, images: undefined } : m));
+
     const historyForApi = [
       ...prior.map(({ role, content, images }) => ({
         role,
         content,
-        images: images ?? [],
+        images: isScreenTurn ? [] : images ?? [],
       })),
-      { role: "user" as const, content: promptText, images: imagesToSend },
+      {
+        role: "user" as const,
+        content: promptText,
+        images: currentTurnImages,
+      },
     ];
 
     setInput("");
@@ -303,10 +524,11 @@ export function QuickBarView() {
         requestId: assistantId,
         threadId: threadIdRef.current,
         messages: historyForApi,
-        allowOnlineTools: true,
+        allowOnlineTools: allowOnline,
         responseStyle: "quick",
         language: "English",
         userName: storedUserName || null,
+        screenContext,
       });
     } catch (err) {
       activeReqRef.current = null;
@@ -324,14 +546,23 @@ export function QuickBarView() {
 
     const threadId = threadIdRef.current;
     const firstUser = nonEmpty.find((m) => m.role === "user")?.content ?? "Quick Chat";
-    const title = firstUser.slice(0, 48);
+    const title = stripBase64DataUrls(firstUser).slice(0, 48) || "Quick Chat";
+
+    // Explicitly pick non-image fields so screen capture Base64 strings never touch disk JSON
+    const diskSafeMessages: UiChatMessage[] = nonEmpty.map((m) => ({
+      id: m.id,
+      role: m.role,
+      content: stripBase64DataUrls(m.content),
+      ...(m.attachments && m.attachments.length > 0 ? { attachments: m.attachments } : {}),
+      ...(m.toolSteps && m.toolSteps.length > 0 ? { toolSteps: m.toolSteps } : {}),
+    }));
 
     const payload: StoredChatThread = {
       id: threadId,
       title,
       createdAt: createdAtRef.current,
       updatedAt: Date.now(),
-      messages: nonEmpty.map(({ images: _imgs, ...rest }) => rest),
+      messages: diskSafeMessages,
     };
 
     try {
@@ -340,11 +571,11 @@ export function QuickBarView() {
       // Proceed to main window even if save fails
     }
 
-    // Reset quick bar for next invocation
     threadIdRef.current = crypto.randomUUID();
     createdAtRef.current = Date.now();
     messagesRef.current = [];
     setMessages([]);
+    setPendingImages([]);
     setInput("");
     setErrorText(null);
 
@@ -366,6 +597,12 @@ export function QuickBarView() {
     inputRef.current?.focus();
   }
 
+  const activeScreenReady = seeScreen && !permissionMissing && Boolean(screenCapture);
+  const canSend =
+    !isStreaming &&
+    !isCapturingScreen &&
+    (input.trim().length > 0 || pendingImages.length > 0 || activeScreenReady);
+
   const lastAssistant = [...messages].reverse().find((m) => m.role === "assistant" && m.content);
 
   return (
@@ -382,6 +619,39 @@ export function QuickBarView() {
           <div className="quickbar-actions">
             <button
               type="button"
+              className={`quickbar-text-btn quickbar-with-icon quickbar-screen-toggle ${
+                seeScreen ? "active" : ""
+              }`}
+              onClick={() => void handleToggleSeeScreen()}
+              title={
+                seeScreen
+                  ? "See Screen: On (captures active screen locally)"
+                  : "See Screen: Off (click to ask about your active screen)"
+              }
+              aria-label={seeScreen ? "Disable See Screen" : "Enable See Screen"}
+              aria-pressed={seeScreen}
+            >
+              <QuickBarIcon name="screen" size={14} />
+              <span>See Screen</span>
+            </button>
+
+            <button
+              type="button"
+              className={`quickbar-icon-btn ${allowOnline ? "active" : ""}`}
+              onClick={() => setAllowOnline((v) => !v)}
+              title={
+                allowOnline
+                  ? "Web search: On (click to work offline only)"
+                  : "Web search: Off (click to enable live web lookups)"
+              }
+              aria-label={allowOnline ? "Disable web search" : "Enable web search"}
+              aria-pressed={allowOnline}
+            >
+              <QuickBarIcon name="globe" />
+            </button>
+
+            <button
+              type="button"
               className={`quickbar-icon-btn ${pinned ? "active" : ""}`}
               onClick={() => setPinned((v) => !v)}
               title={pinned ? "Pinned (stays open on blur)" : "Pin floating bar"}
@@ -390,6 +660,7 @@ export function QuickBarView() {
             >
               <QuickBarIcon name="pin" />
             </button>
+
             {messages.length > 0 && (
               <button
                 type="button"
@@ -400,6 +671,7 @@ export function QuickBarView() {
                 New
               </button>
             )}
+
             <button
               type="button"
               className="quickbar-text-btn quickbar-with-icon"
@@ -410,6 +682,7 @@ export function QuickBarView() {
               <span>Full Window</span>
               <QuickBarIcon name="open" size={13} />
             </button>
+
             <button
               type="button"
               className="quickbar-icon-btn"
@@ -422,7 +695,84 @@ export function QuickBarView() {
           </div>
         </div>
 
-        {/* Pasted Screenshot Previews */}
+        {/* Inline OS Screen Recording Permission Banner */}
+        {seeScreen && permissionMissing && (
+          <div className="quickbar-permission-banner" role="region" aria-label="Screen permission">
+            <div className="quickbar-permission-copy">
+              <strong>Screen Recording access needed</strong>
+              <span>Allow Local Desk in System Settings to read your active display locally.</span>
+            </div>
+            <div className="quickbar-permission-actions">
+              <button
+                type="button"
+                className="quickbar-perm-primary"
+                onClick={() => void handleOpenPermissionSettings()}
+              >
+                Open System Settings
+              </button>
+              <button
+                type="button"
+                className="quickbar-text-btn"
+                onClick={() => void refreshScreenCapture(false)}
+              >
+                Retry
+              </button>
+            </div>
+          </div>
+        )}
+
+        {/* Compact Removable Screen Preview Pill */}
+        {seeScreen && !permissionMissing && (
+          <div className="quickbar-screen-row">
+            {isCapturingScreen ? (
+              <div className="quickbar-screen-pill">
+                <QuickBarIcon name="loading" size={13} className="quickbar-icon-spin" />
+                <span className="quickbar-screen-app">Capturing active screen...</span>
+              </div>
+            ) : screenCapture ? (
+              <div className="quickbar-screen-pill">
+                <img
+                  src={screenCapture.imageDataUrl}
+                  alt={`Active screen: ${screenCapture.frontmostApp}`}
+                  className="quickbar-screen-thumb"
+                />
+                <span className="quickbar-screen-app" title={screenCapture.frontmostApp}>
+                  Screen · <strong>{screenCapture.frontmostApp}</strong>
+                </span>
+                {screenCapture.ocrText && <span className="quickbar-screen-ocr-tag">OCR</span>}
+                <button
+                  type="button"
+                  className="quickbar-screen-pill-btn"
+                  onClick={() => void refreshScreenCapture(false)}
+                  title="Refresh screen capture"
+                  aria-label="Refresh screen capture"
+                >
+                  <QuickBarIcon name="refresh" size={12} />
+                </button>
+                <button
+                  type="button"
+                  className="quickbar-screen-pill-btn"
+                  onClick={() => setScreenCapture(null)}
+                  title="Remove screen capture from this prompt"
+                  aria-label="Remove screen capture"
+                >
+                  <QuickBarIcon name="close" size={12} />
+                </button>
+              </div>
+            ) : (
+              <button
+                type="button"
+                className="quickbar-screen-recapture"
+                onClick={() => void refreshScreenCapture(false)}
+              >
+                <QuickBarIcon name="refresh" size={12} />
+                <span>Capture active screen</span>
+              </button>
+            )}
+          </div>
+        )}
+
+        {/* Pasted Clipboard Screenshot Previews */}
         {pendingImages.length > 0 && (
           <div className="quickbar-images">
             {pendingImages.map((img) => (
@@ -448,7 +798,11 @@ export function QuickBarView() {
             ref={inputRef}
             rows={1}
             className="quickbar-input"
-            placeholder="Ask Local Desk anything or paste a screenshot (Esc to close)..."
+            placeholder={
+              activeScreenReady && screenCapture
+                ? `Ask about ${screenCapture.frontmostApp} on your screen (Esc to close)...`
+                : "Ask Local Desk anything or paste a screenshot (Esc to close)..."
+            }
             value={input}
             autoFocus
             onChange={(e) => setInput(e.target.value)}
@@ -479,7 +833,7 @@ export function QuickBarView() {
             <button
               type="button"
               className="quickbar-send-btn"
-              disabled={!input.trim() && pendingImages.length === 0}
+              disabled={!canSend}
               onClick={() => void handleSend()}
               title="Send (Enter)"
               aria-label="Send message"
@@ -498,6 +852,13 @@ export function QuickBarView() {
               const isLast = idx === messages.length - 1;
               return (
                 <div key={m.id} className={`quickbar-msg quickbar-msg-${m.role}`}>
+                  {m.screenApp && (
+                    <div className="quickbar-msg-screen-tag">
+                      <QuickBarIcon name="screen" size={12} />
+                      <span>Screen · {m.screenApp}</span>
+                    </div>
+                  )}
+
                   {m.images && m.images.length > 0 && (
                     <div className="quickbar-msg-imgs">
                       {m.images.map((src, i) => (
@@ -513,7 +874,11 @@ export function QuickBarView() {
                           {s.status === "done" ? (
                             <QuickBarIcon name="check" size={13} />
                           ) : (
-                            <QuickBarIcon name="loading" size={13} className="quickbar-icon-spin" />
+                            <QuickBarIcon
+                              name="loading"
+                              size={13}
+                              className="quickbar-icon-spin"
+                            />
                           )}
                           <span>{s.label}</span>
                         </span>

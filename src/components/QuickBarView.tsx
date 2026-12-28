@@ -31,7 +31,8 @@ type QuickBarIconName =
   | "send"
   | "stop"
   | "check"
-  | "loading";
+  | "loading"
+  | "chevronDown";
 
 function QuickBarIcon({
   name,
@@ -124,6 +125,7 @@ function QuickBarIcon({
           <path d="M21 12a9 9 0 0 0-9-9" />
         </>
       )}
+      {name === "chevronDown" && <path d="m6 9 6 6 6-6" />}
     </svg>
   );
 }
@@ -175,7 +177,8 @@ export function QuickBarView() {
   const [permissionMissing, setPermissionMissing] = useState(false);
   const [isStreaming, setIsStreaming] = useState(false);
   const [pinned, setPinned] = useState(false);
-  const [hotkeyLabel, setHotkeyLabel] = useState("⌥ Space");
+  const [optionsOpen, setOptionsOpen] = useState(false);
+  const [showFullChat, setShowFullChat] = useState(false);
   const [copied, setCopied] = useState(false);
   const [errorText, setErrorText] = useState<string | null>(null);
 
@@ -333,6 +336,7 @@ export function QuickBarView() {
     },
     onInterruptStream: () => {
       activeReqRef.current = null;
+      streamingRef.current = false;
       void invoke("stop_chat_stream");
       setIsStreaming(false);
     },
@@ -376,10 +380,6 @@ export function QuickBarView() {
     document.documentElement.classList.add("quickbar-transparent");
     document.body.classList.add("quickbar-transparent");
 
-    invoke<string>("get_hotkey_label")
-      .then(setHotkeyLabel)
-      .catch(() => {});
-
     invoke("set_quick_bar_see_screen", { enabled: seeScreenRef.current }).catch(() => {});
 
     const onStorage = (e: StorageEvent) => {
@@ -406,6 +406,7 @@ export function QuickBarView() {
     const showVoiceStrip = voice.isListening || Boolean(voice.liveTranscript);
 
     let targetHeight = 124;
+    if (optionsOpen) targetHeight += 320;
     if (hasConversation) {
       targetHeight = 510;
     } else {
@@ -421,6 +422,7 @@ export function QuickBarView() {
       .catch(() => {});
   }, [
     messages.length,
+    optionsOpen,
     pendingImages.length,
     errorText,
     seeScreen,
@@ -437,7 +439,7 @@ export function QuickBarView() {
     if (messages.length > 0) {
       scrollEndRef.current?.scrollIntoView({ behavior: "smooth" });
     }
-  }, [messages]);
+  }, [messages, showFullChat]);
 
   // Feed streaming assistant tokens into sentence-by-sentence TTS
   useEffect(() => {
@@ -675,6 +677,7 @@ export function QuickBarView() {
     createdAtRef.current = Date.now();
     messagesRef.current = [];
     setMessages([]);
+    setShowFullChat(false);
     setPendingImages([]);
     setInput("");
     setErrorText(null);
@@ -707,6 +710,11 @@ export function QuickBarView() {
     (input.trim().length > 0 || pendingImages.length > 0 || activeScreenReady);
 
   const lastAssistant = [...messages].reverse().find((m) => m.role === "assistant" && m.content);
+  const latestUserIndex = messages.reduce(
+    (latestIndex, message, index) => (message.role === "user" ? index : latestIndex),
+    -1,
+  );
+  const visibleMessages = showFullChat ? messages : messages.slice(Math.max(0, latestUserIndex));
 
   return (
     <div className="quickbar-shell">
@@ -716,101 +724,106 @@ export function QuickBarView() {
           <div className="quickbar-brand" data-tauri-drag-region>
             <span className="quickbar-dot" />
             <span>Local Desk</span>
-            <kbd className="quickbar-kbd">{hotkeyLabel}</kbd>
           </div>
 
           <div className="quickbar-actions">
-            <button
-              type="button"
-              className={`quickbar-text-btn quickbar-with-icon quickbar-screen-toggle ${
-                seeScreen ? "active" : ""
-              }`}
-              onClick={() => void handleToggleSeeScreen()}
-              title={
-                seeScreen
-                  ? "See Screen: On (auto-refreshes screen when you speak)"
-                  : "See Screen: Off (click to let Local Desk see your active screen)"
-              }
-              aria-label={seeScreen ? "Disable See Screen" : "Enable See Screen"}
-              aria-pressed={seeScreen}
-            >
-              <QuickBarIcon name="screen" size={14} />
-              <span>See Screen</span>
-            </button>
-
-            <button
-              type="button"
-              className={`quickbar-text-btn quickbar-handsfree-toggle ${
-                voice.handsFree ? "active" : ""
-              }`}
-              onClick={() => void voice.toggleHandsFree()}
-              title={
-                voice.handsFree
-                  ? "Hands-Free Voice Loop: On (auto-listens after speaking)"
-                  : "Enable Hands-Free continuous voice conversation"
-              }
-              aria-pressed={voice.handsFree}
-            >
-              Hands-Free
-            </button>
-
-            <button
-              type="button"
-              className={`quickbar-icon-btn ${voice.ttsEnabled ? "active" : ""} ${
-                voice.isSpeaking ? "is-speaking" : ""
-              }`}
-              onClick={() => {
-                if (voice.isSpeaking) {
-                  void voice.stopSpeaking();
-                } else {
-                  voice.toggleTts();
-                }
-              }}
-              title={
-                voice.isSpeaking
-                  ? "Speaking (click to mute immediately)"
-                  : voice.ttsEnabled
-                  ? "Spoken replies: On"
-                  : "Spoken replies: Off"
-              }
-              aria-label={voice.ttsEnabled ? "Disable spoken replies" : "Enable spoken replies"}
-              aria-pressed={voice.ttsEnabled}
-            >
-              <QuickBarIcon name={voice.ttsEnabled ? "speaker" : "speakerOff"} />
-            </button>
-
-            <button
-              type="button"
-              className={`quickbar-icon-btn ${allowOnline ? "active" : ""}`}
-              onClick={() => setAllowOnline((v) => !v)}
-              title={
-                allowOnline
-                  ? "Web search: On (click to work offline only)"
-                  : "Web search: Off (click to enable live web lookups)"
-              }
-              aria-label={allowOnline ? "Disable web search" : "Enable web search"}
-              aria-pressed={allowOnline}
-            >
-              <QuickBarIcon name="globe" />
-            </button>
-
-            <button
-              type="button"
-              className={`quickbar-icon-btn ${pinned ? "active" : ""}`}
-              onClick={() => setPinned((v) => !v)}
-              title={pinned ? "Pinned (stays open on blur)" : "Pin floating bar"}
-              aria-label={pinned ? "Unpin quick bar" : "Pin quick bar"}
-              aria-pressed={pinned}
-            >
-              <QuickBarIcon name="pin" />
-            </button>
+            <div className="quickbar-options">
+              <button
+                type="button"
+                className={`quickbar-text-btn quickbar-options-trigger ${
+                  optionsOpen ? "active" : ""
+                }`}
+                onClick={() => setOptionsOpen((open) => !open)}
+                aria-expanded={optionsOpen}
+                aria-controls="quickbar-options-panel"
+              >
+                <span>Options</span>
+                <QuickBarIcon
+                  name="chevronDown"
+                  size={12}
+                  className="quickbar-options-chevron"
+                />
+              </button>
+              {optionsOpen && (
+                <div
+                  className="quickbar-options-panel"
+                  id="quickbar-options-panel"
+                  aria-label="Quickbar options"
+                >
+                  <div className="quickbar-options-heading">Quick settings</div>
+                  <button
+                    type="button"
+                    className="quickbar-option-row"
+                    onClick={() => void handleToggleSeeScreen()}
+                    aria-pressed={seeScreen}
+                  >
+                    <QuickBarIcon name="screen" size={15} />
+                    <span>See screen</span>
+                    <span className="quickbar-option-status">{seeScreen ? "On" : "Off"}</span>
+                  </button>
+                  <button
+                    type="button"
+                    className="quickbar-option-row"
+                    onClick={() => void voice.toggleHandsFree()}
+                    aria-pressed={voice.handsFree}
+                  >
+                    <QuickBarIcon name="mic" size={15} />
+                    <span>Hands-free voice</span>
+                    <span className="quickbar-option-status">
+                      {voice.handsFree ? "On" : "Off"}
+                    </span>
+                  </button>
+                  <button
+                    type="button"
+                    className="quickbar-option-row"
+                    onClick={() => {
+                      if (voice.isSpeaking) {
+                        void voice.stopSpeaking();
+                      } else {
+                        voice.toggleTts();
+                      }
+                    }}
+                    aria-pressed={voice.ttsEnabled}
+                  >
+                    <QuickBarIcon
+                      name={voice.ttsEnabled ? "speaker" : "speakerOff"}
+                      size={15}
+                    />
+                    <span>Read replies aloud</span>
+                    <span className="quickbar-option-status">
+                      {voice.ttsEnabled ? "On" : "Off"}
+                    </span>
+                  </button>
+                  <button
+                    type="button"
+                    className="quickbar-option-row"
+                    onClick={() => setAllowOnline((value) => !value)}
+                    aria-pressed={allowOnline}
+                  >
+                    <QuickBarIcon name="globe" size={15} />
+                    <span>Web search</span>
+                    <span className="quickbar-option-status">{allowOnline ? "On" : "Off"}</span>
+                  </button>
+                  <button
+                    type="button"
+                    className="quickbar-option-row"
+                    onClick={() => setPinned((value) => !value)}
+                    aria-pressed={pinned}
+                  >
+                    <QuickBarIcon name="pin" size={15} />
+                    <span>Keep open</span>
+                    <span className="quickbar-option-status">{pinned ? "On" : "Off"}</span>
+                  </button>
+                </div>
+              )}
+            </div>
 
             {messages.length > 0 && (
               <button
                 type="button"
-                className="quickbar-text-btn"
+                className="quickbar-text-btn quickbar-header-btn"
                 onClick={handleClear}
-                title="Start a fresh quick prompt"
+                title="Start a new chat"
               >
                 New
               </button>
@@ -818,18 +831,17 @@ export function QuickBarView() {
 
             <button
               type="button"
-              className="quickbar-text-btn quickbar-with-icon"
+              className="quickbar-icon-btn quickbar-header-icon"
               onClick={() => void handleOpenInFullWindow()}
               title="Continue in full Local Desk window"
               aria-label="Continue in full Local Desk window"
             >
-              <span>Full Window</span>
               <QuickBarIcon name="open" size={13} />
             </button>
 
             <button
               type="button"
-              className="quickbar-icon-btn"
+              className="quickbar-icon-btn quickbar-header-icon"
               onClick={() => {
                 void voice.cancelListening();
                 void voice.stopSpeaking();
@@ -1069,8 +1081,19 @@ export function QuickBarView() {
               <div className="quickbar-error">{errorText || voice.voiceError}</div>
             )}
 
-            {messages.map((m, idx) => {
-              const isLast = idx === messages.length - 1;
+            {messages.length > 1 && (
+              <button
+                type="button"
+                className="quickbar-text-btn quickbar-history-toggle"
+                onClick={() => setShowFullChat((showing) => !showing)}
+                aria-expanded={showFullChat}
+              >
+                {showFullChat ? "Show latest chat" : `Show full chat (${messages.length} messages)`}
+              </button>
+            )}
+
+            {visibleMessages.map((m, idx) => {
+              const isLast = idx === visibleMessages.length - 1;
               return (
                 <div key={m.id} className={`quickbar-msg quickbar-msg-${m.role}`}>
                   {m.screenApp && (

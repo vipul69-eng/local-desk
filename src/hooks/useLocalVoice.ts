@@ -49,6 +49,24 @@ function cleanSpeechTextClient(raw: string): string {
     .trim();
 }
 
+function isQuietVoiceCommand(raw: string): boolean {
+  const command = raw
+    .trim()
+    .toLowerCase()
+    .replace(/[.!?…]+$/g, "")
+    .replace(/[,\s]+/g, " ");
+  return /^(?:(?:please|hey local desk|local desk) )?(?:quiet|be quiet|stop speaking|stop talking|turn (?:the )?voice(?: mode)? off|turn off voice(?: mode)?|disable voice(?: mode)?|no more voice)$/.test(
+    command,
+  );
+}
+
+function isAssistantSpeechEcho(transcript: string, assistantText: string): boolean {
+  const normalize = (text: string) => text.toLowerCase().replace(/[^\p{L}\p{N}]+/gu, " ").trim();
+  const heard = normalize(transcript);
+  const spoken = normalize(assistantText);
+  return heard.length >= 14 && heard.split(" ").length >= 3 && spoken.includes(heard);
+}
+
 export function useLocalVoice({
   windowLabel,
   languageName,
@@ -85,9 +103,11 @@ export function useLocalVoice({
 
   const browserRecRef = useRef<BrowserSpeechRecognition | null>(null);
   const browserLatestTextRef = useRef("");
+  const listenerStartInFlightRef = useRef(false);
+  const handsFreeRetryBlockedRef = useRef(false);
+  const assistantSpeechTextRef = useRef("");
   const spokenCursorRef = useRef(0);
   const firstSentenceInTurnRef = useRef(true);
-  const awaitingHandsFreeReplyRef = useRef(false);
 
   ttsEnabledRef.current = ttsEnabled;
   handsFreeRef.current = handsFree;
@@ -157,6 +177,7 @@ export function useLocalVoice({
   /// Feed the assistant's growing `content` string during streaming; speaks completed sentences immediately.
   const feedAssistantStream = useCallback(
     (fullText: string, streamDone: boolean) => {
+      assistantSpeechTextRef.current = cleanSpeechTextClient(fullText);
       if (!ttsEnabledRef.current) return;
 
       // Avoid speaking mid-code-fence; wait until fence closes or stream finishes
@@ -272,105 +293,173 @@ export function useLocalVoice({
     []
   );
 
+  function handleFinalTranscript(rawTranscript: string) {
+    const transcript = rawTranscript.trim();
+    if (!transcript) return;
+
+    if (isQuietVoiceCommand(transcript)) {
+      setHandsFree(false);
+      handsFreeRef.current = false;
+      handsFreeRetryBlockedRef.current = false;
+      setTtsEnabled(false);
+      ttsEnabledRef.current = false;
+      try {
+        localStorage.setItem(storageKeyTts, "0");
+      } catch {
+        // Voice mode is still disabled for this session when storage is unavailable.
+      }
+      if (isStreamingRef.current) {
+        onInterruptRef.current?.();
+      }
+      setIsListening(false);
+      setLiveTranscript("");
+      setMicLevel(0);
+      browserLatestTextRef.current = "";
+      browserRecRef.current?.abort();
+      browserRecRef.current = null;
+      void invoke("cancel_voice_listening").catch(() => {});
+      void stopSpeaking();
+      return;
+    }
+
+    if (
+      handsFreeRef.current &&
+      isAssistantSpeechEcho(transcript, assistantSpeechTextRef.current)
+    ) {
+      return;
+    }
+
+    if (handsFreeRef.current && (isStreamingRef.current || isSpeakingRef.current)) {
+      if (isStreamingRef.current) {
+        onInterruptRef.current?.();
+      }
+      void stopSpeaking();
+    }
+    void onFinalRef.current(transcript);
+  }
+
   const startListening = useCallback(
-    async (autoEnableTts = true) => {
-      setVoiceError(null);
+    async (autoEnableTts = true, interruptActive = true, handsFreeOnly = false) => {
+      if (isListeningRef.current || listenerStartInFlightRef.current) return;
+      listenerStartInFlightRef.current = true;
 
-      // Instant barge-in: cut off active TTS and any in-flight LLM stream
-      await stopSpeaking();
-      if (isStreamingRef.current && onInterruptRef.current) {
-        onInterruptRef.current();
-      }
+      try {
+        setVoiceError(null);
 
-      if (autoEnableTts && !ttsEnabledRef.current) {
-        setTtsEnabled(true);
-        ttsEnabledRef.current = true;
-        try {
-          localStorage.setItem(storageKeyTts, "1");
-        } catch {
-          // Ignore localStorage error
+        if (interruptActive) {
+          await stopSpeaking();
+          if (isStreamingRef.current && onInterruptRef.current) {
+            onInterruptRef.current();
+          }
         }
-      }
 
-      const st = await checkPermissions(true);
-      if (!st) return;
+        if (autoEnableTts && !ttsEnabledRef.current) {
+          setTtsEnabled(true);
+          ttsEnabledRef.current = true;
+          try {
+            localStorage.setItem(storageKeyTts, "1");
+          } catch {
+            // Ignore localStorage error
+          }
+        }
 
-      if (st.nativeSttSupported) {
-        if (!st.micPermission) {
-          setMissingPermission("microphone");
+        const st = await checkPermissions(!handsFreeOnly || autoEnableTts);
+        if (!st || (handsFreeOnly && !handsFreeRef.current)) {
+          if (handsFreeOnly && handsFreeRef.current) {
+            handsFreeRetryBlockedRef.current = true;
+          }
           return;
         }
-        if (!st.speechPermission) {
-          setMissingPermission("speech");
+
+        if (st.nativeSttSupported) {
+          if (!st.micPermission) {
+            setMissingPermission("microphone");
+            if (handsFreeOnly) handsFreeRetryBlockedRef.current = true;
+            return;
+          }
+          if (!st.speechPermission) {
+            setMissingPermission("speech");
+            if (handsFreeOnly) handsFreeRetryBlockedRef.current = true;
+            return;
+          }
+
+          setLiveTranscript("");
+          setMicLevel(0);
+          try {
+            await invoke("start_voice_listening", {
+              windowLabel,
+              language: languageRef.current,
+              autoStopOnSilence: true,
+            });
+            if (handsFreeOnly && !handsFreeRef.current) {
+              await invoke("cancel_voice_listening");
+              return;
+            }
+            setIsListening(true);
+          } catch (err) {
+            setIsListening(false);
+            setVoiceError(String(err));
+            if (handsFreeOnly) handsFreeRetryBlockedRef.current = true;
+          }
           return;
         }
 
-        setLiveTranscript("");
-        setMicLevel(0);
+        // Browser Web Speech API fallback (Windows WebView2 / Linux)
+        const SpeechRecCtor =
+          (window as any).SpeechRecognition || (window as any).webkitSpeechRecognition;
+        if (!SpeechRecCtor) {
+          setVoiceError("Speech recognition is not supported in this system WebView.");
+          if (handsFreeOnly) handsFreeRetryBlockedRef.current = true;
+          return;
+        }
+
         try {
-          await invoke("start_voice_listening", {
-            windowLabel,
-            language: languageRef.current,
-            autoStopOnSilence: true,
-          });
+          browserRecRef.current?.abort();
+          const rec: BrowserSpeechRecognition = new SpeechRecCtor();
+          rec.lang = mapLanguageToBcp47(languageRef.current);
+          rec.continuous = false;
+          rec.interimResults = true;
+          browserLatestTextRef.current = "";
+          setLiveTranscript("");
+
+          rec.onresult = (ev: any) => {
+            let combined = "";
+            for (let i = 0; i < ev.results.length; i++) {
+              combined += ev.results[i][0].transcript;
+            }
+            const clean = combined.trim();
+            browserLatestTextRef.current = clean;
+            setLiveTranscript(clean);
+          };
+          rec.onerror = (ev: any) => {
+            if (ev?.error && ev.error !== "no-speech" && ev.error !== "aborted") {
+              setVoiceError(`Voice error: ${ev.error}`);
+              if (handsFreeOnly) handsFreeRetryBlockedRef.current = true;
+            }
+            setIsListening(false);
+          };
+          rec.onend = () => {
+            setIsListening(false);
+            setMicLevel(0);
+            const finalTxt = browserLatestTextRef.current.trim();
+            browserLatestTextRef.current = "";
+            setLiveTranscript("");
+            if (finalTxt) {
+              handleFinalTranscript(finalTxt);
+            }
+          };
+
+          if (handsFreeOnly && !handsFreeRef.current) return;
+          browserRecRef.current = rec;
+          rec.start();
           setIsListening(true);
         } catch (err) {
           setIsListening(false);
           setVoiceError(String(err));
+          if (handsFreeOnly) handsFreeRetryBlockedRef.current = true;
         }
-        return;
-      }
-
-      // Browser Web Speech API fallback (Windows WebView2 / Linux)
-      const SpeechRecCtor =
-        (window as any).SpeechRecognition || (window as any).webkitSpeechRecognition;
-      if (!SpeechRecCtor) {
-        setVoiceError("Speech recognition is not supported in this system WebView.");
-        return;
-      }
-
-      try {
-        browserRecRef.current?.abort();
-        const rec: BrowserSpeechRecognition = new SpeechRecCtor();
-        rec.lang = mapLanguageToBcp47(languageRef.current);
-        rec.continuous = false;
-        rec.interimResults = true;
-        browserLatestTextRef.current = "";
-        setLiveTranscript("");
-
-        rec.onresult = (ev: any) => {
-          let combined = "";
-          for (let i = 0; i < ev.results.length; i++) {
-            combined += ev.results[i][0].transcript;
-          }
-          const clean = combined.trim();
-          browserLatestTextRef.current = clean;
-          setLiveTranscript(clean);
-        };
-        rec.onerror = (ev: any) => {
-          if (ev?.error && ev.error !== "no-speech" && ev.error !== "aborted") {
-            setVoiceError(`Voice error: ${ev.error}`);
-          }
-          setIsListening(false);
-        };
-        rec.onend = () => {
-          setIsListening(false);
-          setMicLevel(0);
-          const finalTxt = browserLatestTextRef.current.trim();
-          browserLatestTextRef.current = "";
-          setLiveTranscript("");
-          if (finalTxt) {
-            awaitingHandsFreeReplyRef.current = handsFreeRef.current;
-            void onFinalRef.current(finalTxt);
-          }
-        };
-
-        browserRecRef.current = rec;
-        rec.start();
-        setIsListening(true);
-      } catch (err) {
-        setIsListening(false);
-        setVoiceError(String(err));
+      } finally {
+        listenerStartInFlightRef.current = false;
       }
     },
     [checkPermissions, stopSpeaking, storageKeyTts, windowLabel]
@@ -388,10 +477,10 @@ export function useLocalVoice({
   const cancelListening = useCallback(async () => {
     setHandsFree(false);
     handsFreeRef.current = false;
-    awaitingHandsFreeReplyRef.current = false;
     setIsListening(false);
     setLiveTranscript("");
     setMicLevel(0);
+    browserLatestTextRef.current = "";
     if (browserRecRef.current) {
       browserRecRef.current.abort();
       browserRecRef.current = null;
@@ -428,6 +517,7 @@ export function useLocalVoice({
     setHandsFree(next);
     handsFreeRef.current = next;
     if (next) {
+      handsFreeRetryBlockedRef.current = false;
       if (!ttsEnabledRef.current) {
         setTtsEnabled(true);
         ttsEnabledRef.current = true;
@@ -437,11 +527,8 @@ export function useLocalVoice({
           // Ignore storage errors
         }
       }
-      if (!isListeningRef.current && !isStreamingRef.current && !isSpeakingRef.current) {
-        await startListening(true);
-      }
+      await startListening(true, false, true);
     } else {
-      awaitingHandsFreeReplyRef.current = false;
       if (isListeningRef.current) {
         await cancelListening();
       }
@@ -474,8 +561,7 @@ export function useLocalVoice({
         setLiveTranscript("");
         const trimmed = text.trim();
         if (trimmed.length > 0) {
-          awaitingHandsFreeReplyRef.current = handsFreeRef.current;
-          void onFinalRef.current(trimmed);
+          handleFinalTranscript(trimmed);
         }
       });
       if (disposed) return unTranscript();
@@ -500,6 +586,7 @@ export function useLocalVoice({
         setIsListening(false);
         setMicLevel(0);
         setVoiceError(e.payload.message);
+        if (handsFreeRef.current) handsFreeRetryBlockedRef.current = true;
       });
       if (disposed) return unErr();
       unsubs.push(unErr);
@@ -513,30 +600,17 @@ export function useLocalVoice({
     };
   }, [checkPermissions, windowLabel]);
 
-  // Hands-Free continuous loop: once assistant finishes BOTH streaming AND speaking, re-open mic
+  // Keep the hands-free mic available during replies so a new transcript can interrupt them.
   useEffect(() => {
-    if (
-      handsFree &&
-      awaitingHandsFreeReplyRef.current &&
-      !isStreaming &&
-      !isSpeaking &&
-      !isListening
-    ) {
+    if (handsFree && !isListening && !handsFreeRetryBlockedRef.current) {
       const timer = setTimeout(() => {
-        if (
-          handsFreeRef.current &&
-          awaitingHandsFreeReplyRef.current &&
-          !isStreamingRef.current &&
-          !isSpeakingRef.current &&
-          !isListeningRef.current
-        ) {
-          awaitingHandsFreeReplyRef.current = false;
-          void startListening(true);
+        if (handsFreeRef.current && !isListeningRef.current) {
+          void startListening(false, false, true);
         }
-      }, 280);
+      }, 450);
       return () => clearTimeout(timer);
     }
-  }, [handsFree, isStreaming, isSpeaking, isListening, startListening]);
+  }, [handsFree, isListening, startListening]);
 
   return {
     ttsEnabled,

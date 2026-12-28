@@ -154,6 +154,17 @@ pub struct QuickBarShownPayload {
     pub error: Option<String>,
 }
 
+#[derive(Serialize, Deserialize, Clone, Debug)]
+#[serde(rename_all = "camelCase")]
+pub struct OverlayTargetPayload {
+    pub monitor_bounds: screen::MonitorLogicalBounds,
+    pub rect: Option<accessibility::LogicalRect>,
+    pub label: Option<String>,
+    pub step_text: Option<String>,
+    pub style: String, // "guide" | "pilot" | "confirm"
+    pub updated_at_ms: i64,
+}
+
 struct AtomicResetGuard(Arc<AtomicBool>);
 impl Drop for AtomicResetGuard {
     fn drop(&mut self) {
@@ -283,6 +294,7 @@ pub struct AppState {
     pub active_embeddings: Arc<AtomicUsize>,
     pub quick_bar_see_screen: Arc<AtomicBool>,
     pub quick_bar_opening: Arc<AtomicBool>,
+    pub overlay_target: Arc<StdMutex<Option<OverlayTargetPayload>>>,
     pub shutting_down: Arc<AtomicBool>,
     pub http: reqwest::Client,
 }
@@ -1853,11 +1865,21 @@ pub fn kill_sidecar_sync(app: &AppHandle) {
 const QUICK_BAR_LABEL: &str = "quick-bar";
 const QUICK_BAR_WIDTH: f64 = 640.0;
 const QUICK_BAR_COMPACT_HEIGHT: f64 = 124.0;
+const SCREEN_OVERLAY_LABEL: &str = "screen-overlay";
 
 #[cfg(target_os = "macos")]
 extern "C" {
     fn macos_configure_floating_window(ns_window_ptr: *mut std::ffi::c_void);
     fn macos_show_floating_window(ns_window_ptr: *mut std::ffi::c_void);
+    fn macos_configure_overlay_window(ns_window_ptr: *mut std::ffi::c_void);
+    fn macos_show_overlay_window(
+        ns_window_ptr: *mut std::ffi::c_void,
+        logical_x: f64,
+        logical_y: f64,
+        logical_w: f64,
+        logical_h: f64,
+    );
+    fn macos_hide_overlay_window(ns_window_ptr: *mut std::ffi::c_void);
 }
 
 fn create_quick_bar_window(app: &AppHandle) -> Result<WebviewWindow, String> {
@@ -2082,6 +2104,204 @@ fn get_hotkey_label() -> String {
     }
 }
 
+fn create_screen_overlay_window(app: &AppHandle) -> Result<WebviewWindow, String> {
+    if let Some(existing) = app.get_webview_window(SCREEN_OVERLAY_LABEL) {
+        return Ok(existing);
+    }
+
+    let win = WebviewWindowBuilder::new(
+        app,
+        SCREEN_OVERLAY_LABEL,
+        WebviewUrl::App("index.html".into()),
+    )
+    .title("Local Desk Screen Overlay")
+    .inner_size(800.0, 600.0)
+    .resizable(false)
+    .decorations(false)
+    .transparent(true)
+    .shadow(false)
+    .always_on_top(true)
+    .visible_on_all_workspaces(true)
+    .skip_taskbar(true)
+    .focusable(false)
+    .visible(false)
+    .build()
+    .map_err(|e| format!("Failed creating screen-overlay window: {e}"))?;
+
+    let _ = win.set_ignore_cursor_events(true);
+
+    #[cfg(target_os = "macos")]
+    if let Ok(ns_win) = win.ns_window() {
+        unsafe {
+            macos_configure_overlay_window(ns_win);
+        }
+    }
+
+    let win_for_close = win.clone();
+    win.on_window_event(move |event| {
+        if let WindowEvent::CloseRequested { api, .. } = event {
+            api.prevent_close();
+            let _ = win_for_close.hide();
+        }
+    });
+
+    Ok(win)
+}
+
+#[cfg(not(target_os = "macos"))]
+fn resolve_physical_monitor_rect(
+    app: &AppHandle,
+    bounds: &screen::MonitorLogicalBounds,
+) -> (i32, i32, u32, u32) {
+    let target_cx = bounds.x + bounds.width * 0.5;
+    let target_cy = bounds.y + bounds.height * 0.5;
+
+    if let Ok(monitors) = app.available_monitors() {
+        let mut best: Option<(f64, tauri::Monitor)> = None;
+        for m in monitors {
+            let scale = if m.scale_factor().is_finite() && m.scale_factor() > 0.0 {
+                m.scale_factor()
+            } else {
+                1.0
+            };
+            let mp = m.position();
+            let ms = m.size();
+            let mcx = (mp.x as f64) / scale + ((ms.width as f64) / scale) * 0.5;
+            let mcy = (mp.y as f64) / scale + ((ms.height as f64) / scale) * 0.5;
+            let dist = (mcx - target_cx).hypot(mcy - target_cy);
+            if best.as_ref().map(|(d, _)| dist < *d).unwrap_or(true) {
+                best = Some((dist, m));
+            }
+        }
+        if let Some((dist, matched)) = best {
+            if dist < 200.0 {
+                let mp = matched.position();
+                let ms = matched.size();
+                return (mp.x, mp.y, ms.width.max(1), ms.height.max(1));
+            }
+        }
+    }
+
+    let scale = if bounds.scale_factor.is_finite() && bounds.scale_factor > 0.0 {
+        bounds.scale_factor
+    } else {
+        1.0
+    };
+    let px = (bounds.x * scale).round() as i32;
+    let py = (bounds.y * scale).round() as i32;
+    let pw = ((bounds.width * scale).round().max(1.0)) as u32;
+    let ph = ((bounds.height * scale).round().max(1.0)) as u32;
+    (px, py, pw, ph)
+}
+
+pub fn present_overlay_target(
+    app: &AppHandle,
+    state: &AppState,
+    monitor_bounds: Option<screen::MonitorLogicalBounds>,
+    rect: Option<accessibility::LogicalRect>,
+    label: Option<String>,
+    step_text: Option<String>,
+    style: Option<String>,
+) -> Result<(), String> {
+    let resolved_bounds = match monitor_bounds {
+        Some(b) if b.width > 1.0 && b.height > 1.0 => b,
+        _ => screen::resolve_active_monitor_bounds(app)?.logical,
+    };
+
+    let payload = OverlayTargetPayload {
+        monitor_bounds: resolved_bounds.clone(),
+        rect,
+        label: label.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()),
+        step_text: step_text
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty()),
+        style: style
+            .map(|s| s.trim().to_lowercase())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "guide".into()),
+        updated_at_ms: chrono::Utc::now().timestamp_millis(),
+    };
+
+    if let Ok(mut slot) = state.overlay_target.lock() {
+        *slot = Some(payload.clone());
+    }
+
+    let win = create_screen_overlay_window(app)?;
+    let _ = win.set_ignore_cursor_events(true);
+
+    #[cfg(target_os = "macos")]
+    {
+        if let Ok(ns_win) = win.ns_window() {
+            unsafe {
+                macos_show_overlay_window(
+                    ns_win,
+                    resolved_bounds.x,
+                    resolved_bounds.y,
+                    resolved_bounds.width,
+                    resolved_bounds.height,
+                );
+            }
+        }
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    {
+        let (px, py, pw, ph) = resolve_physical_monitor_rect(app, &resolved_bounds);
+        // Set position before and after size so Windows updates per-monitor DPI scaling cleanly
+        let _ = win.set_position(Position::Physical(PhysicalPosition::new(px, py)));
+        let _ = win.set_size(tauri::Size::Physical(tauri::PhysicalSize::new(pw, ph)));
+        let _ = win.set_position(Position::Physical(PhysicalPosition::new(px, py)));
+        let _ = win.show();
+        let _ = win.set_ignore_cursor_events(true);
+    }
+
+    let _ = win.emit("screen-overlay-update", &payload);
+    Ok(())
+}
+
+pub fn hide_and_clear_overlay(app: &AppHandle, state: &AppState) {
+    if let Ok(mut slot) = state.overlay_target.lock() {
+        *slot = None;
+    }
+    if let Some(win) = app.get_webview_window(SCREEN_OVERLAY_LABEL) {
+        let _ = win.emit("screen-overlay-clear", ());
+        #[cfg(target_os = "macos")]
+        if let Ok(ns_win) = win.ns_window() {
+            unsafe {
+                macos_hide_overlay_window(ns_win);
+            }
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = win.hide();
+        }
+    }
+}
+
+#[tauri::command]
+async fn show_overlay_target(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    monitor_bounds: Option<screen::MonitorLogicalBounds>,
+    rect: Option<accessibility::LogicalRect>,
+    label: Option<String>,
+    step_text: Option<String>,
+    style: Option<String>,
+) -> Result<(), String> {
+    present_overlay_target(&app, &state, monitor_bounds, rect, label, step_text, style)
+}
+
+#[tauri::command]
+async fn clear_overlay(app: AppHandle, state: State<'_, AppState>) -> Result<(), String> {
+    hide_and_clear_overlay(&app, &state);
+    Ok(())
+}
+
+#[tauri::command]
+fn get_overlay_state(state: State<'_, AppState>) -> Option<OverlayTargetPayload> {
+    state.overlay_target.lock().ok().and_then(|s| s.clone())
+}
+
 pub fn build_app() -> tauri::App {
     let http = reqwest::Client::builder()
         .connect_timeout(Duration::from_secs(10))
@@ -2115,6 +2335,7 @@ pub fn build_app() -> tauri::App {
         active_embeddings,
         quick_bar_see_screen: Arc::new(AtomicBool::new(false)),
         quick_bar_opening: Arc::new(AtomicBool::new(false)),
+        overlay_target: Arc::new(StdMutex::new(None)),
         shutting_down,
         http,
     };
@@ -2134,7 +2355,7 @@ pub fn build_app() -> tauri::App {
         .manage(app_state)
         .setup(move |app| {
             let _ = create_quick_bar_window(app.handle());
-
+            let _ = create_screen_overlay_window(app.handle());
             #[cfg(target_os = "macos")]
             let hotkey = Shortcut::new(Some(Modifiers::ALT), Code::Space);
             #[cfg(not(target_os = "macos"))]
@@ -2230,9 +2451,13 @@ pub fn build_app() -> tauri::App {
             open_main_window,
             get_hotkey_label,
             set_quick_bar_see_screen,
+            show_overlay_target,
+            clear_overlay,
+            get_overlay_state,
             screen::check_screen_permissions,
             screen::open_screen_permission_settings,
             screen::capture_active_screen,
+            screen::capture_set_of_mark,
             accessibility::inspect_active_ui,
         ])
         .build(tauri::generate_context!())

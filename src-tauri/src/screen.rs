@@ -75,6 +75,22 @@ pub fn find_active_monitor(app: &AppHandle) -> Option<Monitor> {
         .or_else(|| monitors.into_iter().next())
 }
 
+#[derive(Clone, Debug)]
+pub(crate) struct ResolvedMonitor {
+    pub phys_x: i32,
+    pub phys_y: i32,
+    pub phys_width: u32,
+    pub phys_height: u32,
+    pub logical: MonitorLogicalBounds,
+}
+
+pub(crate) struct RawScreenCapture {
+    pub jpeg_bytes: Vec<u8>,
+    pub width: u32,
+    pub height: u32,
+    pub frontmost_app: String,
+}
+
 fn resolve_active_monitor_bounds(app: &AppHandle) -> Result<ResolvedMonitor, String> {
     let mon = find_active_monitor(app)
         .ok_or_else(|| "Could not detect an active display monitor.".to_string())?;
@@ -103,6 +119,10 @@ fn resolve_active_monitor_bounds(app: &AppHandle) -> Result<ResolvedMonitor, Str
         phys_height: ms.height.max(1),
         logical,
     })
+}
+
+pub(crate) fn capture_monitor_raw(target: &ResolvedMonitor) -> Result<RawScreenCapture, String> {
+    platform_capture_monitor(target)
 }
 
 // ---------------- TAURI COMMANDS ----------------

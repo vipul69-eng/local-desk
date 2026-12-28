@@ -1,3 +1,4 @@
+import { useEffect, useState } from "react";
 import { ChatView } from "./components/ChatView";
 import { ModelSetupCard } from "./components/ModalSetupCard";
 import { useLocalAi } from "./hooks/useLocalAi";
@@ -5,8 +6,31 @@ import { getCurrentWindow } from "@tauri-apps/api/window";
 import { QuickBarView } from "./components/QuickBarView";
 import "./styles.css";
 
+type Theme = "light" | "dark";
+
+function getInitialTheme(): Theme {
+  let theme: Theme = "light";
+  try {
+    theme = localStorage.getItem("local_desk_theme") === "dark" ? "dark" : "light";
+  } catch {
+    // Keep the default light theme when storage is unavailable.
+  }
+  document.documentElement.dataset.theme = theme;
+  return theme;
+}
+
 export default function App() {
+  const [theme, setTheme] = useState<Theme>(getInitialTheme);
   const ai = useLocalAi();
+
+  useEffect(() => {
+    document.documentElement.dataset.theme = theme;
+    try {
+      localStorage.setItem("local_desk_theme", theme);
+    } catch {
+      // Theme still applies for this session when storage is unavailable.
+    }
+  }, [theme]);
 
   if (getCurrentWindow().label === "quick-bar") {
     return <QuickBarView />;
@@ -38,6 +62,8 @@ export default function App() {
 
   return (
     <ChatView
+      theme={theme}
+      onToggleTheme={() => setTheme((current) => current === "dark" ? "light" : "dark")}
       serverStatus={ai.serverStatus}
       allowOnlineTools={ai.allowOnlineTools}
       assistantMode={ai.assistantMode}

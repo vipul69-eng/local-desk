@@ -4,6 +4,7 @@ import { listen } from "@tauri-apps/api/event";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { openPath } from "@tauri-apps/plugin-opener";
 import { LANGUAGE_OPTIONS } from "../hooks/useLocalAi";
+import { AttachmentIcon } from "./AttachmentIcon";
 import type {
   AssistantModeId,
   ArchivedAttachment,
@@ -28,6 +29,8 @@ interface PendingImage {
 }
 
 interface Props {
+  theme: "light" | "dark";
+  onToggleTheme: () => void;
   serverStatus: ServerStatus;
   allowOnlineTools: boolean;
   assistantMode: AssistantModeId;
@@ -173,6 +176,8 @@ function getContextualFollowUps(
 }
 
 export function ChatView({
+  theme,
+  onToggleTheme,
   serverStatus,
   allowOnlineTools,
   assistantMode,
@@ -200,7 +205,7 @@ export function ChatView({
   onDismissError,
 }: Props) {
   const [input, setInput] = useState("");
-  const [historyOpen, setHistoryOpen] = useState(false);
+  const [sidebarExpanded, setSidebarExpanded] = useState(true);
   const [modeMenuOpen, setModeMenuOpen] = useState(false);
   const [langMenuOpen, setLangMenuOpen] = useState(false);
   const [profileModalOpen, setProfileModalOpen] = useState(false);
@@ -210,6 +215,7 @@ export function ChatView({
   const [attachmentLibraryOpen, setAttachmentLibraryOpen] = useState(false);
   const [archivedAttachments, setArchivedAttachments] = useState<ArchivedAttachment[]>([]);
   const [attachmentError, setAttachmentError] = useState<string | null>(null);
+  const [previewImage, setPreviewImage] = useState<string | null>(null);
 
   const [indexedDocs, setIndexedDocs] = useState<IndexedDocument[]>([]);
   const [indexingStatus, setIndexingStatus] = useState<string | null>(null);
@@ -252,7 +258,7 @@ export function ChatView({
     });
   }, [activeThreadId]);
 
-  // Listen for live RAG/OCR progress events and native desktop drag-and-drop
+  // Listen for file-processing progress and native desktop drag-and-drop.
   useEffect(() => {
     let disposed = false;
     let unlistenProgressFn: (() => void) | null = null;
@@ -373,7 +379,7 @@ export function ChatView({
       setPendingImages((prev) => [...prev.slice(-3), { id, name: file.name, dataUrl }]);
     }
 
-    // 2. Run native OS OCR + spatial table reconstruction and store in this chat's local RAG index
+    // 2. Run native OS OCR and save the extracted content for this chat.
     setIndexingStatus(`Reading ${file.name}...`);
     const bytesBase64 = await fileToBase64Native(file);
     const indexedImage = await invoke<IndexedDocument>("ingest_document_bytes", {
@@ -495,6 +501,22 @@ export function ChatView({
     await refreshAttachments(targetThread);
   }
 
+  async function removeSidebarAttachment(attachment: ArchivedAttachment) {
+    if (isIngestingRef.current) return;
+    isIngestingRef.current = true;
+    setIsPreparingAttachments(true);
+    setIndexingStatus(`Removing "${attachment.fileName}"...`);
+    try {
+      await handleRemoveDoc(attachment.docId);
+    } catch (err) {
+      onReportError("Could not remove the attachment from this chat.", String(err));
+    } finally {
+      isIngestingRef.current = false;
+      setIsPreparingAttachments(false);
+      setIndexingStatus(null);
+    }
+  }
+
   async function openArchivedAttachment(attachment: ArchivedAttachment) {
     if (!attachment.path) {
       setAttachmentError(`The saved copy of "${attachment.fileName}" is unavailable.`);
@@ -552,62 +574,18 @@ export function ChatView({
           : undefined
       }
     >
-      {/* Removable pending image thumbnails queued for Gemma 4 Vision */}
+      {/* Removable pending image thumbnails queued for local vision */}
       {pendingImages.length > 0 && (
-        <div
-          style={{
-            display: "flex",
-            flexWrap: "wrap",
-            gap: 8,
-            padding: "8px 12px 2px",
-          }}
-        >
+        <div className="pending-image-strip">
           {pendingImages.map((img) => (
-            <div
-              key={img.id}
-              style={{
-                position: "relative",
-                width: 56,
-                height: 56,
-                borderRadius: 10,
-                overflow: "hidden",
-                border: "1px solid rgba(0,0,0,0.12)",
-                background: "#f5f5f5",
-                flexShrink: 0,
-              }}
-              title={img.name}
-            >
-              <img
-                src={img.dataUrl}
-                alt={img.name}
-                style={{
-                  width: "100%",
-                  height: "100%",
-                  objectFit: "cover",
-                  display: "block",
-                }}
-              />
+            <div key={img.id} className="pending-image-thumb" title={img.name}>
+              <img src={img.dataUrl} alt={img.name} />
               <button
                 type="button"
+                className="pending-image-remove"
                 onClick={() => void handleRemovePendingImage(img.id)}
                 disabled={isPreparingAttachments}
                 aria-label={`Remove ${img.name}`}
-                style={{
-                  position: "absolute",
-                  top: 2,
-                  right: 2,
-                  width: 18,
-                  height: 18,
-                  borderRadius: "50%",
-                  border: "none",
-                  background: "rgba(0,0,0,0.72)",
-                  color: "#ffffff",
-                  fontSize: "12px",
-                  lineHeight: "18px",
-                  textAlign: "center",
-                  cursor: "pointer",
-                  padding: 0,
-                }}
               >
                 ×
               </button>
@@ -616,70 +594,19 @@ export function ChatView({
         </div>
       )}
 
-      {/* Files added to this chat and their progress */}
-      {(indexedDocs.length > 0 || indexingStatus || isDraggingFile) && (
-        <div
-          style={{
-            display: "flex",
-            flexWrap: "wrap",
-            alignItems: "center",
-            gap: 6,
-            padding: "6px 12px 0",
-          }}
-        >
+      {(indexingStatus || isDraggingFile) && (
+        <div className="attachment-activity">
           {isDraggingFile && (
-            <span
-              style={{
-                fontSize: "0.76rem",
-                fontWeight: 500,
-                padding: "3px 9px",
-                borderRadius: 999,
-                background: "rgba(0,0,0,0.08)",
-              }}
-            >
-              Drop PDF, Word, image, or text files to add them to this chat
+            <span className="chat-file-drop-chip">
+              <AttachmentIcon kind="document" size={14} />
+              Drop files to add them to this chat
             </span>
           )}
-          {indexedDocs.map((doc) => (
-            <span
-              key={doc.docId}
-              style={{
-                display: "inline-flex",
-                alignItems: "center",
-                gap: 6,
-                fontSize: "0.76rem",
-                padding: "3px 9px",
-                borderRadius: 999,
-                background: "rgba(0,0,0,0.06)",
-              }}
-            >
-              <span>
-                📄 {doc.fileName}
-                {doc.pageCount > 0 && (
-                  <span>
-                    {" · "}
-                    {doc.pageCount} {doc.pageCount === 1 ? "page" : "pages"}
-                  </span>
-                )}
-              </span>
-              <button
-                type="button"
-                onClick={() => void handleRemoveDoc(doc.docId)}
-                disabled={isPreparingAttachments}
-                style={{
-                  border: "none",
-                  background: "transparent",
-                  cursor: "pointer",
-                  padding: 0,
-                }}
-                title="Remove document from this chat"
-              >
-                ×
-              </button>
-            </span>
-          ))}
           {indexingStatus && (
-            <span style={{ fontSize: "0.76rem", opacity: 0.75 }}>{indexingStatus}</span>
+            <span className="chat-document-status">
+              <span className="chat-document-spinner" />
+              {indexingStatus}
+            </span>
           )}
         </div>
       )}
@@ -779,6 +706,46 @@ export function ChatView({
               <path d="M12 3a14.5 14.5 0 0 1 0 18 14.5 14.5 0 0 1 0-18" />
             </svg>
           </button>
+
+          {/* Language Selector */}
+          <div className="dropdown-anchor" onClick={(e) => e.stopPropagation()}>
+            <button
+              type="button"
+              className="composer-mode-pill language-composer-pill"
+              onClick={() => {
+                setLangMenuOpen((v) => !v);
+                setModeMenuOpen(false);
+              }}
+              title="Response language"
+              aria-expanded={langMenuOpen}
+            >
+              <span>{language.name}</span>
+              <span>{language.code}</span>
+              <span className="chevron-down">▾</span>
+            </button>
+
+            {langMenuOpen && (
+              <div className="popover-menu popover-up">
+                {LANGUAGE_OPTIONS.map((opt) => (
+                  <button
+                    key={opt.code}
+                    type="button"
+                    className={`popover-item popover-item-row ${
+                      language.code === opt.code ? "selected" : ""
+                    }`}
+                    onClick={() => {
+                      onSelectLanguage(opt);
+                      setLangMenuOpen(false);
+                    }}
+                  >
+                    <span>{opt.name}</span>
+                    <span className="popover-code">{opt.code}</span>
+                  </button>
+                ))}
+              </div>
+            )}
+          </div>
+
         </div>
 
         <div className="composer-tools-right">
@@ -859,16 +826,25 @@ export function ChatView({
       />
 
       <ChatSidebar
-        isOpen={historyOpen}
+        isOpen={sidebarExpanded}
+        userName={userName}
         threads={threads}
         activeThreadId={activeThreadId}
-        onClose={() => setHistoryOpen(false)}
+        attachments={archivedAttachments}
+        isBusy={isPreparingAttachments}
+        onRemoveAttachment={(attachment) => void removeSidebarAttachment(attachment)}
+        onOpenProfile={() => {
+          setDraftName(userName);
+          setProfileModalOpen(true);
+        }}
         onNewChat={onNewChat}
         onSelectThread={onSelectThread}
         onRenameThread={onRenameThread}
         onDeleteThread={onDeleteThread}
+        onOpenAttachment={(attachment) => void openArchivedAttachment(attachment)}
       />
 
+      <div className="main-content">
       {attachmentLibraryOpen && (
         <div
           className="attachment-library-backdrop"
@@ -884,7 +860,7 @@ export function ChatView({
             <header className="attachment-library-header">
               <div>
                 <h2 id="attachment-library-title">Chat attachments</h2>
-                <p>Saved files stay here even after they’re removed from chat context.</p>
+                <p>Saved files stay here even when they are no longer available to the chat.</p>
               </div>
               <button
                 type="button"
@@ -922,14 +898,14 @@ export function ChatView({
                           }}
                         />
                       ) : (
-                        <span className="attachment-library-icon" aria-hidden="true">
-                          {isImage ? "▧" : "▤"}
+                        <span className={`attachment-library-icon ${isImage ? "is-image" : ""}`}>
+                          <AttachmentIcon kind={isImage ? "image" : "document"} size={19} />
                         </span>
                       )}
                       <div className="attachment-library-details">
                         <strong title={attachment.fileName}>{attachment.fileName}</strong>
                         <span className={attachment.indexed ? "attachment-library-active" : ""}>
-                          {attachment.indexed ? "In chat context" : "Removed from chat context"}
+                          {attachment.indexed ? "Available to this chat" : "Saved attachment"}
                         </span>
                         {attachment.path ? (
                           <button
@@ -959,6 +935,34 @@ export function ChatView({
         <div className="topbar-left">
           <button
             type="button"
+            className="sidebar-toggle"
+            onClick={() => setSidebarExpanded((open) => !open)}
+            aria-label={sidebarExpanded ? "Collapse sidebar" : "Expand sidebar"}
+            aria-expanded={sidebarExpanded}
+            aria-controls="chat-sidebar"
+            title={sidebarExpanded ? "Collapse sidebar" : "Expand sidebar"}
+          >
+            <svg
+              width="16"
+              height="16"
+              viewBox="0 0 24 24"
+              fill="none"
+              stroke="currentColor"
+              strokeWidth="2"
+              strokeLinecap="round"
+              strokeLinejoin="round"
+              aria-hidden="true"
+            >
+              {sidebarExpanded ? (
+                <path d="m15 18-6-6 6-6" />
+              ) : (
+                <path d="m9 18 6-6-6-6" />
+              )}
+            </svg>
+          </button>
+
+          <button
+            type="button"
             className="brand-button"
             onClick={onNewChat}
             title="Start a new chat"
@@ -984,17 +988,6 @@ export function ChatView({
             />
           </button>
 
-          {(threads.length > 0 || !isHome) && (
-            <button
-              type="button"
-              className="top-pill-btn subtle-history-btn"
-              onClick={() => setHistoryOpen(true)}
-              title="Open saved conversations"
-            >
-              Chats{threads.length > 0 ? ` (${threads.length})` : ""}
-            </button>
-          )}
-
           {(archivedAttachments.length > 0 || attachmentError !== null) && (
             <button
               type="button"
@@ -1003,17 +996,6 @@ export function ChatView({
               title="View every file attached to this chat, including removed files"
             >
               Attachments ({archivedAttachments.length})
-            </button>
-          )}
-
-          {!isHome && (
-            <button
-              type="button"
-              className="top-pill-btn subtle-history-btn"
-              onClick={onNewChat}
-              title="New conversation"
-            >
-              + New
             </button>
           )}
 
@@ -1040,54 +1022,18 @@ export function ChatView({
             </div>
           ))}
 
-          {/* Language Selector Pill */}
-          <div className="dropdown-anchor" onClick={(e) => e.stopPropagation()}>
-            <button
-              type="button"
-              className="top-pill-btn"
-              onClick={() => {
-                setLangMenuOpen((v) => !v);
-                setModeMenuOpen(false);
-              }}
-            >
-              <span>{language.flag}</span>
-              <span>{language.code}</span>
-            </button>
-
-            {langMenuOpen && (
-              <div className="popover-menu popover-down-right">
-                {LANGUAGE_OPTIONS.map((opt) => (
-                  <button
-                    key={opt.code}
-                    type="button"
-                    className={`popover-item popover-item-row ${
-                      language.code === opt.code ? "selected" : ""
-                    }`}
-                    onClick={() => {
-                      onSelectLanguage(opt);
-                      setLangMenuOpen(false);
-                    }}
-                  >
-                    <span>{opt.flag}</span>
-                    <span>{opt.name}</span>
-                    <span className="popover-code">{opt.code}</span>
-                  </button>
-                ))}
-              </div>
-            )}
-          </div>
-
-          {/* Local Profile / Log In Pill */}
           <button
             type="button"
-            className="top-pill-btn"
-            onClick={() => {
-              setDraftName(userName);
-              setProfileModalOpen(true);
-            }}
+            className="top-pill-btn theme-toggle-btn"
+            onClick={onToggleTheme}
+            aria-label={`Switch to ${theme === "dark" ? "light" : "dark"} theme`}
+            aria-pressed={theme === "dark"}
+            title={`Switch to ${theme === "dark" ? "light" : "dark"} theme`}
           >
-            {userName ? userName : "Log In"}
+            <span aria-hidden="true">{theme === "dark" ? "☀" : "☾"}</span>
+            <span>{theme === "dark" ? "Light" : "Dark"}</span>
           </button>
+
         </div>
       </header>
 
@@ -1158,29 +1104,25 @@ export function ChatView({
 
                     <div className="msg-content-wrap">
                       {m.images && m.images.length > 0 && (
-                        <div
-                          style={{
-                            display: "flex",
-                            flexWrap: "wrap",
-                            gap: 6,
-                            marginBottom: 6,
-                          }}
-                        >
-                          {m.images.map((src, i) => (
-                            <img
-                              key={i}
-                              src={src}
-                              alt={`Attached image ${i + 1}`}
-                              style={{
-                                maxWidth: 220,
-                                maxHeight: 160,
-                                borderRadius: 8,
-                                objectFit: "cover",
-                                display: "block",
-                                border: "1px solid rgba(0,0,0,0.1)",
-                              }}
-                            />
-                          ))}
+                        <div className="msg-image-attachments">
+                          <div className="msg-attachment-caption">
+                            <AttachmentIcon kind="image" size={14} />
+                            {m.images.length === 1 ? "Image" : `${m.images.length} images`}
+                          </div>
+                          <div className="msg-image-gallery">
+                            {m.images.map((src, i) => (
+                              <button
+                                key={i}
+                                type="button"
+                                className="msg-image-preview"
+                                onClick={() => setPreviewImage(src)}
+                                title="View image"
+                                aria-label={`View attached image ${i + 1}`}
+                              >
+                                <img src={src} alt={`Attached image ${i + 1}`} />
+                              </button>
+                            ))}
+                          </div>
                         </div>
                       )}
 
@@ -1188,7 +1130,15 @@ export function ChatView({
                         <div className="msg-attachments">
                           {m.attachments.map((name) => (
                             <span key={name} className="msg-attachment-pill">
-                              📄 {name}
+                              <AttachmentIcon
+                                kind={
+                                  /\.(png|jpe?g|webp|heic|heif|tiff?|bmp)$/i.test(name)
+                                    ? "image"
+                                    : "document"
+                                }
+                                size={14}
+                              />
+                              {name}
                             </span>
                           ))}
                         </div>
@@ -1262,6 +1212,31 @@ export function ChatView({
         </main>
       )}
 
+      {previewImage && (
+        <div
+          className="image-preview-backdrop"
+          role="dialog"
+          aria-modal="true"
+          aria-label="Image preview"
+          onClick={() => setPreviewImage(null)}
+        >
+          <button
+            type="button"
+            className="image-preview-close"
+            onClick={() => setPreviewImage(null)}
+            aria-label="Close image preview"
+          >
+            ×
+          </button>
+          <img
+            className="image-preview-large"
+            src={previewImage}
+            alt="Attached image preview"
+            onClick={(event) => event.stopPropagation()}
+          />
+        </div>
+      )}
+
       {/* Local Profile ("Log In") Modal */}
       {profileModalOpen && (
         <div className="modal-backdrop" onClick={() => setProfileModalOpen(false)}>
@@ -1314,6 +1289,7 @@ export function ChatView({
         </div>
       )}
 
+      </div>
     </div>
   );
 }

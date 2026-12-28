@@ -226,6 +226,31 @@ pub async fn list_documents(
     Ok(idx.documents)
 }
 
+pub async fn thread_has_attachments(app: &AppHandle, thread_id: &str) -> Result<bool, String> {
+    let dir = thread_rag_dir(app, thread_id)?;
+    let catalog_raw = match fs::read_to_string(dir.join("attachments.json")).await {
+        Ok(raw) => Some(raw),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+        Err(error) => return Err(format!("Failed reading attachment archive: {error}")),
+    };
+    if let Some(raw) = catalog_raw {
+        let attachments: Vec<IndexedDocument> = serde_json::from_str(&raw)
+            .map_err(|error| format!("Corrupted attachment archive: {error}"))?;
+        if !attachments.is_empty() {
+            return Ok(true);
+        }
+    }
+
+    let index_raw = match fs::read_to_string(dir.join("index.json")).await {
+        Ok(raw) => raw,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(format!("Failed reading document metadata: {error}")),
+    };
+    let index: StoredIndexMeta = serde_json::from_str(&index_raw)
+        .map_err(|error| format!("Corrupted document metadata JSON: {error}"))?;
+    Ok(!index.documents.is_empty())
+}
+
 fn attachment_file_name(file_name: &str) -> String {
     file_name
         .replace('\\', "/")

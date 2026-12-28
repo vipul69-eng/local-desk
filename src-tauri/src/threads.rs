@@ -40,6 +40,7 @@ pub struct ChatThreadSummary {
     pub preview: String,
     pub updated_at: i64,
     pub message_count: usize,
+    pub has_documents: bool,
 }
 
 fn validate_thread_id(id: &str) -> Result<(), String> {
@@ -115,14 +116,18 @@ fn derive_preview(messages: &[StoredChatMessage]) -> String {
         .unwrap_or_default()
 }
 
-fn to_summary(thread: &StoredChatThread) -> ChatThreadSummary {
-    ChatThreadSummary {
+async fn to_summary(
+    app: &AppHandle,
+    thread: &StoredChatThread,
+) -> Result<ChatThreadSummary, String> {
+    Ok(ChatThreadSummary {
         id: thread.id.clone(),
         title: thread.title.clone(),
         preview: derive_preview(&thread.messages),
         updated_at: thread.updated_at,
         message_count: thread.messages.len(),
-    }
+        has_documents: crate::rag::thread_has_attachments(app, &thread.id).await?,
+    })
 }
 
 async fn write_thread_atomic(dir: &Path, thread: &StoredChatThread) -> Result<(), String> {
@@ -162,7 +167,7 @@ pub async fn list_threads(app: &AppHandle) -> Result<Vec<ChatThreadSummary>, Str
         if let Ok(raw) = fs::read_to_string(&path).await {
             if let Ok(thread) = serde_json::from_str::<StoredChatThread>(&raw) {
                 if !thread.messages.is_empty() {
-                    summaries.push(to_summary(&thread));
+                    summaries.push(to_summary(app, &thread).await?);
                 }
             }
         }
@@ -203,7 +208,7 @@ pub async fn save_thread(
         write_thread_atomic(&dir, &thread).await?;
     }
 
-    Ok(to_summary(&thread))
+    to_summary(app, &thread).await
 }
 
 pub async fn rename_thread(
@@ -222,7 +227,7 @@ pub async fn rename_thread(
     thread.title = clean_title.chars().take(80).collect();
     thread.updated_at = Utc::now().timestamp_millis();
     write_thread_atomic(&dir, &thread).await?;
-    Ok(to_summary(&thread))
+    to_summary(app, &thread).await
 }
 
 pub async fn delete_thread(app: &AppHandle, thread_id: &str) -> Result<(), String> {

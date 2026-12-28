@@ -19,11 +19,11 @@ import type {
 } from "../types";
 
 export const LANGUAGE_OPTIONS: LanguageOption[] = [
-  { code: "ENG", flag: "🇺🇸", name: "English" },
-  { code: "HIN", flag: "🇮🇳", name: "Hindi" },
-  { code: "ESP", flag: "🇪🇸", name: "Spanish" },
-  { code: "FRA", flag: "🇫🇷", name: "French" },
-  { code: "DEU", flag: "🇩🇪", name: "German" },
+  { code: "ENG", name: "English" },
+  { code: "HIN", name: "Hindi" },
+  { code: "ESP", name: "Spanish" },
+  { code: "FRA", name: "French" },
+  { code: "DEU", name: "German" },
 ];
 
 interface ThreadMeta {

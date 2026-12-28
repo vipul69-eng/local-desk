@@ -4,7 +4,6 @@ export type AssistantModeId = "everyday" | "quick" | "detailed" | "writing";
 
 export interface LanguageOption {
   code: string;
-  flag: string;
   name: string;
 }
 
@@ -84,6 +83,7 @@ export interface ChatThreadSummary {
   preview: string;
   updatedAt: number;
   messageCount: number;
+  hasDocuments: boolean;
 }
 
 export interface TimerUpdatePayload {

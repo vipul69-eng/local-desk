@@ -1,15 +1,21 @@
 import { useState } from "react";
-import type { ChatThreadSummary } from "../types";
+import type { ArchivedAttachment, ChatThreadSummary } from "../types";
+import { AttachmentIcon } from "./AttachmentIcon";
 
 interface Props {
   isOpen: boolean;
+  userName: string;
   threads: ChatThreadSummary[];
   activeThreadId: string;
-  onClose: () => void;
+  attachments: ArchivedAttachment[];
+  isBusy: boolean;
+  onRemoveAttachment: (attachment: ArchivedAttachment) => void;
+  onOpenProfile: () => void;
   onNewChat: () => void;
   onSelectThread: (threadId: string) => void;
   onRenameThread: (threadId: string, title: string) => void;
   onDeleteThread: (threadId: string) => void;
+  onOpenAttachment: (attachment: ArchivedAttachment) => void;
 }
 
 function formatRelativeTime(timestampMs: number): string {
@@ -30,18 +36,21 @@ function formatRelativeTime(timestampMs: number): string {
 
 export function ChatSidebar({
   isOpen,
+  userName,
   threads,
   activeThreadId,
-  onClose,
+  attachments,
+  isBusy,
+  onRemoveAttachment,
+  onOpenProfile,
   onNewChat,
   onSelectThread,
   onRenameThread,
   onDeleteThread,
+  onOpenAttachment,
 }: Props) {
   const [editingId, setEditingId] = useState<string | null>(null);
   const [draftTitle, setDraftTitle] = useState("");
-
-  if (!isOpen) return null;
 
   function beginRename(thread: ChatThreadSummary) {
     setEditingId(thread.id);
@@ -50,59 +59,64 @@ export function ChatSidebar({
 
   function commitRename(threadId: string) {
     const trimmed = draftTitle.trim();
-    if (trimmed) {
-      onRenameThread(threadId, trimmed);
-    }
+    if (trimmed) onRenameThread(threadId, trimmed);
     setEditingId(null);
   }
 
   return (
-    <div className="drawer-backdrop" onClick={onClose}>
-      <aside
-        className="history-drawer"
-        aria-label="Saved conversations"
-        onClick={(e) => e.stopPropagation()}
-      >
-        <div className="history-header">
-          <strong>Saved Chats</strong>
-          <button type="button" className="icon-btn" onClick={onClose} title="Close">
-            ✕
-          </button>
-        </div>
+    <aside
+      id="chat-sidebar"
+      className={`history-drawer chat-left-sidebar ${isOpen ? "" : "is-collapsed"}`}
+      aria-label="Chat sidebar"
+      aria-hidden={!isOpen}
+      inert={!isOpen}
+    >
+      <section className="sidebar-profile-section">
+        <div className="sidebar-section-heading">Profile</div>
+        <button
+          type="button"
+          className="sidebar-profile-card"
+          onClick={onOpenProfile}
+          title="Edit local profile"
+        >
+          <span className="sidebar-profile-avatar" aria-hidden="true">
+            {userName.trim().charAt(0).toUpperCase() || "U"}
+          </span>
+          <span className="sidebar-profile-copy">
+            <strong>{userName || "Your profile"}</strong>
+            <small>{userName ? "Local profile" : "Set your name"}</small>
+          </span>
+          <span className="sidebar-profile-edit" aria-hidden="true">›</span>
+        </button>
+      </section>
 
-        <div className="history-top-action">
+      <section className="sidebar-recent-section">
+        <div className="sidebar-section-heading sidebar-section-heading-row">
+          <span>Recent chats</span>
           <button
             type="button"
-            className="btn-dark btn-full"
-            onClick={() => {
-              onNewChat();
-              onClose();
-            }}
+            className="sidebar-new-chat"
+            onClick={onNewChat}
+            title="Start a new chat"
+            aria-label="Start a new chat"
           >
-            + New Chat
+            +
           </button>
         </div>
-
         <div className="thread-list">
           {threads.length === 0 ? (
-            <div className="history-empty">
-              Your conversations are stored privately on this computer and appear here once you
-              start chatting.
-            </div>
+            <div className="history-empty">Your recent conversations will appear here.</div>
           ) : (
-            threads.map((t) => {
-              const isActive = t.id === activeThreadId;
-              const isEditing = editingId === t.id;
+            threads.map((thread) => {
+              const isActive = thread.id === activeThreadId;
+              const isEditing = editingId === thread.id;
 
               return (
                 <div
-                  key={t.id}
+                  key={thread.id}
                   className={`thread-item ${isActive ? "active" : ""}`}
                   onClick={() => {
-                    if (!isEditing) {
-                      onSelectThread(t.id);
-                      onClose();
-                    }
+                    if (!isEditing) onSelectThread(thread.id);
                   }}
                 >
                   {isEditing ? (
@@ -110,29 +124,37 @@ export function ChatSidebar({
                       className="thread-rename-input"
                       value={draftTitle}
                       autoFocus
-                      onClick={(e) => e.stopPropagation()}
-                      onChange={(e) => setDraftTitle(e.target.value)}
-                      onBlur={() => commitRename(t.id)}
-                      onKeyDown={(e) => {
-                        if (e.key === "Enter") commitRename(t.id);
-                        if (e.key === "Escape") setEditingId(null);
+                      onClick={(event) => event.stopPropagation()}
+                      onChange={(event) => setDraftTitle(event.target.value)}
+                      onBlur={() => commitRename(thread.id)}
+                      onKeyDown={(event) => {
+                        if (event.key === "Enter") commitRename(thread.id);
+                        if (event.key === "Escape") setEditingId(null);
                       }}
                     />
                   ) : (
                     <>
                       <div className="thread-main">
-                        <div className="thread-title" title={t.title}>
-                          {t.title}
+                        <div className="thread-title-row">
+                          <div className="thread-title" title={thread.title}>
+                            {thread.title}
+                          </div>
+                          {thread.hasDocuments && (
+                            <span className="thread-docs-badge" title="This chat has documents">
+                              Docs
+                            </span>
+                          )}
                         </div>
-                        <div className="thread-meta">{formatRelativeTime(t.updatedAt)}</div>
+                        <div className="thread-meta">
+                          {formatRelativeTime(thread.updatedAt)}
+                        </div>
                       </div>
-
-                      <div className="thread-actions" onClick={(e) => e.stopPropagation()}>
+                      <div className="thread-actions" onClick={(event) => event.stopPropagation()}>
                         <button
                           type="button"
                           className="icon-btn"
                           title="Rename"
-                          onClick={() => beginRename(t)}
+                          onClick={() => beginRename(thread)}
                         >
                           ✎
                         </button>
@@ -140,7 +162,7 @@ export function ChatSidebar({
                           type="button"
                           className="icon-btn icon-btn-danger"
                           title="Delete"
-                          onClick={() => onDeleteThread(t.id)}
+                          onClick={() => onDeleteThread(thread.id)}
                         >
                           ×
                         </button>
@@ -152,7 +174,59 @@ export function ChatSidebar({
             })
           )}
         </div>
-      </aside>
-    </div>
+      </section>
+
+      <section className="sidebar-attachments-section">
+        <div className="sidebar-section-heading">Attachments</div>
+        <div className="sidebar-attachments-list">
+          {attachments.length === 0 ? (
+            <div className="history-empty">No attachments in this chat.</div>
+          ) : (
+            attachments.map((attachment) => (
+              <div key={attachment.docId} className="sidebar-attachment-item">
+                <button
+                  type="button"
+                  className="sidebar-attachment-open"
+                  onClick={() => onOpenAttachment(attachment)}
+                  disabled={!attachment.path}
+                  title={
+                    attachment.path
+                      ? `${attachment.fileName} — open in system app`
+                      : `${attachment.fileName} — saved copy unavailable`
+                  }
+                >
+                  <span className="sidebar-attachment-icon">
+                    <AttachmentIcon
+                      kind={
+                        /\.(png|jpe?g|webp|heic|heif|tiff?|bmp)$/i.test(attachment.fileName)
+                          ? "image"
+                          : "document"
+                      }
+                      size={16}
+                    />
+                  </span>
+                  <span className="sidebar-attachment-copy">
+                    <strong>{attachment.fileName}</strong>
+                    <small>{attachment.indexed ? "Available to this chat" : "Saved attachment"}</small>
+                  </span>
+                </button>
+                {attachment.indexed && (
+                  <button
+                    type="button"
+                    className="sidebar-attachment-remove"
+                    onClick={() => onRemoveAttachment(attachment)}
+                    disabled={isBusy}
+                    title="Remove from this chat"
+                    aria-label={`Remove ${attachment.fileName} from this chat`}
+                  >
+                    ×
+                  </button>
+                )}
+              </div>
+            ))
+          )}
+        </div>
+      </section>
+    </aside>
   );
 }

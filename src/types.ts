@@ -224,3 +224,33 @@ export interface SetOfMarkCapturePayload {
   ui: UiInspectionResult;
   capturedAtMs: number;
 }
+
+export interface VoiceStatus {
+  nativeSttSupported: boolean;
+  nativeTtsSupported: boolean;
+  micPermission: boolean;
+  speechPermission: boolean;
+  onDeviceSttAvailable: boolean;
+  platform: string;
+}
+
+export interface VoiceTranscriptPayload {
+  windowLabel: string;
+  text: string;
+  isFinal: boolean;
+}
+
+export interface VoiceLevelPayload {
+  windowLabel: string;
+  level: number;
+}
+
+export interface VoiceTtsStatePayload {
+  windowLabel: string;
+  speaking: boolean;
+}
+
+export interface VoiceErrorPayload {
+  windowLabel: string;
+  message: string;
+}

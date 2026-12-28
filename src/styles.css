@@ -2636,3 +2636,97 @@ html.screen-overlay-transparent #root {
     opacity: 0.88;
   }
 }
+
+.voice-mic-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 30px;
+  height: 30px;
+  border-radius: 50%;
+  border: 1px solid rgba(0, 0, 0, 0.1);
+  background: rgba(0, 0, 0, 0.045);
+  color: inherit;
+  cursor: pointer;
+  flex-shrink: 0;
+  transition: background 140ms ease, color 140ms ease, box-shadow 90ms linear;
+}
+
+[data-theme="dark"] .voice-mic-btn {
+  border-color: rgba(255, 255, 255, 0.14);
+  background: rgba(255, 255, 255, 0.08);
+}
+
+.voice-mic-btn:hover:not(:disabled) {
+  background: rgba(0, 0, 0, 0.1);
+}
+
+[data-theme="dark"] .voice-mic-btn:hover:not(:disabled) {
+  background: rgba(255, 255, 255, 0.16);
+}
+
+.voice-mic-btn.is-listening {
+  background: #ef4444 !important;
+  border-color: #ef4444 !important;
+  color: #ffffff !important;
+}
+
+.circle-soft-btn.voice-tts-active {
+  background: rgba(14, 165, 233, 0.15);
+  color: #0284c7;
+}
+
+[data-theme="dark"] .circle-soft-btn.voice-tts-active {
+  background: rgba(56, 189, 248, 0.2);
+  color: #38bdf8;
+}
+
+.quickbar-icon-btn.is-speaking {
+  color: #0284c7;
+  background: rgba(14, 165, 233, 0.16);
+}
+
+[data-theme="dark"] .quickbar-icon-btn.is-speaking {
+  color: #38bdf8;
+  background: rgba(56, 189, 248, 0.22);
+}
+
+.quickbar-handsfree-toggle.active {
+  background: rgba(14, 165, 233, 0.16);
+  color: #0369a1;
+  font-weight: 600;
+}
+
+[data-theme="dark"] .quickbar-handsfree-toggle.active {
+  background: rgba(56, 189, 248, 0.22);
+  color: #38bdf8;
+}
+
+.voice-listening-strip {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 7px 14px 0;
+  padding: 5px 10px;
+  border-radius: 999px;
+  background: rgba(239, 68, 68, 0.09);
+  border: 1px solid rgba(239, 68, 68, 0.24);
+  font-size: 0.76rem;
+}
+
+.voice-level-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: #ef4444;
+  flex-shrink: 0;
+  transition: transform 70ms linear;
+}
+
+.voice-listening-text {
+  flex: 1;
+  min-width: 0;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}

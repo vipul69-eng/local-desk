@@ -99,7 +99,16 @@ pub async fn inspect_active_ui(app: AppHandle) -> Result<UiInspectionResult, Str
         .map_err(|e| format!("UI inspection worker failed: {e}"))?
 }
 
-pub(crate) fn inspect_monitor_sync(target_mon: &ResolvedMonitor) -> Result<UiInspectionResult, String> {
+pub(crate) fn inspect_monitor_sync(
+    target_mon: &ResolvedMonitor,
+) -> Result<UiInspectionResult, String> {
+    inspect_monitor_with_capture(target_mon, None)
+}
+
+pub(crate) fn inspect_monitor_with_capture(
+    target_mon: &ResolvedMonitor,
+    pre_captured: Option<&crate::screen::RawScreenCapture>,
+) -> Result<UiInspectionResult, String> {
     let snapshot = platform_inspect_active_ui(target_mon)?;
     let monitor = snapshot.monitor_logical;
     let mut app_meta = snapshot.app;
@@ -112,7 +121,12 @@ pub(crate) fn inspect_monitor_sync(target_mon: &ResolvedMonitor) -> Result<UiIns
     let ax_element_count = ax_filtered.len();
 
     let (final_candidates, used_ocr_fallback) = if ax_element_count < MIN_AX_ELEMENTS_BEFORE_OCR {
-        match build_ocr_fallback_candidates(target_mon, &monitor, app_meta.window_bounds.as_ref()) {
+        match build_ocr_fallback_candidates_from_opt(
+            target_mon,
+            &monitor,
+            app_meta.window_bounds.as_ref(),
+            pre_captured,
+        ) {
             Ok((ocr_candidates, captured_app_name)) => {
                 if (app_meta.name.is_empty() || app_meta.name == "Desktop")
                     && !captured_app_name.is_empty()
@@ -158,18 +172,21 @@ pub(crate) fn inspect_monitor_sync(target_mon: &ResolvedMonitor) -> Result<UiIns
     })
 }
 
-/// Formats a compact text index for Set-of-Mark vision prompts (used in Phase 2.2+).
-#[allow(dead_code)]
 pub fn format_elements_compact_index(elements: &[UiElement]) -> String {
-    let mut lines = Vec::with_capacity(elements.len());
-    for el in elements {
-        let src_suffix = if el.source == "ocr" { " (ocr)" } else { "" };
-        lines.push(format!(
-            "[{}] {} \"{}\"{}",
-            el.id, el.role, el.label, src_suffix
-        ));
-    }
-    lines.join("\n")
+    elements
+        .iter()
+        .map(|el| {
+            let clean_label = el
+                .label
+                .replace('"', "'")
+                .replace('|', "/")
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ");
+            format!("[{}] {} \"{}\"", el.id, el.role, clean_label)
+        })
+        .collect::<Vec<_>>()
+        .join(" | ")
 }
 
 // ---------------- FILTERING, DEDUPLICATION, RANKING & OCR FALLBACK ----------------
@@ -497,13 +514,22 @@ fn cap_order_and_number_elements(
         .collect()
 }
 
-fn build_ocr_fallback_candidates(
+fn build_ocr_fallback_candidates_from_opt(
     target_mon: &ResolvedMonitor,
     monitor: &MonitorLogicalBounds,
     window_bounds: Option<&LogicalRect>,
+    pre_captured: Option<&crate::screen::RawScreenCapture>,
 ) -> Result<(Vec<RawUiCandidate>, String), String> {
-    let raw_shot = capture_monitor_raw(target_mon)?;
-    let boxes = crate::ocr::ocr_image_bytes_to_boxes(&raw_shot.jpeg_bytes)?;
+    let owned_shot;
+    let shot = match pre_captured {
+        Some(existing) => existing,
+        None => {
+            owned_shot = capture_monitor_raw(target_mon)?;
+            &owned_shot
+        }
+    };
+
+    let boxes = crate::ocr::ocr_image_bytes_to_boxes(&shot.jpeg_bytes)?;
     let grouped = group_ocr_boxes_into_targets(boxes);
 
     let all_candidates: Vec<RawUiCandidate> = grouped
@@ -540,8 +566,6 @@ fn build_ocr_fallback_candidates(
         })
         .collect();
 
-    // If an active window exists on this monitor and contains >= 5 OCR targets, scope to it;
-    // otherwise keep full-monitor OCR targets (for full-screen games, remote desktops, or desktop icons).
     if let Some(wb) = window_bounds {
         let in_win: Vec<RawUiCandidate> = all_candidates
             .iter()
@@ -549,11 +573,11 @@ fn build_ocr_fallback_candidates(
             .cloned()
             .collect();
         if in_win.len() >= MIN_AX_ELEMENTS_BEFORE_OCR {
-            return Ok((in_win, raw_shot.frontmost_app));
+            return Ok((in_win, shot.frontmost_app.clone()));
         }
     }
 
-    Ok((all_candidates, raw_shot.frontmost_app))
+    Ok((all_candidates, shot.frontmost_app.clone()))
 }
 
 fn group_ocr_boxes_into_targets(mut boxes: Vec<OcrBox>) -> Vec<OcrBox> {

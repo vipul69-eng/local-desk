@@ -5,6 +5,7 @@ import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { openPath } from "@tauri-apps/plugin-opener";
 import { LANGUAGE_OPTIONS } from "../hooks/useLocalAi";
 import { AttachmentIcon } from "./AttachmentIcon";
+import { useLocalVoice } from "../hooks/useLocalVoice";
 import type {
   AssistantModeId,
   ArchivedAttachment,
@@ -45,7 +46,7 @@ interface Props {
   isStreaming: boolean;
   error: FriendlyError | null;
   timers: TimerUpdatePayload[];
-  onSend: (text: string, attachments?: AttachedFile[], images?: string[]) => void;
+  onSend: (text: string, attachments?: AttachedFile[], images?: string[], voiceMode?: boolean) => void;
   onStop: () => void;
   onNewChat: () => void;
   onSelectThread: (threadId: string) => void;
@@ -228,6 +229,32 @@ export function ChatView({
   const bottomRef = useRef<HTMLDivElement | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
+
+  const pendingImagesRef = useRef<PendingImage[]>([]);
+  pendingImagesRef.current = pendingImages;
+
+  const voice = useLocalVoice({
+    windowLabel: "main",
+    languageName: language.name,
+    isStreaming,
+    onFinalTranscript: (transcript) => {
+      if (isPreparingAttachments) return;
+      const imgs = pendingImagesRef.current.map((img) => img.dataUrl);
+      voice.resetSpeechTurn();
+      onSend(transcript, undefined, imgs.length > 0 ? imgs : undefined, true);
+      setInput("");
+      setPendingImages([]);
+    },
+    onInterruptStream: onStop,
+  });
+
+  useEffect(() => {
+    if (!voice.ttsEnabled || messages.length === 0) return;
+    const last = messages[messages.length - 1];
+    if (last.role === "assistant" && last.content) {
+      voice.feedAssistantStream(last.content, !isStreaming);
+    }
+  }, [messages, isStreaming, voice.ttsEnabled, voice.feedAssistantStream]);
 
   const isHome = messages.length === 0;
   const activeModeObj =
@@ -530,14 +557,20 @@ export function ChatView({
     }
   }
 
-  function handleSubmit() {
+function handleSubmit() {
     const trimmed = input.trim();
     if ((!trimmed && pendingImages.length === 0) || isStreaming || isPreparingAttachments) return;
 
     const imagesToSend = pendingImages.map((img) => img.dataUrl);
     const promptText = trimmed || "Analyze the attached image(s).";
 
-    onSend(promptText, undefined, imagesToSend.length > 0 ? imagesToSend : undefined);
+    voice.resetSpeechTurn();
+    onSend(
+      promptText,
+      undefined,
+      imagesToSend.length > 0 ? imagesToSend : undefined,
+      voice.ttsEnabled
+    );
     setInput("");
     setPendingImages([]);
   }
@@ -611,6 +644,54 @@ export function ChatView({
         </div>
       )}
 
+      {voice.missingPermission && (
+        <div className="quickbar-permission-banner" style={{ margin: "8px 14px 0" }}>
+          <div className="quickbar-permission-copy">
+            <strong>
+              {voice.missingPermission === "microphone"
+                ? "Microphone access needed"
+                : "Speech Recognition access needed"}
+            </strong>
+            <span>Allow Local Desk in System Settings to use local voice chat.</span>
+          </div>
+          <div className="quickbar-permission-actions">
+            <button
+              type="button"
+              className="quickbar-perm-primary"
+              onClick={() => void voice.openPermissionSettings()}
+            >
+              Open System Settings
+            </button>
+            <button
+              type="button"
+              className="top-pill-btn"
+              onClick={() => void voice.checkPermissions(false)}
+            >
+              Retry
+            </button>
+          </div>
+        </div>
+      )}
+
+      {(voice.isListening || voice.liveTranscript) && (
+        <div className="voice-listening-strip">
+          <span
+            className="voice-level-dot"
+            style={{ transform: `scale(${1 + voice.micLevel * 0.65})` }}
+          />
+          <span className="voice-listening-text">
+            {voice.liveTranscript || "Listening... speak naturally (pauses auto-send)"}
+          </span>
+          <button
+            type="button"
+            className="btn-copy-subtle"
+            onClick={() => void voice.cancelListening()}
+          >
+            Cancel
+          </button>
+        </div>
+      )}
+      
       <textarea
         ref={textareaRef}
         rows={isHome ? 2 : 1}
@@ -757,6 +838,79 @@ export function ChatView({
             style={{ display: "none" }}
             onChange={(e) => void handleFileSelect(e)}
           />
+
+          {/* Spoken Replies (TTS) Toggle */}
+          <button
+            type="button"
+            className={`circle-soft-btn ${voice.ttsEnabled ? "voice-tts-active" : ""}`}
+            onClick={() => {
+              if (voice.isSpeaking) {
+                void voice.stopSpeaking();
+              } else {
+                voice.toggleTts();
+              }
+            }}
+            title={
+              voice.isSpeaking
+                ? "Speaking (click to stop audio)"
+                : voice.ttsEnabled
+                ? "Spoken replies: On"
+                : "Spoken replies: Off (click to read answers aloud)"
+            }
+            aria-pressed={voice.ttsEnabled}
+          >
+            <svg
+              width="15"
+              height="15"
+              viewBox="0 0 24 24"
+              fill="none"
+              stroke="currentColor"
+              strokeWidth="1.9"
+              strokeLinecap="round"
+              strokeLinejoin="round"
+            >
+              <polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5" />
+              {voice.ttsEnabled ? (
+                <path d="M15.5 8.5a5 5 0 0 1 0 7M18.8 5.8a9 9 0 0 1 0 12.4" />
+              ) : (
+                <path d="m22 9-6 6M16 9l6 6" />
+              )}
+            </svg>
+          </button>
+
+          {/* Voice Input (STT) Microphone Button */}
+          <button
+            type="button"
+            className={`circle-soft-btn voice-mic-btn ${
+              voice.isListening ? "is-listening" : ""
+            }`}
+            disabled={isPreparingAttachments}
+            onClick={() => void voice.toggleListening()}
+            style={
+              voice.isListening
+                ? {
+                    boxShadow: `0 0 0 ${Math.round(3 + voice.micLevel * 7)}px rgba(239, 68, 68, 0.22)`,
+                  }
+                : undefined
+            }
+            title={voice.isListening ? "Stop & send voice message" : "Speak to Local Desk"}
+            aria-pressed={voice.isListening}
+          >
+            <svg
+              width="15"
+              height="15"
+              viewBox="0 0 24 24"
+              fill="none"
+              stroke="currentColor"
+              strokeWidth="1.9"
+              strokeLinecap="round"
+              strokeLinejoin="round"
+            >
+              <rect x="9" y="3" width="6" height="11" rx="3" />
+              <path d="M5 11a7 7 0 0 0 14 0" />
+              <path d="M12 18v3M8.5 21h7" />
+            </svg>
+          </button>
 
           {/* Paperclip File & Image Attachment Button */}
           <button
@@ -1175,6 +1329,19 @@ export function ChatView({
                             onClick={() => copyReply(m.id, m.content)}
                           >
                             {copiedId === m.id ? "✓ Copied" : "Copy"}
+                          </button>
+                          <button
+                            type="button"
+                            className="btn-copy-subtle"
+                            onClick={() => {
+                              if (voice.isSpeaking) {
+                                void voice.stopSpeaking();
+                              } else {
+                                void voice.speakMessageOnce(m.content);
+                              }
+                            }}
+                          >
+                            {voice.isSpeaking ? "Stop audio" : "Read aloud"}
                           </button>
                         </div>
                       )}

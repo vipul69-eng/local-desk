@@ -1,0 +1,14 @@
+const som = await window.__TAURI_INTERNALS__.invoke("capture_set_of_mark");
+console.log(som.compactIndex);
+if (som.ui.elements.length > 0) {
+  const el = som.ui.elements[0];
+  await window.__TAURI_INTERNALS__.invoke("show_overlay_target", {
+    monitorBounds: som.ui.monitor,
+    rect: el.bounds,
+    label: el.label,
+    stepText: `Step 1: Click '${el.label}'`,
+    style: "guide",
+  });
+}
+// Click right through the glowing ring onto the target app, then clear:
+// await window.__TAURI_INTERNALS__.invoke("clear_overlay");

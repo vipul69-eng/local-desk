@@ -138,6 +138,28 @@ pub struct ToolActivityPayload {
     pub status: String,
 }
 
+#[derive(Deserialize, Serialize, Clone, Debug, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct ScreenTurnContext {
+    pub frontmost_app: Option<String>,
+    pub ocr_text: Option<String>,
+}
+
+#[derive(Serialize, Clone, Debug, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct QuickBarShownPayload {
+    pub capture: Option<screen::ScreenCapturePayload>,
+    pub permission_missing: bool,
+    pub error: Option<String>,
+}
+
+struct AtomicResetGuard(Arc<AtomicBool>);
+impl Drop for AtomicResetGuard {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::SeqCst);
+    }
+}
+
 #[derive(Default)]
 struct ToolCallAccum {
     name: String,
@@ -258,6 +280,8 @@ pub struct AppState {
     pub chat_cancel: Arc<AtomicBool>,
     pub active_streams: Arc<AtomicUsize>,
     pub active_embeddings: Arc<AtomicUsize>,
+    pub quick_bar_see_screen: Arc<AtomicBool>,
+    pub quick_bar_opening: Arc<AtomicBool>,
     pub shutting_down: Arc<AtomicBool>,
     pub http: reqwest::Client,
 }
@@ -1299,11 +1323,34 @@ async fn load_chat_thread(
     threads::load_thread(&app, &thread_id).await
 }
 
+fn strip_base64_image_urls(input: &str) -> String {
+    if !input.contains("data:image/") {
+        return input.to_string();
+    }
+    let mut out = String::with_capacity(input.len());
+    let mut rest = input;
+    while let Some(start) = rest.find("data:image/") {
+        out.push_str(&rest[..start]);
+        let after_prefix = &rest[start..];
+        let end = after_prefix
+            .find(|c: char| c.is_whitespace() || matches!(c, ')' | '"' | '\'' | '>' | ']'))
+            .unwrap_or(after_prefix.len());
+        rest = &after_prefix[end..];
+    }
+    out.push_str(rest);
+    out.trim().to_string()
+}
+
 #[tauri::command]
 async fn save_chat_thread(
     app: AppHandle,
-    thread: threads::StoredChatThread,
+    mut thread: threads::StoredChatThread,
 ) -> Result<threads::ChatThreadSummary, String> {
+    for msg in &mut thread.messages {
+        if msg.content.contains("data:image/") {
+            msg.content = strip_base64_image_urls(&msg.content);
+        }
+    }
     threads::save_thread(&app, thread).await
 }
 
@@ -1342,6 +1389,7 @@ async fn send_chat_stream(
     response_style: Option<String>,
     language: Option<String>,
     user_name: Option<String>,
+    screen_context: Option<ScreenTurnContext>,
 ) -> Result<(), String> {
     state.chat_cancel.store(false, Ordering::SeqCst);
     let clean_history = normalize_chat_history(&messages);
@@ -1406,20 +1454,52 @@ async fn send_chat_stream(
         }
     }
 
-    let url = format!("http://127.0.0.1:{port}/v1/chat/completions");
+let url = format!("http://127.0.0.1:{port}/v1/chat/completions");
     let mut has_indexed_docs = !attached_docs.is_empty();
+
+    let mut system_prompt = tools::build_system_prompt(
+        allow_online_tools,
+        &attached_docs,
+        &auto_rag_passages,
+        response_style.as_deref(),
+        language.as_deref(),
+        user_name.as_deref(),
+    );
+
+    if let Some(ref sc) = screen_context {
+        system_prompt.push_str("\n\n=== LIVE ACTIVE SCREEN CONTEXT (LOCAL CAPTURE) ===\n");
+        system_prompt.push_str(
+            "The user is asking about what is currently visible on their active screen. \
+Combine the attached screenshot with the extracted OCR text below to answer accurately and concisely.\n",
+        );
+        if let Some(app_name) = sc
+            .frontmost_app
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            system_prompt.push_str(&format!("Active Frontmost Application: {app_name}\n"));
+        }
+        if let Some(ocr) = sc
+            .ocr_text
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let bounded_ocr: String = ocr.chars().take(4_500).collect();
+            system_prompt.push_str("\nExtracted Screen Text (OCR):\n");
+            system_prompt.push_str(&bounded_ocr);
+            if ocr.chars().count() > 4_500 {
+                system_prompt.push_str("\n...[truncated]");
+            }
+            system_prompt.push('\n');
+        }
+    }
 
     let mut api_messages: Vec<serde_json::Value> = Vec::with_capacity(clean_history.len() + 8);
     api_messages.push(serde_json::json!({
         "role": "system",
-        "content": tools::build_system_prompt(
-            allow_online_tools,
-            &attached_docs,
-            &auto_rag_passages,
-            response_style.as_deref(),
-            language.as_deref(),
-            user_name.as_deref(),
-        )
+        "content": system_prompt
     }));
 
     let model_dir = models_base_dir(&app)?.join(&profile.model_id);
@@ -1428,13 +1508,28 @@ async fn send_chat_stream(
         None => false,
     };
 
+    let is_screen_qa = screen_context.is_some();
+    let last_user_idx = clean_history.iter().rposition(|m| m.role == "user");
     let msg_count = clean_history.len();
+
     for (idx, m) in clean_history.iter().enumerate() {
-        let include_images =
-            vision_ready && m.role == "user" && !m.images.is_empty() && idx + 3 >= msg_count;
+        let include_images = if is_screen_qa {
+            // Strict 1-screenshot sliding window: attach image ONLY to the current user turn,
+            // keeping all prior turns text-only so 16K context and RAM stay fast and flat.
+            vision_ready && m.role == "user" && !m.images.is_empty() && Some(idx) == last_user_idx
+        } else {
+            vision_ready && m.role == "user" && !m.images.is_empty() && idx + 3 >= msg_count
+        };
+
         if include_images {
-            let mut parts = Vec::with_capacity(m.images.len() + 1);
-            for data_url in &m.images {
+            let selected_images: Vec<&String> = if is_screen_qa {
+                m.images.last().into_iter().collect()
+            } else {
+                m.images.iter().collect()
+            };
+
+            let mut parts = Vec::with_capacity(selected_images.len() + 1);
+            for data_url in selected_images {
                 parts.push(serde_json::json!({
                     "type": "image_url",
                     "image_url": { "url": data_url }
@@ -1838,6 +1933,28 @@ fn position_on_active_monitor(app: &AppHandle, win: &WebviewWindow) {
     }
 }
 
+fn show_and_focus_quick_bar(
+    app: &AppHandle,
+    win: &WebviewWindow,
+    payload: QuickBarShownPayload,
+) {
+    position_on_active_monitor(app, win);
+    let _ = win.show();
+
+    #[cfg(target_os = "macos")]
+    if let Ok(ns_win) = win.ns_window() {
+        unsafe {
+            macos_show_floating_window(ns_win);
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = win.set_focus();
+    }
+
+    let _ = win.emit("quick-bar-shown", payload);
+}
+
 fn toggle_quick_bar(app: &AppHandle) {
     let main_is_fullscreen = app
         .get_webview_window("main")
@@ -1859,21 +1976,73 @@ fn toggle_quick_bar(app: &AppHandle) {
         return;
     }
 
-    position_on_active_monitor(app, &win);
-    let _ = win.show();
+    let see_screen_active = app
+        .try_state::<AppState>()
+        .map(|s| s.quick_bar_see_screen.load(Ordering::SeqCst))
+        .unwrap_or(false);
 
-    #[cfg(target_os = "macos")]
-    if let Ok(ns_win) = win.ns_window() {
-        unsafe {
-            macos_show_floating_window(ns_win);
-        }
+    if !see_screen_active {
+        show_and_focus_quick_bar(app, &win, QuickBarShownPayload::default());
+        return;
     }
-    #[cfg(not(target_os = "macos"))]
+
+    let Some(state) = app.try_state::<AppState>() else {
+        show_and_focus_quick_bar(app, &win, QuickBarShownPayload::default());
+        return;
+    };
+
+    if state
+        .quick_bar_opening
+        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+        .is_err()
     {
-        let _ = win.set_focus();
+        return;
     }
 
-    let _ = win.emit("quick-bar-shown", ());
+    let opening_flag = state.quick_bar_opening.clone();
+    let app_handle = app.clone();
+
+    // Capture the active monitor BEFORE showing/focusing `quick-bar`
+    tauri::async_runtime::spawn(async move {
+        let _reset = AtomicResetGuard(opening_flag);
+
+        let perms = screen::check_screen_permissions(Some(false)).await.ok();
+        let payload = if perms.as_ref().map(|p| !p.screen_recording).unwrap_or(false) {
+            QuickBarShownPayload {
+                capture: None,
+                permission_missing: true,
+                error: None,
+            }
+        } else {
+            match screen::capture_active_screen(app_handle.clone(), Some(true)).await {
+                Ok(capture) => QuickBarShownPayload {
+                    capture: Some(capture),
+                    permission_missing: false,
+                    error: None,
+                },
+                Err(err) => {
+                    let is_perm = err.to_lowercase().contains("permission");
+                    QuickBarShownPayload {
+                        capture: None,
+                        permission_missing: is_perm,
+                        error: if is_perm { None } else { Some(err) },
+                    }
+                }
+            }
+        };
+
+        let app_for_ui = app_handle.clone();
+        let _ = app_handle.run_on_main_thread(move || {
+            if let Some(w) = app_for_ui.get_webview_window(QUICK_BAR_LABEL) {
+                show_and_focus_quick_bar(&app_for_ui, &w, payload);
+            }
+        });
+    });
+}
+
+#[tauri::command]
+fn set_quick_bar_see_screen(state: State<'_, AppState>, enabled: bool) {
+    state.quick_bar_see_screen.store(enabled, Ordering::SeqCst);
 }
 
 #[tauri::command]
@@ -1943,6 +2112,8 @@ pub fn build_app() -> tauri::App {
         chat_cancel: Arc::new(AtomicBool::new(false)),
         active_streams,
         active_embeddings,
+        quick_bar_see_screen: Arc::new(AtomicBool::new(false)),
+        quick_bar_opening: Arc::new(AtomicBool::new(false)),
         shutting_down,
         http,
     };
@@ -2057,6 +2228,7 @@ pub fn build_app() -> tauri::App {
             hide_quick_bar,
             open_main_window,
             get_hotkey_label,
+            set_quick_bar_see_screen
             screen::check_screen_permissions,
             screen::open_screen_permission_settings,
             screen::capture_active_screen,

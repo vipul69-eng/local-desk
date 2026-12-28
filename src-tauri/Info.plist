@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>NSMicrophoneUsageDescription</key>
+  <string>Local Desk uses your microphone for voice chat and hands-free screen guidance.</string>
+  <key>NSSpeechRecognitionUsageDescription</key>
+  <string>Local Desk uses on-device speech recognition to transcribe your voice commands privately.</string>
+</dict>
+</plist>

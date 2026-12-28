@@ -2,15 +2,22 @@ fn main() {
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("macos") {
         println!("cargo:rerun-if-changed=native/macos_ocr.m");
         println!("cargo:rerun-if-changed=native/macos_window.m");
+        println!("cargo:rerun-if-changed=native/macos_screen.m");
         cc::Build::new()
             .file("native/macos_ocr.m")
             .file("native/macos_window.m")
+            .file("native/macos_screen.m")
             .flag("-fobjc-arc")
             .compile("macos_native");
         println!("cargo:rustc-link-lib=framework=AppKit");
-        println!("cargo:rustc-link-lib=framework=Foundation");
+        println!("cargo:rustc-link-lib=framework=ApplicationServices");
         println!("cargo:rustc-link-lib=framework=CoreGraphics");
+        println!("cargo:rustc-link-lib=framework=CoreImage");
+        println!("cargo:rustc-link-lib=framework=CoreMedia");
+        println!("cargo:rustc-link-lib=framework=CoreVideo");
+        println!("cargo:rustc-link-lib=framework=Foundation");
         println!("cargo:rustc-link-lib=framework=ImageIO");
+        println!("cargo:rustc-link-lib=framework=ScreenCaptureKit");
         println!("cargo:rustc-link-lib=framework=Vision");
     }
 

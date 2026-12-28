@@ -159,3 +159,47 @@ export interface QuickBarShownPayload {
   permissionMissing?: boolean;
   error?: string | null;
 }
+
+export interface LogicalRect {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+}
+
+export interface NormalizedRect {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+}
+
+export interface FrontmostAppMetadata {
+  name: string;
+  pid: number;
+  bundleId?: string;
+  windowTitle?: string;
+  windowBounds?: LogicalRect;
+}
+
+export interface UiElement {
+  id: number;
+  role: string;
+  label: string;
+  bounds: LogicalRect;
+  normBounds: NormalizedRect;
+  source: "ax" | "ocr";
+  focused?: boolean;
+  isSecure?: boolean;
+}
+
+export interface UiInspectionResult {
+  app: FrontmostAppMetadata;
+  monitor: MonitorLogicalBounds;
+  elements: UiElement[];
+  accessibilityTrusted: boolean;
+  usedOcrFallback: boolean;
+  axElementCount: number;
+  uiSignature: string;
+  inspectedAtMs: number;
+}

@@ -3,6 +3,7 @@ mod rag;
 mod screen;
 mod threads;
 mod tools;
+mod accessibility;
 
 use base64::Engine as _;
 use futures_util::StreamExt;
@@ -2232,6 +2233,7 @@ pub fn build_app() -> tauri::App {
             screen::check_screen_permissions,
             screen::open_screen_permission_settings,
             screen::capture_active_screen,
+            accessibility::inspect_active_ui,
         ])
         .build(tauri::generate_context!())
         .expect("error while building tauri application")

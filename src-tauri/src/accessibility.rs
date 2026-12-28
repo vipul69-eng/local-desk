@@ -1,0 +1,1479 @@
+use crate::ocr::OcrBox;
+use crate::screen::{
+    capture_monitor_raw, resolve_active_monitor_bounds, MonitorLogicalBounds, ResolvedMonitor,
+};
+use chrono::Utc;
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::collections::{HashMap, HashSet};
+use tauri::AppHandle;
+
+const MAX_INTERACTIVE_ELEMENTS: usize = 75;
+const MIN_AX_ELEMENTS_BEFORE_OCR: usize = 5;
+const MAX_LABEL_CHARS: usize = 76;
+
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct LogicalRect {
+    pub x: f64,
+    pub y: f64,
+    pub width: f64,
+    pub height: f64,
+}
+
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct NormalizedRect {
+    pub x: f32,
+    pub y: f32,
+    pub width: f32,
+    pub height: f32,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug)]
+#[serde(rename_all = "camelCase")]
+pub struct FrontmostAppMetadata {
+    pub name: String,
+    pub pid: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bundle_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub window_title: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub window_bounds: Option<LogicalRect>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug)]
+#[serde(rename_all = "camelCase")]
+pub struct UiElement {
+    pub id: usize,
+    pub role: String,
+    pub label: String,
+    pub bounds: LogicalRect,
+    pub norm_bounds: NormalizedRect,
+    pub source: String, // "ax" | "ocr"
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub focused: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub is_secure: bool,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug)]
+#[serde(rename_all = "camelCase")]
+pub struct UiInspectionResult {
+    pub app: FrontmostAppMetadata,
+    pub monitor: MonitorLogicalBounds,
+    pub elements: Vec<UiElement>,
+    pub accessibility_trusted: bool,
+    pub used_ocr_fallback: bool,
+    pub ax_element_count: usize,
+    pub ui_signature: String,
+    pub inspected_at_ms: i64,
+}
+
+#[derive(Clone, Debug)]
+struct RawUiCandidate {
+    role: String,
+    label: String,
+    bounds: LogicalRect,
+    depth: usize,
+    source: &'static str,
+    focused: bool,
+    is_secure: bool,
+}
+
+struct PlatformAxSnapshot {
+    accessibility_trusted: bool,
+    monitor_logical: MonitorLogicalBounds,
+    app: FrontmostAppMetadata,
+    candidates: Vec<RawUiCandidate>,
+}
+
+// ---------------- TAURI COMMAND & CORE PIPELINE ----------------
+
+#[tauri::command]
+pub async fn inspect_active_ui(app: AppHandle) -> Result<UiInspectionResult, String> {
+    let target_mon = resolve_active_monitor_bounds(&app)?;
+    tokio::task::spawn_blocking(move || inspect_monitor_sync(&target_mon))
+        .await
+        .map_err(|e| format!("UI inspection worker failed: {e}"))?
+}
+
+pub(crate) fn inspect_monitor_sync(target_mon: &ResolvedMonitor) -> Result<UiInspectionResult, String> {
+    let snapshot = platform_inspect_active_ui(target_mon)?;
+    let monitor = snapshot.monitor_logical;
+    let mut app_meta = snapshot.app;
+
+    let ax_filtered = filter_and_dedupe_candidates(
+        snapshot.candidates,
+        &monitor,
+        app_meta.window_bounds.as_ref(),
+    );
+    let ax_element_count = ax_filtered.len();
+
+    let (final_candidates, used_ocr_fallback) = if ax_element_count < MIN_AX_ELEMENTS_BEFORE_OCR {
+        match build_ocr_fallback_candidates(target_mon, &monitor, app_meta.window_bounds.as_ref()) {
+            Ok((ocr_candidates, captured_app_name)) => {
+                if (app_meta.name.is_empty() || app_meta.name == "Desktop")
+                    && !captured_app_name.is_empty()
+                {
+                    app_meta.name = captured_app_name;
+                }
+                if ocr_candidates.is_empty() {
+                    (ax_filtered, false)
+                } else {
+                    let mut combined = ax_filtered;
+                    combined.extend(ocr_candidates);
+                    let merged = filter_and_dedupe_candidates(
+                        combined,
+                        &monitor,
+                        app_meta.window_bounds.as_ref(),
+                    );
+                    (merged, true)
+                }
+            }
+            Err(_) => (ax_filtered, false),
+        }
+    } else {
+        (ax_filtered, false)
+    };
+
+    let elements = cap_order_and_number_elements(
+        final_candidates,
+        &monitor,
+        app_meta.window_bounds.as_ref(),
+        MAX_INTERACTIVE_ELEMENTS,
+    );
+    let ui_signature = compute_ui_signature(&app_meta, &elements);
+
+    Ok(UiInspectionResult {
+        app: app_meta,
+        monitor,
+        elements,
+        accessibility_trusted: snapshot.accessibility_trusted,
+        used_ocr_fallback,
+        ax_element_count,
+        ui_signature,
+        inspected_at_ms: Utc::now().timestamp_millis(),
+    })
+}
+
+/// Formats a compact text index for Set-of-Mark vision prompts (used in Phase 2.2+).
+#[allow(dead_code)]
+pub fn format_elements_compact_index(elements: &[UiElement]) -> String {
+    let mut lines = Vec::with_capacity(elements.len());
+    for el in elements {
+        let src_suffix = if el.source == "ocr" { " (ocr)" } else { "" };
+        lines.push(format!(
+            "[{}] {} \"{}\"{}",
+            el.id, el.role, el.label, src_suffix
+        ));
+    }
+    lines.join("\n")
+}
+
+// ---------------- FILTERING, DEDUPLICATION, RANKING & OCR FALLBACK ----------------
+
+fn sanitize_and_truncate_label(raw: &str, max_chars: usize) -> String {
+    let filtered: String = raw
+        .chars()
+        .filter(|&c| {
+            !c.is_control()
+                && !matches!(c, '\u{200B}' | '\u{200C}' | '\u{200D}' | '\u{FEFF}' | '\u{FFFC}')
+        })
+        .collect();
+
+    let collapsed = filtered.split_whitespace().collect::<Vec<_>>().join(" ");
+    if collapsed.chars().count() <= max_chars {
+        return collapsed;
+    }
+
+    let mut cut: String = collapsed.chars().take(max_chars).collect();
+    if let Some(space_idx) = cut.rfind(' ') {
+        if space_idx > max_chars / 2 {
+            cut.truncate(space_idx);
+        }
+    }
+    format!("{}…", cut.trim_end())
+}
+
+fn default_label_for_role(role: &str) -> Option<&'static str> {
+    match role {
+        "input" => Some("Text field"),
+        "password_input" => Some("Password"),
+        "dropdown" => Some("Dropdown"),
+        _ => None,
+    }
+}
+
+fn intersect_rect(a: &LogicalRect, b: &LogicalRect) -> Option<LogicalRect> {
+    let left = a.x.max(b.x);
+    let top = a.y.max(b.y);
+    let right = (a.x + a.width).min(b.x + b.width);
+    let bottom = (a.y + a.height).min(b.y + b.height);
+    if right > left && bottom > top {
+        Some(LogicalRect {
+            x: left,
+            y: top,
+            width: right - left,
+            height: bottom - top,
+        })
+    } else {
+        None
+    }
+}
+
+fn rect_area(r: &LogicalRect) -> f64 {
+    r.width.max(0.0) * r.height.max(0.0)
+}
+
+fn rect_iou_and_containment(a: &LogicalRect, b: &LogicalRect) -> (f64, f64) {
+    let Some(inter) = intersect_rect(a, b) else {
+        return (0.0, 0.0);
+    };
+    let inter_area = rect_area(&inter);
+    let area_a = rect_area(a);
+    let area_b = rect_area(b);
+    let min_area = area_a.min(area_b);
+    let union_area = (area_a + area_b - inter_area).max(1e-6);
+
+    let iou = inter_area / union_area;
+    let containment = if min_area > 1e-6 {
+        inter_area / min_area
+    } else {
+        0.0
+    };
+    (iou, containment)
+}
+
+fn labels_equivalent(a: &str, b: &str) -> bool {
+    let norm = |s: &str| {
+        s.chars()
+            .filter(|c| c.is_alphanumeric())
+            .flat_map(char::to_lowercase)
+            .collect::<String>()
+    };
+    let na = norm(a);
+    let nb = norm(b);
+    if na.is_empty() || nb.is_empty() {
+        return na == nb;
+    }
+    na == nb || (na.len() >= 5 && nb.contains(&na)) || (nb.len() >= 5 && na.contains(&nb))
+}
+
+fn role_specificity(role: &str) -> i32 {
+    match role {
+        "password_input" | "input" | "dropdown" | "checkbox" | "radio" => 5,
+        "tab" | "menu_item" => 4,
+        "button" | "link" => 3,
+        "list_row" => 1,
+        _ => 2,
+    }
+}
+
+fn candidate_quality(c: &RawUiCandidate) -> i32 {
+    let source_bonus = if c.source == "ax" { 20 } else { 0 };
+    let focus_bonus = if c.focused { 15 } else { 0 };
+    let label_bonus = if !c.label.is_empty()
+        && default_label_for_role(&c.role) != Some(c.label.as_str())
+    {
+        12
+    } else {
+        0
+    };
+    source_bonus + focus_bonus + label_bonus + role_specificity(&c.role) * 4 - (c.depth.min(20) as i32)
+}
+
+fn filter_and_dedupe_candidates(
+    raw: Vec<RawUiCandidate>,
+    monitor: &MonitorLogicalBounds,
+    _window_bounds: Option<&LogicalRect>,
+) -> Vec<RawUiCandidate> {
+    let mon_rect = LogicalRect {
+        x: monitor.x,
+        y: monitor.y,
+        width: monitor.width.max(1.0),
+        height: monitor.height.max(1.0),
+    };
+    let mon_area = rect_area(&mon_rect);
+
+    let mut valid: Vec<RawUiCandidate> = Vec::with_capacity(raw.len());
+    for mut cand in raw {
+        if !cand.bounds.x.is_finite()
+            || !cand.bounds.y.is_finite()
+            || !cand.bounds.width.is_finite()
+            || !cand.bounds.height.is_finite()
+        {
+            continue;
+        }
+
+        let Some(clipped) = intersect_rect(&cand.bounds, &mon_rect) else {
+            continue;
+        };
+        if clipped.width < 6.0 || clipped.height < 6.0 || rect_area(&clipped) < 64.0 {
+            continue;
+        }
+        // Exclude full-screen / full-window background wrapper panes
+        if clipped.width > mon_rect.width * 0.94 && clipped.height > mon_rect.height * 0.88 {
+            continue;
+        }
+        if rect_area(&clipped) > mon_area * 0.80 {
+            continue;
+        }
+
+        let cleaned_label = sanitize_and_truncate_label(&cand.label, MAX_LABEL_CHARS);
+        let final_label = if cleaned_label.is_empty() {
+            match default_label_for_role(&cand.role) {
+                Some(fallback) => fallback.to_string(),
+                None => continue,
+            }
+        } else {
+            cleaned_label
+        };
+
+        cand.bounds = clipped;
+        cand.label = final_label;
+        valid.push(cand);
+    }
+
+    // Deduplicate overlapping / deeply nested duplicate elements
+    let mut kept: Vec<RawUiCandidate> = Vec::with_capacity(valid.len());
+    'outer: for cand in valid {
+        for existing in &mut kept {
+            let (iou, containment) = rect_iou_and_containment(&cand.bounds, &existing.bounds);
+            let min_a = rect_area(&cand.bounds).min(rect_area(&existing.bounds));
+            let max_a = rect_area(&cand.bounds).max(rect_area(&existing.bounds)).max(1.0);
+            let size_ratio = min_a / max_a;
+
+            let is_duplicate = iou >= 0.78
+                || (containment >= 0.88
+                    && (labels_equivalent(&cand.label, &existing.label) || size_ratio >= 0.58));
+
+            if is_duplicate {
+                if candidate_quality(&cand) > candidate_quality(existing) {
+                    *existing = cand;
+                }
+                continue 'outer;
+            }
+        }
+        kept.push(cand);
+    }
+
+    kept
+}
+
+fn base_relevance_score(
+    c: &RawUiCandidate,
+    window_bounds: Option<&LogicalRect>,
+) -> f32 {
+    let mut score = 0.0f32;
+    if c.focused {
+        score += 35.0;
+    }
+    if c.source == "ax" {
+        score += 10.0;
+    }
+    score += match c.role.as_str() {
+        "input" | "password_input" | "dropdown" | "checkbox" | "radio" => 28.0,
+        "tab" | "menu_item" => 24.0,
+        "button" => 20.0,
+        "link" => 15.0,
+        "list_row" => 12.0,
+        _ => 14.0,
+    };
+
+    let char_len = c.label.chars().count();
+    if (2..=48).contains(&char_len) && default_label_for_role(&c.role) != Some(c.label.as_str()) {
+        score += 9.0;
+    }
+
+    if let Some(wb) = window_bounds {
+        if intersect_rect(&c.bounds, wb).is_some() {
+            score += 12.0;
+        }
+    }
+
+    let area = rect_area(&c.bounds);
+    if (250.0..=120_000.0).contains(&area) {
+        score += 5.0;
+    }
+
+    score
+}
+
+fn round_1(v: f64) -> f64 {
+    (v * 10.0).round() / 10.0
+}
+
+fn round_4(v: f64) -> f32 {
+    ((v * 10_000.0).round() / 10_000.0) as f32
+}
+
+fn cap_order_and_number_elements(
+    mut candidates: Vec<RawUiCandidate>,
+    monitor: &MonitorLogicalBounds,
+    window_bounds: Option<&LogicalRect>,
+    max_elements: usize,
+) -> Vec<UiElement> {
+    if candidates.len() > max_elements {
+        // Sort initially by base score + top-to-bottom order, then apply diminishing returns
+        // after the 20th item of the same role so a 60-item list never starves buttons/inputs.
+        candidates.sort_by(|a, b| {
+            let sa = base_relevance_score(a, window_bounds);
+            let sb = base_relevance_score(b, window_bounds);
+            sb.partial_cmp(&sa)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| {
+                    a.bounds
+                        .y
+                        .partial_cmp(&b.bounds.y)
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                })
+        });
+
+        let mut role_counts: HashMap<String, usize> = HashMap::new();
+        let mut rescored: Vec<(f32, RawUiCandidate)> = Vec::with_capacity(candidates.len());
+        for cand in candidates {
+            let count = role_counts.entry(cand.role.clone()).or_insert(0);
+            *count += 1;
+            let base = base_relevance_score(&cand, window_bounds);
+            let repetition_penalty = ((*count).saturating_sub(20) as f32) * 1.75;
+            rescored.push((base - repetition_penalty, cand));
+        }
+
+        rescored.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
+        candidates = rescored
+            .into_iter()
+            .take(max_elements)
+            .map(|(_, c)| c)
+            .collect();
+    }
+
+    // Sort in natural visual reading order (quantizing Y into 18px horizontal bands)
+    candidates.sort_by(|a, b| {
+        let band_a = ((a.bounds.y - monitor.y) / 18.0).floor() as i64;
+        let band_b = ((b.bounds.y - monitor.y) / 18.0).floor() as i64;
+        band_a.cmp(&band_b).then_with(|| {
+            a.bounds
+                .x
+                .partial_cmp(&b.bounds.x)
+                .unwrap_or(std::cmp::Ordering::Equal)
+        })
+    });
+
+    let mon_w = monitor.width.max(1.0);
+    let mon_h = monitor.height.max(1.0);
+
+    candidates
+        .into_iter()
+        .enumerate()
+        .map(|(idx, c)| {
+            let nx = ((c.bounds.x - monitor.x) / mon_w).clamp(0.0, 1.0);
+            let ny = ((c.bounds.y - monitor.y) / mon_h).clamp(0.0, 1.0);
+            let nw = (c.bounds.width / mon_w).clamp(0.0, 1.0 - nx);
+            let nh = (c.bounds.height / mon_h).clamp(0.0, 1.0 - ny);
+
+            UiElement {
+                id: idx + 1,
+                role: c.role,
+                label: c.label,
+                bounds: LogicalRect {
+                    x: round_1(c.bounds.x),
+                    y: round_1(c.bounds.y),
+                    width: round_1(c.bounds.width),
+                    height: round_1(c.bounds.height),
+                },
+                norm_bounds: NormalizedRect {
+                    x: round_4(nx),
+                    y: round_4(ny),
+                    width: round_4(nw),
+                    height: round_4(nh),
+                },
+                source: c.source.to_string(),
+                focused: c.focused,
+                is_secure: c.is_secure,
+            }
+        })
+        .collect()
+}
+
+fn build_ocr_fallback_candidates(
+    target_mon: &ResolvedMonitor,
+    monitor: &MonitorLogicalBounds,
+    window_bounds: Option<&LogicalRect>,
+) -> Result<(Vec<RawUiCandidate>, String), String> {
+    let raw_shot = capture_monitor_raw(target_mon)?;
+    let boxes = crate::ocr::ocr_image_bytes_to_boxes(&raw_shot.jpeg_bytes)?;
+    let grouped = group_ocr_boxes_into_targets(boxes);
+
+    let all_candidates: Vec<RawUiCandidate> = grouped
+        .into_iter()
+        .map(|b| {
+            let lx = monitor.x + (b.x as f64) * monitor.width;
+            let ly = monitor.y + (b.y as f64) * monitor.height;
+            let lw = (b.w as f64) * monitor.width;
+            let lh = (b.h as f64) * monitor.height;
+            let trimmed = b.text.trim();
+            let inferred_role = if trimmed.starts_with("http://")
+                || trimmed.starts_with("https://")
+                || trimmed.starts_with("www.")
+            {
+                "link"
+            } else {
+                "button"
+            };
+
+            RawUiCandidate {
+                role: inferred_role.to_string(),
+                label: trimmed.to_string(),
+                bounds: LogicalRect {
+                    x: lx,
+                    y: ly,
+                    width: lw,
+                    height: lh,
+                },
+                depth: 1,
+                source: "ocr",
+                focused: false,
+                is_secure: false,
+            }
+        })
+        .collect();
+
+    // If an active window exists on this monitor and contains >= 5 OCR targets, scope to it;
+    // otherwise keep full-monitor OCR targets (for full-screen games, remote desktops, or desktop icons).
+    if let Some(wb) = window_bounds {
+        let in_win: Vec<RawUiCandidate> = all_candidates
+            .iter()
+            .filter(|c| intersect_rect(&c.bounds, wb).is_some())
+            .cloned()
+            .collect();
+        if in_win.len() >= MIN_AX_ELEMENTS_BEFORE_OCR {
+            return Ok((in_win, raw_shot.frontmost_app));
+        }
+    }
+
+    Ok((all_candidates, raw_shot.frontmost_app))
+}
+
+fn group_ocr_boxes_into_targets(mut boxes: Vec<OcrBox>) -> Vec<OcrBox> {
+    boxes.retain(|b| {
+        let t = b.text.trim();
+        !t.is_empty() && b.w > 0.003 && b.h > 0.003 && t.chars().any(|c| c.is_alphanumeric())
+    });
+    if boxes.is_empty() {
+        return Vec::new();
+    }
+
+    let mut heights: Vec<f32> = boxes
+        .iter()
+        .map(|b| b.h)
+        .filter(|&h| h > 0.002 && h < 0.20)
+        .collect();
+    heights.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    let median_h = if heights.is_empty() {
+        0.018
+    } else {
+        heights[heights.len() / 2].clamp(0.008, 0.05)
+    };
+
+    boxes.sort_by(|a, b| {
+        let ca = a.y + a.h * 0.5;
+        let cb = b.y + b.h * 0.5;
+        ca.partial_cmp(&cb)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| a.x.partial_cmp(&b.x).unwrap_or(std::cmp::Ordering::Equal))
+    });
+
+    let row_tol = median_h * 0.58;
+    let mut rows: Vec<(f32, Vec<OcrBox>)> = Vec::new();
+    for b in boxes {
+        let cy = b.y + b.h * 0.5;
+        if let Some((avg_cy, items)) = rows.last_mut() {
+            if (cy - *avg_cy).abs() <= row_tol {
+                let n = items.len() as f32;
+                *avg_cy = (*avg_cy * n + cy) / (n + 1.0);
+                items.push(b);
+                continue;
+            }
+        }
+        rows.push((cy, vec![b]));
+    }
+
+    let merge_gap = (median_h * 1.1).max(0.018);
+    let mut targets: Vec<OcrBox> = Vec::new();
+
+    for (_, mut items) in rows {
+        items.sort_by(|a, b| a.x.partial_cmp(&b.x).unwrap_or(std::cmp::Ordering::Equal));
+        let mut cur: Option<OcrBox> = None;
+
+        for item in items {
+            let word = item.text.trim();
+            if let Some(mut prev) = cur.take() {
+                let gap = item.x - (prev.x + prev.w);
+                let combined_w = (item.x + item.w).max(prev.x + prev.w) - prev.x;
+                let combined_chars = prev.text.chars().count() + 1 + word.chars().count();
+
+                if gap <= merge_gap && combined_w <= 0.42 && combined_chars <= 56 {
+                    let right = (prev.x + prev.w).max(item.x + item.w);
+                    let bottom = (prev.y + prev.h).max(item.y + item.h);
+                    prev.x = prev.x.min(item.x);
+                    prev.y = prev.y.min(item.y);
+                    prev.w = right - prev.x;
+                    prev.h = bottom - prev.y;
+                    prev.text.push(' ');
+                    prev.text.push_str(word);
+                    cur = Some(prev);
+                    continue;
+                }
+                targets.push(prev);
+            }
+            cur = Some(OcrBox {
+                text: word.to_string(),
+                ..item
+            });
+        }
+
+        if let Some(last) = cur {
+            targets.push(last);
+        }
+    }
+
+    targets
+        .into_iter()
+        .filter(|b| b.text.chars().count() >= 2 || b.w >= 0.012)
+        .collect()
+}
+
+fn compute_ui_signature(app: &FrontmostAppMetadata, elements: &[UiElement]) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(app.name.as_bytes());
+    hasher.update(b"|");
+    if let Some(ref title) = app.window_title {
+        hasher.update(title.as_bytes());
+    }
+    hasher.update(b"\n");
+    for el in elements {
+        let qx = (el.norm_bounds.x * 50.0).round() as i32;
+        let qy = (el.norm_bounds.y * 50.0).round() as i32;
+        hasher.update(format!("{}:{}:{}:{}\n", el.role, el.label, qx, qy).as_bytes());
+    }
+    let hex = format!("{:x}", hasher.finalize());
+    hex[..16].to_string()
+}
+
+// ---------------- PLATFORM BACKEND: macOS (`AXUIElement`) ----------------
+
+#[cfg(target_os = "macos")]
+mod macos_ax {
+    use super::{
+        FrontmostAppMetadata, LogicalRect, MonitorLogicalBounds, PlatformAxSnapshot,
+        RawUiCandidate, ResolvedMonitor,
+    };
+    use serde::Deserialize;
+    use std::ffi::CStr;
+    use std::os::raw::c_char;
+
+    extern "C" {
+        fn macos_ax_inspect_active_ui(
+            mon_x: f64,
+            mon_y: f64,
+            mon_w: f64,
+            mon_h: f64,
+        ) -> *mut c_char;
+        fn macos_ax_free_string(ptr: *mut c_char);
+    }
+
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct FfiApp {
+        name: String,
+        pid: u32,
+        bundle_id: Option<String>,
+        window_title: Option<String>,
+        window_bounds: Option<LogicalRect>,
+    }
+
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct FfiElem {
+        role: String,
+        label: String,
+        x: f64,
+        y: f64,
+        width: f64,
+        height: f64,
+        depth: usize,
+        focused: bool,
+        is_secure: bool,
+    }
+
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct FfiPayload {
+        accessibility_trusted: bool,
+        monitor: LogicalRect,
+        app: FfiApp,
+        elements: Vec<FfiElem>,
+    }
+
+    pub fn inspect(target: &ResolvedMonitor) -> Result<PlatformAxSnapshot, String> {
+        let ptr = unsafe {
+            macos_ax_inspect_active_ui(
+                target.logical.x,
+                target.logical.y,
+                target.logical.width,
+                target.logical.height,
+            )
+        };
+        if ptr.is_null() {
+            return Err("macOS Accessibility bridge returned null.".into());
+        }
+
+        let raw_json = unsafe {
+            let s = CStr::from_ptr(ptr).to_string_lossy().into_owned();
+            macos_ax_free_string(ptr);
+            s
+        };
+
+        let parsed: FfiPayload = serde_json::from_str(&raw_json)
+            .map_err(|e| format!("Failed decoding macOS Accessibility JSON: {e}"))?;
+
+        let monitor_logical = MonitorLogicalBounds {
+            x: parsed.monitor.x,
+            y: parsed.monitor.y,
+            width: parsed.monitor.width.max(1.0),
+            height: parsed.monitor.height.max(1.0),
+            scale_factor: target.logical.scale_factor,
+        };
+
+        let candidates = parsed
+            .elements
+            .into_iter()
+            .map(|e| RawUiCandidate {
+                role: e.role,
+                label: e.label,
+                bounds: LogicalRect {
+                    x: e.x,
+                    y: e.y,
+                    width: e.width,
+                    height: e.height,
+                },
+                depth: e.depth,
+                source: "ax",
+                focused: e.focused,
+                is_secure: e.is_secure,
+            })
+            .collect();
+
+        Ok(PlatformAxSnapshot {
+            accessibility_trusted: parsed.accessibility_trusted,
+            monitor_logical,
+            app: FrontmostAppMetadata {
+                name: parsed.app.name,
+                pid: parsed.app.pid,
+                bundle_id: parsed.app.bundle_id,
+                window_title: parsed.app.window_title,
+                window_bounds: parsed.app.window_bounds,
+            },
+            candidates,
+        })
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn platform_inspect_active_ui(target: &ResolvedMonitor) -> Result<PlatformAxSnapshot, String> {
+    macos_ax::inspect(target)
+}
+
+// ---------------- PLATFORM BACKEND: Windows (`UI Automation`) ----------------
+
+#[cfg(target_os = "windows")]
+mod win_ax {
+    use super::{
+        FrontmostAppMetadata, LogicalRect, PlatformAxSnapshot, RawUiCandidate, ResolvedMonitor,
+    };
+    use std::collections::VecDeque;
+    use std::path::Path;
+    use windows::core::{BOOL, PWSTR};
+    use windows::Win32::Foundation::{CloseHandle, HWND, LPARAM, RECT};
+    use windows::Win32::System::Com::{
+        CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_INPROC_SERVER,
+        COINIT_MULTITHREADED,
+    };
+    use windows::Win32::System::Threading::{
+        GetCurrentProcessId, OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_FORMAT,
+        PROCESS_QUERY_LIMITED_INFORMATION,
+    };
+    use windows::Win32::UI::Accessibility::{
+        CUIAutomation, IUIAutomation, IUIAutomationCacheRequest, IUIAutomationElement,
+        IUIAutomationTogglePattern, IUIAutomationValuePattern, UIA_BoundingRectanglePropertyId,
+        UIA_ButtonControlTypeId, UIA_CheckBoxControlTypeId, UIA_ComboBoxControlTypeId,
+        UIA_ControlTypePropertyId, UIA_DataItemControlTypeId, UIA_DocumentControlTypeId,
+        UIA_EditControlTypeId, UIA_HasKeyboardFocusPropertyId, UIA_HelpTextPropertyId,
+        UIA_HyperlinkControlTypeId, UIA_IsEnabledPropertyId, UIA_IsOffscreenPropertyId,
+        UIA_IsPasswordPropertyId, UIA_ListItemControlTypeId, UIA_MenuItemControlTypeId,
+        UIA_NamePropertyId, UIA_PaneControlTypeId, UIA_RadioButtonControlTypeId,
+        UIA_SliderControlTypeId, UIA_SpinnerControlTypeId, UIA_SplitButtonControlTypeId,
+        UIA_TabControlTypeId, UIA_TabItemControlTypeId, UIA_TogglePatternId,
+        UIA_TreeItemControlTypeId, UIA_ValuePatternId, UIA_CONTROLTYPE_ID,
+    };
+    use windows::Win32::UI::WindowsAndMessaging::{
+        EnumWindows, GetForegroundWindow, GetWindowLongW, GetWindowRect, GetWindowTextLengthW,
+        GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindowVisible, GWL_EXSTYLE,
+        WS_EX_TOOLWINDOW,
+    };
+
+    const MAX_UIA_VISITED: usize = 1600;
+    const MAX_UIA_DEPTH: usize = 26;
+    const MAX_UIA_SIBLINGS: usize = 120;
+
+    struct ComGuard {
+        should_uninit: bool,
+    }
+
+    impl ComGuard {
+        fn init() -> Self {
+            let hr = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+            Self {
+                should_uninit: hr.is_ok(),
+            }
+        }
+    }
+
+    impl Drop for ComGuard {
+        fn drop(&mut self) {
+            if self.should_uninit {
+                unsafe {
+                    CoUninitialize();
+                }
+            }
+        }
+    }
+
+    #[derive(Clone)]
+    struct TargetWindowMatch {
+        hwnd: HWND,
+        pid: u32,
+        app_name: String,
+        window_title: Option<String>,
+        phys_rect: RECT,
+    }
+
+    struct WinFindCtx {
+        self_pid: u32,
+        mon_left: i32,
+        mon_top: i32,
+        mon_right: i32,
+        mon_bottom: i32,
+        on_monitor: Option<TargetWindowMatch>,
+        any_monitor: Option<TargetWindowMatch>,
+    }
+
+    fn window_title_of(hwnd: HWND) -> Option<String> {
+        unsafe {
+            let len = GetWindowTextLengthW(hwnd);
+            if len <= 0 {
+                return None;
+            }
+            let mut buf = vec![0u16; (len as usize) + 1];
+            let copied = GetWindowTextW(hwnd, &mut buf);
+            if copied <= 0 {
+                return None;
+            }
+            let t = String::from_utf16_lossy(&buf[..copied as usize])
+                .trim()
+                .to_string();
+            if t.is_empty() || t == "Program Manager" || t == "Windows Input Experience" {
+                None
+            } else {
+                Some(t)
+            }
+        }
+    }
+
+    fn process_name_of(pid: u32, fallback_title: Option<&str>) -> String {
+        unsafe {
+            if let Ok(handle) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) {
+                let mut buf = [0u16; 512];
+                let mut len = buf.len() as u32;
+                let ok = QueryFullProcessImageNameW(
+                    handle,
+                    PROCESS_NAME_FORMAT(0),
+                    PWSTR(buf.as_mut_ptr()),
+                    &mut len,
+                )
+                .is_ok();
+                let _ = CloseHandle(handle);
+
+                if ok && len > 0 {
+                    let full = String::from_utf16_lossy(&buf[..len as usize]);
+                    if let Some(stem) = Path::new(&full).file_stem().and_then(|s| s.to_str()) {
+                        if !stem.eq_ignore_ascii_case("ApplicationFrameHost") {
+                            let mut chars = stem.chars();
+                            if let Some(first) = chars.next() {
+                                return first.to_uppercase().collect::<String>() + chars.as_str();
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        fallback_title.unwrap_or("Application").to_string()
+    }
+
+    unsafe extern "system" fn enum_top_windows(hwnd: HWND, lparam: LPARAM) -> BOOL {
+        let ctx = &mut *(lparam.0 as *mut WinFindCtx);
+        if !IsWindowVisible(hwnd).as_bool() || IsIconic(hwnd).as_bool() {
+            return BOOL::from(true);
+        }
+
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        if pid == 0 || pid == ctx.self_pid {
+            return BOOL::from(true);
+        }
+
+        let ex_style = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32;
+        if (ex_style & WS_EX_TOOLWINDOW.0) != 0 {
+            return BOOL::from(true);
+        }
+
+        let Some(title) = window_title_of(hwnd) else {
+            return BOOL::from(true);
+        };
+
+        let mut rect = RECT::default();
+        if GetWindowRect(hwnd, &mut rect).is_err() {
+            return BOOL::from(true);
+        }
+        if (rect.right - rect.left) < 40 || (rect.bottom - rect.top) < 40 {
+            return BOOL::from(true);
+        }
+
+        let candidate = TargetWindowMatch {
+            hwnd,
+            pid,
+            app_name: process_name_of(pid, Some(&title)),
+            window_title: Some(title),
+            phys_rect: rect,
+        };
+
+        if ctx.any_monitor.is_none() {
+            ctx.any_monitor = Some(candidate.clone());
+        }
+
+        let intersects = rect.left < ctx.mon_right
+            && rect.right > ctx.mon_left
+            && rect.top < ctx.mon_bottom
+            && rect.bottom > ctx.mon_top;
+        if intersects && ctx.on_monitor.is_none() {
+            ctx.on_monitor = Some(candidate);
+            return BOOL::from(false);
+        }
+
+        BOOL::from(true)
+    }
+
+    fn intersect_phys_rect(a: RECT, b: RECT) -> Option<RECT> {
+        let left = a.left.max(b.left);
+        let top = a.top.max(b.top);
+        let right = a.right.min(b.right);
+        let bottom = a.bottom.min(b.bottom);
+        if right > left && bottom > top {
+            Some(RECT {
+                left,
+                top,
+                right,
+                bottom,
+            })
+        } else {
+            None
+        }
+    }
+
+    fn phys_to_logical(r: RECT, scale: f64) -> LogicalRect {
+        LogicalRect {
+            x: (r.left as f64) / scale,
+            y: (r.top as f64) / scale,
+            width: ((r.right - r.left) as f64) / scale,
+            height: ((r.bottom - r.top) as f64) / scale,
+        }
+    }
+
+    fn map_uia_role(
+        ctrl_type: UIA_CONTROLTYPE_ID,
+        is_password: bool,
+    ) -> (Option<&'static str>, bool) {
+        if is_password {
+            return (Some("password_input"), true);
+        }
+        if ctrl_type == UIA_ButtonControlTypeId || ctrl_type == UIA_SplitButtonControlTypeId {
+            (Some("button"), true)
+        } else if ctrl_type == UIA_HyperlinkControlTypeId {
+            (Some("link"), true)
+        } else if ctrl_type == UIA_MenuItemControlTypeId {
+            (Some("menu_item"), true)
+        } else if ctrl_type == UIA_TabItemControlTypeId {
+            (Some("tab"), true)
+        } else if ctrl_type == UIA_EditControlTypeId
+            || ctrl_type == UIA_SliderControlTypeId
+            || ctrl_type == UIA_SpinnerControlTypeId
+        {
+            (Some("input"), true)
+        } else if ctrl_type == UIA_CheckBoxControlTypeId {
+            (Some("checkbox"), true)
+        } else if ctrl_type == UIA_RadioButtonControlTypeId {
+            (Some("radio"), true)
+        } else if ctrl_type == UIA_ComboBoxControlTypeId {
+            (Some("dropdown"), false)
+        } else if ctrl_type == UIA_ListItemControlTypeId
+            || ctrl_type == UIA_TreeItemControlTypeId
+            || ctrl_type == UIA_DataItemControlTypeId
+        {
+            (Some("list_row"), false)
+        } else {
+            (None, false)
+        }
+    }
+
+    pub fn inspect(target: &ResolvedMonitor) -> Result<PlatformAxSnapshot, String> {
+        let _com = ComGuard::init();
+        let self_pid = unsafe { GetCurrentProcessId() };
+        let scale = target.logical.scale_factor.max(0.5);
+
+        let mon_phys = RECT {
+            left: target.phys_x,
+            top: target.phys_y,
+            right: target.phys_x + (target.phys_width as i32),
+            bottom: target.phys_y + (target.phys_height as i32),
+        };
+
+        let mut find_ctx = WinFindCtx {
+            self_pid,
+            mon_left: mon_phys.left,
+            mon_top: mon_phys.top,
+            mon_right: mon_phys.right,
+            mon_bottom: mon_phys.bottom,
+            on_monitor: None,
+            any_monitor: None,
+        };
+
+        unsafe {
+            let _ = EnumWindows(
+                Some(enum_top_windows),
+                LPARAM(&mut find_ctx as *mut WinFindCtx as isize),
+            );
+        }
+
+        let target_win = find_ctx
+            .on_monitor
+            .or_else(|| {
+                unsafe {
+                    let fg = GetForegroundWindow();
+                    if !fg.is_invalid() {
+                        let mut fg_pid = 0u32;
+                        GetWindowThreadProcessId(fg, Some(&mut fg_pid));
+                        if fg_pid != 0 && fg_pid != self_pid {
+                            let mut r = RECT::default();
+                            if GetWindowRect(fg, &mut r).is_ok() && (r.right - r.left) >= 40 {
+                                let title = window_title_of(fg);
+                                return Some(TargetWindowMatch {
+                                    hwnd: fg,
+                                    pid: fg_pid,
+                                    app_name: process_name_of(fg_pid, title.as_deref()),
+                                    window_title: title,
+                                    phys_rect: r,
+                                });
+                            }
+                        }
+                    }
+                }
+                None
+            })
+            .or(find_ctx.any_monitor);
+
+        let Some(win_match) = target_win else {
+            return Ok(PlatformAxSnapshot {
+                accessibility_trusted: true,
+                monitor_logical: target.logical.clone(),
+                app: FrontmostAppMetadata {
+                    name: "Desktop".into(),
+                    pid: 0,
+                    bundle_id: None,
+                    window_title: None,
+                    window_bounds: None,
+                },
+                candidates: Vec::new(),
+            });
+        };
+
+        let mut candidates = Vec::new();
+
+        unsafe {
+            let uia: IUIAutomation =
+                CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER)
+                    .map_err(|e| format!("Failed creating Windows CUIAutomation: {e}"))?;
+
+            let cache_req: IUIAutomationCacheRequest = uia
+                .CreateCacheRequest()
+                .map_err(|e| format!("Failed creating UIA cache request: {e}"))?;
+            let _ = cache_req.AddProperty(UIA_ControlTypePropertyId);
+            let _ = cache_req.AddProperty(UIA_NamePropertyId);
+            let _ = cache_req.AddProperty(UIA_HelpTextPropertyId);
+            let _ = cache_req.AddProperty(UIA_IsEnabledPropertyId);
+            let _ = cache_req.AddProperty(UIA_IsOffscreenPropertyId);
+            let _ = cache_req.AddProperty(UIA_IsPasswordPropertyId);
+            let _ = cache_req.AddProperty(UIA_BoundingRectanglePropertyId);
+            let _ = cache_req.AddProperty(UIA_HasKeyboardFocusPropertyId);
+
+            let walker = uia
+                .ControlViewWalker()
+                .map_err(|e| format!("Failed creating UIA ControlViewWalker: {e}"))?;
+
+            if let Ok(root_elem) = uia.ElementFromHandleBuildCache(win_match.hwnd, &cache_req) {
+                let initial_clip =
+                    intersect_phys_rect(mon_phys, win_match.phys_rect).unwrap_or(mon_phys);
+
+                let mut queue: VecDeque<(IUIAutomationElement, usize, RECT)> = VecDeque::new();
+                queue.push_back((root_elem, 0, initial_clip));
+
+                let mut visited = 0usize;
+                while let Some((elem, depth, clip)) = queue.pop_front() {
+                    if visited >= MAX_UIA_VISITED {
+                        break;
+                    }
+                    visited += 1;
+
+                    let ctrl_type = elem.CachedControlType().unwrap_or(UIA_CONTROLTYPE_ID(0));
+                    let enabled = elem.CachedIsEnabled().map(|b| b.as_bool()).unwrap_or(true);
+                    let offscreen = elem
+                        .CachedIsOffscreen()
+                        .map(|b| b.as_bool())
+                        .unwrap_or(false);
+                    let is_password = elem
+                        .CachedIsPassword()
+                        .map(|b| b.as_bool())
+                        .unwrap_or(false);
+                    let focused = elem
+                        .CachedHasKeyboardFocus()
+                        .map(|b| b.as_bool())
+                        .unwrap_or(false);
+
+                    let elem_rect_opt = elem
+                        .CachedBoundingRectangle()
+                        .ok()
+                        .filter(|r| r.right > r.left && r.bottom > r.top);
+
+                    let mut next_clip = clip;
+                    if let Some(er) = elem_rect_opt {
+                        if ctrl_type == UIA_PaneControlTypeId
+                            || ctrl_type == UIA_DocumentControlTypeId
+                            || ctrl_type == UIA_TabControlTypeId
+                        {
+                            if let Some(tightened) = intersect_phys_rect(clip, er) {
+                                next_clip = tightened;
+                            } else {
+                                continue;
+                            }
+                        }
+                    }
+
+                    let (norm_role_opt, is_atomic_leaf) = map_uia_role(ctrl_type, is_password);
+
+                    if let (Some(norm_role), Some(er)) = (norm_role_opt, elem_rect_opt) {
+                        if enabled && !offscreen {
+                            if let Some(vis_phys) = intersect_phys_rect(clip, er) {
+                                let logical_rect = phys_to_logical(vis_phys, scale);
+                                if logical_rect.width >= 6.0 && logical_rect.height >= 6.0 {
+                                    let name = elem
+                                        .CachedName()
+                                        .map(|s| s.to_string())
+                                        .unwrap_or_default();
+                                    let help = elem
+                                        .CachedHelpText()
+                                        .map(|s| s.to_string())
+                                        .unwrap_or_default();
+
+                                    let mut label = if !name.trim().is_empty() {
+                                        name.trim().to_string()
+                                    } else {
+                                        help.trim().to_string()
+                                    };
+
+                                    if (norm_role == "input" || norm_role == "dropdown")
+                                        && !is_password
+                                    {
+                                        if let Ok(vp) =
+                                            elem.GetCurrentPatternAs::<IUIAutomationValuePattern>(
+                                                UIA_ValuePatternId,
+                                            )
+                                        {
+                                            if let Ok(v_bstr) = vp.CurrentValue() {
+                                                let v = v_bstr.to_string();
+                                                let vt = v.trim();
+                                                if !vt.is_empty() && vt != label {
+                                                    label = if label.is_empty() {
+                                                        vt.to_string()
+                                                    } else {
+                                                        format!("{label} ({vt})")
+                                                    };
+                                                }
+                                            }
+                                        }
+                                    } else if norm_role == "checkbox" && !label.is_empty() {
+                                        if let Ok(tp) =
+                                            elem.GetCurrentPatternAs::<IUIAutomationTogglePattern>(
+                                                UIA_TogglePatternId,
+                                            )
+                                        {
+                                            if let Ok(st) = tp.CurrentToggleState() {
+                                                if st.0 == 1 {
+                                                    label = format!("{label} [checked]");
+                                                }
+                                            }
+                                        }
+                                    }
+
+                                    candidates.push(RawUiCandidate {
+                                        role: norm_role.to_string(),
+                                        label,
+                                        bounds: logical_rect,
+                                        depth,
+                                        source: "ax",
+                                        focused,
+                                        is_secure: is_password,
+                                    });
+                                }
+                            }
+                        }
+                    }
+
+                    if is_atomic_leaf || depth >= MAX_UIA_DEPTH {
+                        continue;
+                    }
+
+                    if let Ok(mut child) = walker.GetFirstChildElementBuildCache(&elem, &cache_req)
+                    {
+                        let mut count = 0usize;
+                        loop {
+                            queue.push_back((child.clone(), depth + 1, next_clip));
+                            count += 1;
+                            if count >= MAX_UIA_SIBLINGS {
+                                break;
+                            }
+                            match walker.GetNextSiblingElementBuildCache(&child, &cache_req) {
+                                Ok(next) => child = next,
+                                Err(_) => break,
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        Ok(PlatformAxSnapshot {
+            accessibility_trusted: true,
+            monitor_logical: target.logical.clone(),
+            app: FrontmostAppMetadata {
+                name: win_match.app_name,
+                pid: win_match.pid,
+                bundle_id: None,
+                window_title: win_match.window_title,
+                window_bounds: Some(phys_to_logical(win_match.phys_rect, scale)),
+            },
+            candidates,
+        })
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn platform_inspect_active_ui(target: &ResolvedMonitor) -> Result<PlatformAxSnapshot, String> {
+    win_ax::inspect(target)
+}
+
+// ---------------- PLATFORM FALLBACK: Linux ----------------
+
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
+fn platform_inspect_active_ui(target: &ResolvedMonitor) -> Result<PlatformAxSnapshot, String> {
+    Ok(PlatformAxSnapshot {
+        accessibility_trusted: false,
+        monitor_logical: target.logical.clone(),
+        app: FrontmostAppMetadata {
+            name: "Desktop".into(),
+            pid: 0,
+            bundle_id: None,
+            window_title: None,
+            window_bounds: None,
+        },
+        candidates: Vec::new(),
+    })
+}
+
+// ---------------- UNIT TESTS ----------------
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn dummy_monitor() -> MonitorLogicalBounds {
+        MonitorLogicalBounds {
+            x: 0.0,
+            y: 0.0,
+            width: 1440.0,
+            height: 900.0,
+            scale_factor: 2.0,
+        }
+    }
+
+    #[test]
+    fn deduplicates_nested_elements_and_assigns_reading_order_ids() {
+        let mon = dummy_monitor();
+        let raw = vec![
+            // Nested wrapper + inner button with same bounds & label
+            RawUiCandidate {
+                role: "list_row".into(),
+                label: "Appearance".into(),
+                bounds: LogicalRect {
+                    x: 40.0,
+                    y: 120.0,
+                    width: 180.0,
+                    height: 32.0,
+                },
+                depth: 4,
+                source: "ax",
+                focused: false,
+                is_secure: false,
+            },
+            RawUiCandidate {
+                role: "button".into(),
+                label: "Appearance".into(),
+                bounds: LogicalRect {
+                    x: 42.0,
+                    y: 121.0,
+                    width: 176.0,
+                    height: 30.0,
+                },
+                depth: 6,
+                source: "ax",
+                focused: false,
+                is_secure: false,
+            },
+            // Off-screen element (should be filtered out)
+            RawUiCandidate {
+                role: "button".into(),
+                label: "Offscreen Footer".into(),
+                bounds: LogicalRect {
+                    x: 100.0,
+                    y: 1500.0,
+                    width: 120.0,
+                    height: 30.0,
+                },
+                depth: 3,
+                source: "ax",
+                focused: false,
+                is_secure: false,
+            },
+            // Top toolbar search input (should receive id = 1 in top-to-bottom order)
+            RawUiCandidate {
+                role: "input".into(),
+                label: "".into(),
+                bounds: LogicalRect {
+                    x: 40.0,
+                    y: 48.0,
+                    width: 220.0,
+                    height: 28.0,
+                },
+                depth: 3,
+                source: "ax",
+                focused: true,
+                is_secure: false,
+            },
+        ];
+
+        let deduped = filter_and_dedupe_candidates(raw, &mon, None);
+        assert_eq!(deduped.len(), 2);
+
+        let numbered = cap_order_and_number_elements(deduped, &mon, None, 75);
+        assert_eq!(numbered.len(), 2);
+        assert_eq!(numbered[0].id, 1);
+        assert_eq!(numbered[0].role, "input");
+        assert_eq!(numbered[0].label, "Text field");
+        assert_eq!(numbered[1].id, 2);
+        assert_eq!(numbered[1].role, "button");
+        assert_eq!(numbered[1].label, "Appearance");
+    }
+
+    #[test]
+    fn caps_large_element_sets_to_75_preserving_high_value_controls() {
+        let mon = dummy_monitor();
+        let mut raw = Vec::new();
+        for i in 0..100 {
+            raw.push(RawUiCandidate {
+                role: "list_row".into(),
+                label: format!("Row {i}"),
+                bounds: LogicalRect {
+                    x: 20.0 + ((i % 4) as f64) * 260.0,
+                    y: 80.0 + ((i / 4) as f64) * 28.0,
+                    width: 240.0,
+                    height: 24.0,
+                },
+                depth: 5,
+                source: "ax",
+                focused: false,
+                is_secure: false,
+            });
+        }
+        raw.push(RawUiCandidate {
+            role: "button".into(),
+            label: "Export PDF".into(),
+            bounds: LogicalRect {
+                x: 1200.0,
+                y: 820.0,
+                width: 120.0,
+                height: 32.0,
+            },
+            depth: 3,
+            source: "ax",
+            focused: false,
+            is_secure: false,
+        });
+
+        let deduped = filter_and_dedupe_candidates(raw, &mon, None);
+        let numbered = cap_order_and_number_elements(deduped, &mon, None, 75);
+        assert_eq!(numbered.len(), 75);
+        assert!(numbered.iter().any(|e| e.label == "Export PDF"));
+    }
+
+    #[test]
+    fn merges_adjacent_ocr_words_into_single_clickable_target() {
+        let boxes = vec![
+            OcrBox {
+                text: "Save".into(),
+                x: 0.20,
+                y: 0.50,
+                w: 0.04,
+                h: 0.022,
+            },
+            OcrBox {
+                text: "Changes".into(),
+                x: 0.248,
+                y: 0.50,
+                w: 0.06,
+                h: 0.022,
+            },
+            OcrBox {
+                text: "Cancel".into(),
+                x: 0.42,
+                y: 0.50,
+                w: 0.05,
+                h: 0.022,
+            },
+        ];
+
+        let grouped = group_ocr_boxes_into_targets(boxes);
+        assert_eq!(grouped.len(), 2);
+        assert_eq!(grouped[0].text, "Save Changes");
+        assert_eq!(grouped[1].text, "Cancel");
+    }
+}

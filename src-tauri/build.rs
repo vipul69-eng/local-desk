@@ -3,10 +3,12 @@ fn main() {
         println!("cargo:rerun-if-changed=native/macos_ocr.m");
         println!("cargo:rerun-if-changed=native/macos_window.m");
         println!("cargo:rerun-if-changed=native/macos_screen.m");
+        println!("cargo:rerun-if-changed=native/macos_ax.m");
         cc::Build::new()
             .file("native/macos_ocr.m")
             .file("native/macos_window.m")
             .file("native/macos_screen.m")
+            .file("native/macos_ax.m")
             .flag("-fobjc-arc")
             .compile("macos_native");
         println!("cargo:rustc-link-lib=framework=AppKit");

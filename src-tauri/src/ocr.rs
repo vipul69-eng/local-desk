@@ -31,6 +31,10 @@ pub fn ocr_image_bytes_to_markdown(bytes: &[u8]) -> Result<String, String> {
     Ok(reconstruct_layout_markdown(boxes))
 }
 
+pub fn ocr_image_bytes_to_boxes(bytes: &[u8]) -> Result<Vec<OcrBox>, String> {
+    ocr_image_bytes_boxes(bytes)
+}
+
 pub fn ocr_pdf_page_to_markdown(pdf_bytes: &[u8], page_index_zero_based: usize) -> Result<String, String> {
     let boxes = ocr_pdf_page_boxes(pdf_bytes, page_index_zero_based)?;
     Ok(reconstruct_layout_markdown(boxes))

@@ -1,12 +1,15 @@
 import { useEffect, useState } from "react";
+import { getCurrentWindow } from "@tauri-apps/api/window";
 import { ChatView } from "./components/ChatView";
 import { ModelSetupCard } from "./components/ModalSetupCard";
-import { useLocalAi } from "./hooks/useLocalAi";
-import { getCurrentWindow } from "@tauri-apps/api/window";
 import { QuickBarView } from "./components/QuickBarView";
+import { ScreenOverlayView } from "./components/ScreenOverlayView";
+import { useLocalAi } from "./hooks/useLocalAi";
 import "./styles.css";
 
 type Theme = "light" | "dark";
+
+const CURRENT_WINDOW_LABEL = getCurrentWindow().label;
 
 function getInitialTheme(): Theme {
   let theme: Theme = "light";
@@ -15,11 +18,13 @@ function getInitialTheme(): Theme {
   } catch {
     // Keep the default light theme when storage is unavailable.
   }
-  document.documentElement.dataset.theme = theme;
+  if (CURRENT_WINDOW_LABEL !== "screen-overlay") {
+    document.documentElement.dataset.theme = theme;
+  }
   return theme;
 }
 
-export default function App() {
+function MainWindowApp() {
   const [theme, setTheme] = useState<Theme>(getInitialTheme);
   const ai = useLocalAi();
 
@@ -31,10 +36,6 @@ export default function App() {
       // Theme still applies for this session when storage is unavailable.
     }
   }, [theme]);
-
-  if (getCurrentWindow().label === "quick-bar") {
-    return <QuickBarView />;
-  }
 
   if (ai.loadingInit) {
     return (
@@ -63,7 +64,7 @@ export default function App() {
   return (
     <ChatView
       theme={theme}
-      onToggleTheme={() => setTheme((current) => current === "dark" ? "light" : "dark")}
+      onToggleTheme={() => setTheme((current) => (current === "dark" ? "light" : "dark"))}
       serverStatus={ai.serverStatus}
       allowOnlineTools={ai.allowOnlineTools}
       assistantMode={ai.assistantMode}
@@ -91,4 +92,17 @@ export default function App() {
       onDismissError={ai.dismissError}
     />
   );
+}
+
+export default function App() {
+  if (CURRENT_WINDOW_LABEL === "screen-overlay") {
+    return <ScreenOverlayView />;
+  }
+
+  if (CURRENT_WINDOW_LABEL === "quick-bar") {
+    getInitialTheme();
+    return <QuickBarView />;
+  }
+
+  return <MainWindowApp />;
 }

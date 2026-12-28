@@ -4,6 +4,7 @@ mod screen;
 mod threads;
 mod tools;
 mod accessibility;
+mod voice;
 
 use base64::Engine as _;
 use futures_util::StreamExt;
@@ -1403,6 +1404,7 @@ async fn send_chat_stream(
     language: Option<String>,
     user_name: Option<String>,
     screen_context: Option<ScreenTurnContext>,
+    voice_mode: Option<bool>
 ) -> Result<(), String> {
     state.chat_cancel.store(false, Ordering::SeqCst);
     let clean_history = normalize_chat_history(&messages);
@@ -1506,6 +1508,24 @@ Combine the attached screenshot with the extracted OCR text below to answer accu
                 system_prompt.push_str("\n...[truncated]");
             }
             system_prompt.push('\n');
+        }
+    }
+
+    if voice_mode.unwrap_or(false) {
+        system_prompt.push_str("\n\n=== LIVE VOICE CONVERSATION MODE ===\n");
+        if screen_context.is_some() {
+            system_prompt.push_str(
+                "The user is talking to you out loud while looking at their active screen, and your reply will be spoken aloud via Text-to-Speech.\n\
+- Act as a clear, natural screen co-pilot: guide them one or two concrete steps at a time by naming exact visible button labels, tabs, menus, and screen locations (e.g., 'In the left sidebar, click Appearance, right below General').\n\
+- Keep replies concise (2 to 4 short sentences) unless the user asks for a deeper breakdown, so they can perform the step and speak back.\n\
+- Avoid Markdown tables, raw URLs, or heavy symbol clutter.",
+            );
+        } else {
+            system_prompt.push_str(
+                "The user spoke this message via voice and your reply will be read aloud via Text-to-Speech.\n\
+- Phrase your answer naturally and conversationally so it sounds clear when spoken.\n\
+- Keep explanations concise and direct unless detailed output or code was explicitly requested.",
+            );
         }
     }
 
@@ -1845,6 +1865,7 @@ Combine the attached screenshot with the extracted OCR text below to answer accu
 pub fn kill_sidecar_sync(app: &AppHandle) {
     if let Some(state) = app.try_state::<AppState>() {
         state.shutting_down.store(true, Ordering::SeqCst);
+        voice::stop_all_voice_sync();
         state.download_cancel.store(true, Ordering::SeqCst);
         state.chat_cancel.store(true, Ordering::SeqCst);
         if let Ok(mut slot) = state.process.lock() {
@@ -1985,6 +2006,7 @@ fn toggle_quick_bar(app: &AppHandle) {
         .unwrap_or(false);
     if main_is_fullscreen {
         if let Some(win) = app.get_webview_window(QUICK_BAR_LABEL) {
+            voice::stop_voice_for_window_sync(QUICK_BAR_LABEL);
             let _ = win.hide();
         }
         return;
@@ -2071,6 +2093,7 @@ fn set_quick_bar_see_screen(state: State<'_, AppState>, enabled: bool) {
 #[tauri::command]
 async fn hide_quick_bar(app: AppHandle) -> Result<(), String> {
     if let Some(win) = app.get_webview_window(QUICK_BAR_LABEL) {
+        voice::stop_voice_for_window_sync(QUICK_BAR_LABEL);
         let _ = win.hide();
     }
     Ok(())
@@ -2355,6 +2378,7 @@ pub fn build_app() -> tauri::App {
         .manage(app_state)
         .setup(move |app| {
             let _ = create_quick_bar_window(app.handle());
+            voice::init_voice_bridge(app.handle());
             let _ = create_screen_overlay_window(app.handle());
             #[cfg(target_os = "macos")]
             let hotkey = Shortcut::new(Some(Modifiers::ALT), Code::Space);
@@ -2459,6 +2483,13 @@ pub fn build_app() -> tauri::App {
             screen::capture_active_screen,
             screen::capture_set_of_mark,
             accessibility::inspect_active_ui,
+            voice::check_voice_status,
+            voice::open_voice_permission_settings,
+            voice::start_voice_listening,
+            voice::stop_voice_listening,
+            voice::cancel_voice_listening,
+            voice::speak_text,
+            voice::stop_speaking,
         ])
         .build(tauri::generate_context!())
         .expect("error while building tauri application")

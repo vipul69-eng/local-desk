@@ -2228,7 +2228,7 @@ pub fn build_app() -> tauri::App {
             hide_quick_bar,
             open_main_window,
             get_hotkey_label,
-            set_quick_bar_see_screen
+            set_quick_bar_see_screen,
             screen::check_screen_permissions,
             screen::open_screen_permission_settings,
             screen::capture_active_screen,

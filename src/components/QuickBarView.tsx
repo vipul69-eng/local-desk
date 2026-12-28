@@ -151,7 +151,7 @@ export function QuickBarView() {
   const [permissionMissing, setPermissionMissing] = useState(false);
   const [isStreaming, setIsStreaming] = useState(false);
   const [pinned, setPinned] = useState(false);
-  const [hotkeyLabel, setHotkeyLabel] = useState("⌥ Space");
+  const [showFullChat, setShowFullChat] = useState(false);
   const [copied, setCopied] = useState(false);
   const [errorText, setErrorText] = useState<string | null>(null);
 
@@ -204,14 +204,10 @@ export function QuickBarView() {
     }
   }, []);
 
-  // Transparent window class, hotkey badge, theme sync, and initial See Screen sync with Rust
+  // Transparent window class, theme sync, and initial See Screen sync with Rust
   useEffect(() => {
     document.documentElement.classList.add("quickbar-transparent");
     document.body.classList.add("quickbar-transparent");
-
-    invoke<string>("get_hotkey_label")
-      .then(setHotkeyLabel)
-      .catch(() => {});
 
     invoke("set_quick_bar_see_screen", { enabled: seeScreenRef.current }).catch(() => {});
 
@@ -264,7 +260,7 @@ export function QuickBarView() {
     }
   }, [messages]);
 
-  // Focus input & load pre-open screen capture on hotkey show; auto-hide on Esc or blur
+  // Focus input & load pre-open screen capture on hotkey show; auto-hide on Esc or eligible blur
   useEffect(() => {
     let disposed = false;
     const unsubs: Array<() => void> = [];
@@ -317,6 +313,7 @@ export function QuickBarView() {
         if (
           !focused &&
           !pinnedRef.current &&
+          !seeScreenRef.current &&
           !streamingRef.current &&
           !openingSettingsRef.current
         ) {
@@ -506,6 +503,7 @@ export function QuickBarView() {
 
     setInput("");
     setPendingImages([]);
+    setShowFullChat(false);
     activeReqRef.current = assistantId;
     const nextMsgs = [...prior, userMsg, assistantPlaceholder];
     messagesRef.current = nextMsgs;
@@ -575,6 +573,7 @@ export function QuickBarView() {
     createdAtRef.current = Date.now();
     messagesRef.current = [];
     setMessages([]);
+    setShowFullChat(false);
     setPendingImages([]);
     setInput("");
     setErrorText(null);
@@ -592,6 +591,7 @@ export function QuickBarView() {
     createdAtRef.current = Date.now();
     messagesRef.current = [];
     setMessages([]);
+    setShowFullChat(false);
     setPendingImages([]);
     setErrorText(null);
     inputRef.current?.focus();
@@ -604,6 +604,7 @@ export function QuickBarView() {
     (input.trim().length > 0 || pendingImages.length > 0 || activeScreenReady);
 
   const lastAssistant = [...messages].reverse().find((m) => m.role === "assistant" && m.content);
+  const visibleMessages = showFullChat ? messages : messages.slice(-2);
 
   return (
     <div className="quickbar-shell">
@@ -613,7 +614,6 @@ export function QuickBarView() {
           <div className="quickbar-brand" data-tauri-drag-region>
             <span className="quickbar-dot" />
             <span>Local Desk</span>
-            <kbd className="quickbar-kbd">{hotkeyLabel}</kbd>
           </div>
 
           <div className="quickbar-actions">
@@ -683,15 +683,6 @@ export function QuickBarView() {
               <QuickBarIcon name="open" size={13} />
             </button>
 
-            <button
-              type="button"
-              className="quickbar-icon-btn"
-              onClick={() => void invoke("hide_quick_bar")}
-              title="Hide (Esc)"
-              aria-label="Hide quick bar"
-            >
-              <QuickBarIcon name="close" />
-            </button>
           </div>
         </div>
 
@@ -848,8 +839,19 @@ export function QuickBarView() {
           <div className="quickbar-body">
             {errorText && <div className="quickbar-error">{errorText}</div>}
 
-            {messages.map((m, idx) => {
-              const isLast = idx === messages.length - 1;
+            {messages.length > 2 && (
+              <button
+                type="button"
+                className="quickbar-text-btn quickbar-history-toggle"
+                onClick={() => setShowFullChat((value) => !value)}
+                aria-expanded={showFullChat}
+              >
+                {showFullChat ? "Show latest" : "Show full chat"}
+              </button>
+            )}
+
+            {visibleMessages.map((m, idx) => {
+              const isLast = idx === visibleMessages.length - 1;
               return (
                 <div key={m.id} className={`quickbar-msg quickbar-msg-${m.role}`}>
                   {m.screenApp && (

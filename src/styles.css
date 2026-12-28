@@ -1890,15 +1890,6 @@ body.quickbar-transparent {
   background: #16a34a;
 }
 
-.quickbar-kbd {
-  font-size: 0.68rem;
-  font-weight: 500;
-  padding: 1px 6px;
-  border-radius: 5px;
-  background: rgba(0, 0, 0, 0.06);
-  color: #555;
-}
-
 .quickbar-actions {
   display: flex;
   align-items: center;
@@ -2026,13 +2017,22 @@ body.quickbar-transparent {
   font-size: 0.88rem;
 }
 
+.quickbar-history-toggle {
+  align-self: flex-end;
+  flex-shrink: 0;
+}
+
 .quickbar-user-bubble {
   align-self: flex-end;
   background: rgba(0, 0, 0, 0.06);
   padding: 7px 11px;
   border-radius: 11px;
   max-width: 85%;
+  width: fit-content;
+  box-sizing: border-box;
   margin-left: auto;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
 }
 
 .quickbar-msg-imgs {
@@ -2272,14 +2272,12 @@ body.quickbar-transparent {
   border-color: rgba(255, 255, 255, 0.1);
 }
 
-:root[data-theme="dark"] .quickbar-kbd,
 :root[data-theme="dark"] .quickbar-user-bubble,
 :root[data-theme="dark"] .quickbar-tool-pill,
 :root[data-theme="dark"] .quickbar-icon-btn.active {
   background: rgba(255, 255, 255, 0.1);
 }
 
-:root[data-theme="dark"] .quickbar-kbd,
 :root[data-theme="dark"] .quickbar-icon-btn,
 :root[data-theme="dark"] .quickbar-text-btn,
 :root[data-theme="dark"] .quickbar-tool-pill,

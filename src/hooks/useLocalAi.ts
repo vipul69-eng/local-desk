@@ -449,7 +449,8 @@ export function useLocalAi() {
     async (
       rawText: string,
       attachedFiles: AttachedFile[] = [],
-      images: string[] = []
+      images: string[] = [],
+      voiceMode = false
     ) => {
       const text = rawText.trim();
       if ((!text && attachedFiles.length === 0 && images.length === 0) || isStreaming) {
@@ -520,6 +521,7 @@ export function useLocalAi() {
           responseStyle: assistantMode,
           language: language.name,
           userName: userName || null,
+          voiceMode,
         });
       } catch (err) {
         if (activeRequestIdRef.current === assistantId) {

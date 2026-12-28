@@ -203,3 +203,24 @@ export interface UiInspectionResult {
   uiSignature: string;
   inspectedAtMs: number;
 }
+
+export type OverlayStyle = "guide" | "pilot" | "confirm" | string;
+
+export interface OverlayTargetPayload {
+  monitorBounds: MonitorLogicalBounds;
+  rect?: LogicalRect | null;
+  label?: string | null;
+  stepText?: string | null;
+  style: OverlayStyle;
+  updatedAtMs: number;
+}
+
+export interface SetOfMarkCapturePayload {
+  imageDataUrl: string;
+  imageWidth: number;
+  imageHeight: number;
+  compactIndex: string;
+  taggedCount: number;
+  ui: UiInspectionResult;
+  capturedAtMs: number;
+}

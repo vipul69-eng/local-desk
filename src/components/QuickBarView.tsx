@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { getCurrentWindow, LogicalSize } from "@tauri-apps/api/window";
+import { useLocalVoice } from "../hooks/useLocalVoice";
 import type {
   ChatStreamPayload,
   QuickBarShownPayload,
@@ -16,12 +17,13 @@ import { MarkdownMessage } from "./MarkdownMessage";
 
 const QUICK_WIDTH = 640;
 const SEE_SCREEN_STORAGE_KEY = "local_desk_quickbar_see_screen";
-const SCREEN_CAPTURE_REFRESH_INTERVAL_MS = 3000;
 
 type QuickBarIconName =
   | "screen"
+  | "mic"
+  | "speaker"
+  | "speakerOff"
   | "refresh"
-  | "attach"
   | "globe"
   | "pin"
   | "open"
@@ -62,14 +64,31 @@ function QuickBarIcon({
           <circle cx="12" cy="10.5" r="1.1" fill="currentColor" />
         </>
       )}
+      {name === "mic" && (
+        <>
+          <rect x="9" y="3" width="6" height="11" rx="3" />
+          <path d="M5 11a7 7 0 0 0 14 0" />
+          <path d="M12 18v3M8.5 21h7" />
+        </>
+      )}
+      {name === "speaker" && (
+        <>
+          <polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5" />
+          <path d="M15.5 8.5a5 5 0 0 1 0 7" />
+          <path d="M18.8 5.8a9 9 0 0 1 0 12.4" />
+        </>
+      )}
+      {name === "speakerOff" && (
+        <>
+          <polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5" />
+          <path d="m22 9-6 6M16 9l6 6" />
+        </>
+      )}
       {name === "refresh" && (
         <>
           <path d="M20 11a8 8 0 1 0 2 5.3" />
           <path d="M20 4v7h-7" />
         </>
-      )}
-      {name === "attach" && (
-        <path d="M21.44 11.05l-8.49 8.49a5.5 5.5 0 0 1-7.78-7.78l9.19-9.19a3.5 3.5 0 0 1 4.95 4.95l-9.2 9.19a1.5 1.5 0 0 1-2.12-2.12l8.49-8.48" />
       )}
       {name === "globe" && (
         <>
@@ -156,7 +175,7 @@ export function QuickBarView() {
   const [permissionMissing, setPermissionMissing] = useState(false);
   const [isStreaming, setIsStreaming] = useState(false);
   const [pinned, setPinned] = useState(false);
-  const [showFullChat, setShowFullChat] = useState(false);
+  const [hotkeyLabel, setHotkeyLabel] = useState("⌥ Space");
   const [copied, setCopied] = useState(false);
   const [errorText, setErrorText] = useState<string | null>(null);
 
@@ -167,29 +186,163 @@ export function QuickBarView() {
   const pinnedRef = useRef(false);
   const streamingRef = useRef(false);
   const seeScreenRef = useRef(seeScreen);
+  const screenCaptureRef = useRef<ScreenCapturePayload | null>(screenCapture);
   const permissionMissingRef = useRef(permissionMissing);
+  const allowOnlineRef = useRef(allowOnline);
   const openingSettingsRef = useRef(false);
   const inputRef = useRef<HTMLTextAreaElement | null>(null);
-  const imageInputRef = useRef<HTMLInputElement | null>(null);
   const cardRef = useRef<HTMLDivElement | null>(null);
   const scrollEndRef = useRef<HTMLDivElement | null>(null);
-  const screenCaptureInFlightRef = useRef(false);
-  const screenCaptureRef = useRef(screenCapture);
 
   pinnedRef.current = pinned;
   streamingRef.current = isStreaming;
   seeScreenRef.current = seeScreen;
-  permissionMissingRef.current = permissionMissing;
   screenCaptureRef.current = screenCapture;
+  permissionMissingRef.current = permissionMissing;
+  allowOnlineRef.current = allowOnline;
 
-  const refreshScreenCapture = useCallback(async (
-    promptPermission = false,
-    background = false,
-  ) => {
-    if (screenCaptureInFlightRef.current) return;
-    screenCaptureInFlightRef.current = true;
-    const showLoading = !background || !screenCaptureRef.current;
-    if (showLoading) setIsCapturingScreen(true);
+  const submitPrompt = useCallback(
+    async (rawPrompt: string, fromVoice: boolean) => {
+      const trimmed = rawPrompt.trim();
+      let activeScreen =
+        seeScreenRef.current && !permissionMissingRef.current ? screenCaptureRef.current : null;
+
+      // On every spoken turn while See Screen is active, capture a fresh frame of the active monitor
+      // so the assistant sees whichever window/menu the user just navigated to.
+      if (fromVoice && seeScreenRef.current && !permissionMissingRef.current) {
+        setIsCapturingScreen(true);
+        try {
+          const fresh = await invoke<ScreenCapturePayload>("capture_active_screen", {
+            includeOcr: true,
+          });
+          activeScreen = fresh;
+          screenCaptureRef.current = fresh;
+          setScreenCapture(fresh);
+        } catch {
+          // Keep previous capture if transient refresh failed
+        } finally {
+          setIsCapturingScreen(false);
+        }
+      }
+
+      if (
+        (!trimmed && pendingImages.length === 0 && !activeScreen) ||
+        streamingRef.current
+      ) {
+        return;
+      }
+
+      setErrorText(null);
+      voice.resetSpeechTurn();
+
+      const isScreenTurn = Boolean(activeScreen);
+      const promptText =
+        trimmed ||
+        (isScreenTurn
+          ? "Explain what is currently on my screen."
+          : "Analyze the attached image(s).");
+
+      const currentTurnImages =
+        isScreenTurn && activeScreen
+          ? [activeScreen.imageDataUrl]
+          : pendingImages.map((img) => img.dataUrl);
+
+      const screenContext: ScreenTurnContext | null =
+        isScreenTurn && activeScreen
+          ? {
+              frontmostApp: activeScreen.frontmostApp,
+              ocrText: activeScreen.ocrText ?? null,
+            }
+          : null;
+
+      const userMsg: UiChatMessage = {
+        id: crypto.randomUUID(),
+        role: "user",
+        content: promptText,
+        images: !isScreenTurn && currentTurnImages.length > 0 ? currentTurnImages : undefined,
+        screenApp: isScreenTurn && activeScreen ? activeScreen.frontmostApp : undefined,
+      };
+      const assistantId = crypto.randomUUID();
+      const assistantPlaceholder: UiChatMessage = {
+        id: assistantId,
+        role: "assistant",
+        content: "",
+        toolSteps: [],
+      };
+
+      const prior = messagesRef.current
+        .filter((m) => m.content.trim().length > 0 || (m.images && m.images.length > 0))
+        .map((m) => (isScreenTurn ? { ...m, images: undefined } : m));
+
+      const historyForApi = [
+        ...prior.map(({ role, content, images }) => ({
+          role,
+          content,
+          images: isScreenTurn ? [] : images ?? [],
+        })),
+        {
+          role: "user" as const,
+          content: promptText,
+          images: currentTurnImages,
+        },
+      ];
+
+      setInput("");
+      setPendingImages([]);
+      activeReqRef.current = assistantId;
+      const nextMsgs = [...prior, userMsg, assistantPlaceholder];
+      messagesRef.current = nextMsgs;
+      setMessages(nextMsgs);
+      setIsStreaming(true);
+
+      let storedUserName: string | null = null;
+      try {
+        storedUserName = localStorage.getItem("local_desk_local_user");
+      } catch {
+        storedUserName = null;
+      }
+
+      try {
+        await invoke("send_chat_stream", {
+          requestId: assistantId,
+          threadId: threadIdRef.current,
+          messages: historyForApi,
+          allowOnlineTools: allowOnlineRef.current,
+          responseStyle: "quick",
+          language: "English",
+          userName: storedUserName || null,
+          screenContext,
+          voiceMode: fromVoice || voice.ttsEnabled,
+        });
+      } catch (err) {
+        activeReqRef.current = null;
+        setIsStreaming(false);
+        setErrorText(String(err));
+      }
+    },
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [pendingImages]
+  );
+
+  const voice = useLocalVoice({
+    windowLabel: "quick-bar",
+    languageName: "English",
+    isStreaming,
+    onFinalTranscript: (transcript) => {
+      void submitPrompt(transcript, true);
+    },
+    onInterruptStream: () => {
+      activeReqRef.current = null;
+      void invoke("stop_chat_stream");
+      setIsStreaming(false);
+    },
+  });
+
+  const voiceActiveRef = useRef(false);
+  voiceActiveRef.current = voice.isListening || voice.isSpeaking || voice.handsFree;
+
+  const refreshScreenCapture = useCallback(async (promptPermission = false) => {
+    setIsCapturingScreen(true);
     setErrorText(null);
     try {
       const perms = await invoke<ScreenPermissions>("check_screen_permissions", {
@@ -215,27 +368,17 @@ export function QuickBarView() {
         setErrorText(msg);
       }
     } finally {
-      screenCaptureInFlightRef.current = false;
-      if (showLoading) setIsCapturingScreen(false);
+      setIsCapturingScreen(false);
     }
   }, []);
 
   useEffect(() => {
-    if (!seeScreen || permissionMissing) return;
-
-    const intervalId = window.setInterval(() => {
-      if (!streamingRef.current) {
-        void refreshScreenCapture(false, true);
-      }
-    }, SCREEN_CAPTURE_REFRESH_INTERVAL_MS);
-
-    return () => window.clearInterval(intervalId);
-  }, [seeScreen, permissionMissing, refreshScreenCapture]);
-
-  // Transparent window class, theme sync, and initial See Screen sync with Rust
-  useEffect(() => {
     document.documentElement.classList.add("quickbar-transparent");
     document.body.classList.add("quickbar-transparent");
+
+    invoke<string>("get_hotkey_label")
+      .then(setHotkeyLabel)
+      .catch(() => {});
 
     invoke("set_quick_bar_see_screen", { enabled: seeScreenRef.current }).catch(() => {});
 
@@ -253,19 +396,23 @@ export function QuickBarView() {
     };
   }, []);
 
-  // Auto-size the OS window to fit compact bar, screen preview pill, permission banner, or chat body
+  // Auto-size the OS window to fit compact bar, screen/voice strips, permission banners, or chat pane
   useEffect(() => {
-    const hasConversation = messages.length > 0 || Boolean(errorText);
+    const hasConversation = messages.length > 0 || Boolean(errorText) || Boolean(voice.voiceError);
     const hasImages = pendingImages.length > 0;
-    const showPermBanner = seeScreen && permissionMissing;
+    const showScreenPermBanner = seeScreen && permissionMissing;
+    const showVoicePermBanner = Boolean(voice.missingPermission);
     const showScreenBar = seeScreen && !permissionMissing;
+    const showVoiceStrip = voice.isListening || Boolean(voice.liveTranscript);
 
-    let targetHeight = 170;
+    let targetHeight = 124;
     if (hasConversation) {
-      targetHeight = 500;
+      targetHeight = 510;
     } else {
-      if (showPermBanner) targetHeight += 72;
+      if (showScreenPermBanner) targetHeight += 72;
+      if (showVoicePermBanner) targetHeight += 68;
       if (showScreenBar) targetHeight += 52;
+      if (showVoiceStrip) targetHeight += 40;
       if (hasImages) targetHeight += 64;
     }
 
@@ -280,6 +427,10 @@ export function QuickBarView() {
     permissionMissing,
     screenCapture,
     isCapturingScreen,
+    voice.missingPermission,
+    voice.isListening,
+    voice.liveTranscript,
+    voice.voiceError,
   ]);
 
   useEffect(() => {
@@ -288,7 +439,15 @@ export function QuickBarView() {
     }
   }, [messages]);
 
-  // Focus input & load pre-open screen capture on hotkey show; auto-hide on Esc or eligible blur
+  // Feed streaming assistant tokens into sentence-by-sentence TTS
+  useEffect(() => {
+    if (!voice.ttsEnabled || messages.length === 0) return;
+    const last = messages[messages.length - 1];
+    if (last.role === "assistant" && last.content) {
+      voice.feedAssistantStream(last.content, !isStreaming);
+    }
+  }, [messages, isStreaming, voice.ttsEnabled, voice.feedAssistantStream]);
+
   useEffect(() => {
     let disposed = false;
     const unsubs: Array<() => void> = [];
@@ -296,6 +455,8 @@ export function QuickBarView() {
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === "Escape") {
         e.preventDefault();
+        void voice.cancelListening();
+        void voice.stopSpeaking();
         if (streamingRef.current) {
           void invoke("stop_chat_stream");
         }
@@ -332,24 +493,18 @@ export function QuickBarView() {
       const unFocus = await getCurrentWindow().onFocusChanged(({ payload: focused }) => {
         if (disposed) return;
         if (focused) {
-          // If the user just returned from System Settings while See Screen is enabled, re-check permission
           if (seeScreenRef.current && permissionMissingRef.current) {
             void refreshScreenCapture(false);
           }
+          void voice.checkPermissions(false);
           return;
         }
-        if (seeScreenRef.current) {
-          window.setTimeout(() => {
-            if (!disposed && seeScreenRef.current) {
-              void refreshScreenCapture(false, true);
-            }
-          }, 250);
-        }
+        // Keep Quick Bar open while listening, speaking, or in Hands-Free screen co-pilot mode!
         if (
           !focused &&
           !pinnedRef.current &&
-          !seeScreenRef.current &&
           !streamingRef.current &&
+          !voiceActiveRef.current &&
           !openingSettingsRef.current
         ) {
           void invoke("hide_quick_bar");
@@ -410,6 +565,7 @@ export function QuickBarView() {
       window.removeEventListener("keydown", onKeyDown);
       unsubs.forEach((fn) => fn());
     };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [refreshScreenCapture]);
 
   async function handleToggleSeeScreen() {
@@ -434,10 +590,9 @@ export function QuickBarView() {
     inputRef.current?.focus();
   }
 
-  async function handleOpenPermissionSettings() {
+  async function handleOpenScreenPermissionSettings() {
     openingSettingsRef.current = true;
     try {
-      // Trigger one OS registration check so Local Desk appears in macOS Screen Recording settings
       await invoke<ScreenPermissions>("check_screen_permissions", { prompt: true }).catch(
         () => {}
       );
@@ -453,139 +608,37 @@ export function QuickBarView() {
     }
   }
 
-  async function addPendingImages(files: File[]) {
-    const newImages: { id: string; dataUrl: string }[] = [];
-    for (const file of files) {
-      const dataUrl = await resizeImageToDataUrl(file);
-      if (dataUrl) {
-        newImages.push({ id: crypto.randomUUID(), dataUrl });
-      }
+  async function handleOpenVoicePermissionSettings() {
+    openingSettingsRef.current = true;
+    try {
+      await voice.openPermissionSettings();
+    } finally {
+      setTimeout(() => {
+        openingSettingsRef.current = false;
+      }, 600);
     }
-    if (newImages.length > 0) {
-      setPendingImages((prev) => [...prev, ...newImages].slice(-3));
-    }
-  }
-
-  async function handleImageSelect(e: React.ChangeEvent<HTMLInputElement>) {
-    const files = Array.from(e.currentTarget.files ?? []);
-    e.currentTarget.value = "";
-    await addPendingImages(files);
   }
 
   async function handlePaste(e: React.ClipboardEvent<HTMLTextAreaElement>) {
     const items = Array.from(e.clipboardData?.items ?? []);
-    const imgFiles = items
-      .filter((item) => item.type.startsWith("image/"))
-      .map((item) => item.getAsFile())
-      .filter((file): file is File => file !== null);
-    if (imgFiles.length === 0) return;
+    const imgItems = items.filter((it) => it.type.startsWith("image/"));
+    if (imgItems.length === 0) return;
 
     e.preventDefault();
-    await addPendingImages(imgFiles);
-  }
-
-  async function handleSend() {
-    const trimmed = input.trim();
-    const activeScreen = seeScreen && !permissionMissing ? screenCapture : null;
-
-    if (
-      (!trimmed && pendingImages.length === 0 && !activeScreen) ||
-      isStreaming ||
-      isCapturingScreen
-    ) {
-      return;
-    }
-
-    setErrorText(null);
-
-    const isScreenTurn = Boolean(activeScreen);
-    const promptText =
-      trimmed ||
-      (isScreenTurn
-        ? "Explain what is currently on my screen."
-        : "Analyze the attached image(s).");
-
-    // 1-screenshot sliding window: only send the latest screen JPEG on the current turn,
-    // and strip any prior-turn images from both UI memory and API history.
-    const currentTurnImages = isScreenTurn && activeScreen
-      ? [activeScreen.imageDataUrl]
-      : pendingImages.map((img) => img.dataUrl);
-
-    const screenContext: ScreenTurnContext | null =
-      isScreenTurn && activeScreen
-        ? {
-            frontmostApp: activeScreen.frontmostApp,
-            ocrText: activeScreen.ocrText ?? null,
-          }
-        : null;
-
-    const userMsg: UiChatMessage = {
-      id: crypto.randomUUID(),
-      role: "user",
-      content: promptText,
-      images: !isScreenTurn && currentTurnImages.length > 0 ? currentTurnImages : undefined,
-      screenApp: isScreenTurn && activeScreen ? activeScreen.frontmostApp : undefined,
-    };
-    const assistantId = crypto.randomUUID();
-    const assistantPlaceholder: UiChatMessage = {
-      id: assistantId,
-      role: "assistant",
-      content: "",
-      toolSteps: [],
-    };
-
-    const prior = messagesRef.current
-      .filter((m) => m.content.trim().length > 0 || (m.images && m.images.length > 0))
-      .map((m) => (isScreenTurn ? { ...m, images: undefined } : m));
-
-    const historyForApi = [
-      ...prior.map(({ role, content, images }) => ({
-        role,
-        content,
-        images: isScreenTurn ? [] : images ?? [],
-      })),
-      {
-        role: "user" as const,
-        content: promptText,
-        images: currentTurnImages,
-      },
-    ];
-
-    setInput("");
-    setPendingImages([]);
-    setShowFullChat(false);
-    activeReqRef.current = assistantId;
-    const nextMsgs = [...prior, userMsg, assistantPlaceholder];
-    messagesRef.current = nextMsgs;
-    setMessages(nextMsgs);
-    setIsStreaming(true);
-
-    let storedUserName: string | null = null;
-    try {
-      storedUserName = localStorage.getItem("local_desk_local_user");
-    } catch {
-      storedUserName = null;
-    }
-
-    try {
-      await invoke("send_chat_stream", {
-        requestId: assistantId,
-        threadId: threadIdRef.current,
-        messages: historyForApi,
-        allowOnlineTools: allowOnline,
-        responseStyle: "quick",
-        language: "English",
-        userName: storedUserName || null,
-        screenContext,
-      });
-    } catch (err) {
-      activeReqRef.current = null;
-      setIsStreaming(false);
-      setErrorText(String(err));
+    for (const item of imgItems) {
+      const file = item.getAsFile();
+      if (!file) continue;
+      const dataUrl = await resizeImageToDataUrl(file);
+      if (dataUrl) {
+        setPendingImages((prev) => [...prev.slice(-2), { id: crypto.randomUUID(), dataUrl }]);
+      }
     }
   }
 
   async function handleOpenInFullWindow() {
+    void voice.cancelListening();
+    void voice.stopSpeaking();
+
     const nonEmpty = messagesRef.current.filter((m) => m.content.trim().length > 0);
     if (nonEmpty.length === 0) {
       await invoke("open_main_window", { threadId: null });
@@ -596,7 +649,6 @@ export function QuickBarView() {
     const firstUser = nonEmpty.find((m) => m.role === "user")?.content ?? "Quick Chat";
     const title = stripBase64DataUrls(firstUser).slice(0, 48) || "Quick Chat";
 
-    // Explicitly pick non-image fields so screen capture Base64 strings never touch disk JSON
     const diskSafeMessages: UiChatMessage[] = nonEmpty.map((m) => ({
       id: m.id,
       role: m.role,
@@ -623,7 +675,6 @@ export function QuickBarView() {
     createdAtRef.current = Date.now();
     messagesRef.current = [];
     setMessages([]);
-    setShowFullChat(false);
     setPendingImages([]);
     setInput("");
     setErrorText(null);
@@ -632,6 +683,8 @@ export function QuickBarView() {
   }
 
   function handleClear() {
+    void voice.cancelListening();
+    void voice.stopSpeaking();
     if (isStreaming) {
       activeReqRef.current = null;
       void invoke("stop_chat_stream");
@@ -641,9 +694,9 @@ export function QuickBarView() {
     createdAtRef.current = Date.now();
     messagesRef.current = [];
     setMessages([]);
-    setShowFullChat(false);
     setPendingImages([]);
     setErrorText(null);
+    voice.setVoiceError(null);
     inputRef.current?.focus();
   }
 
@@ -654,7 +707,6 @@ export function QuickBarView() {
     (input.trim().length > 0 || pendingImages.length > 0 || activeScreenReady);
 
   const lastAssistant = [...messages].reverse().find((m) => m.role === "assistant" && m.content);
-  const visibleMessages = showFullChat ? messages : messages.slice(-2);
 
   return (
     <div className="quickbar-shell">
@@ -662,11 +714,86 @@ export function QuickBarView() {
         {/* Draggable Header Strip */}
         <div className="quickbar-header" data-tauri-drag-region>
           <div className="quickbar-brand" data-tauri-drag-region>
-            <span className="quickbar-dot"></span>
+            <span className="quickbar-dot" />
             <span>Local Desk</span>
+            <kbd className="quickbar-kbd">{hotkeyLabel}</kbd>
           </div>
 
           <div className="quickbar-actions">
+            <button
+              type="button"
+              className={`quickbar-text-btn quickbar-with-icon quickbar-screen-toggle ${
+                seeScreen ? "active" : ""
+              }`}
+              onClick={() => void handleToggleSeeScreen()}
+              title={
+                seeScreen
+                  ? "See Screen: On (auto-refreshes screen when you speak)"
+                  : "See Screen: Off (click to let Local Desk see your active screen)"
+              }
+              aria-label={seeScreen ? "Disable See Screen" : "Enable See Screen"}
+              aria-pressed={seeScreen}
+            >
+              <QuickBarIcon name="screen" size={14} />
+              <span>See Screen</span>
+            </button>
+
+            <button
+              type="button"
+              className={`quickbar-text-btn quickbar-handsfree-toggle ${
+                voice.handsFree ? "active" : ""
+              }`}
+              onClick={() => void voice.toggleHandsFree()}
+              title={
+                voice.handsFree
+                  ? "Hands-Free Voice Loop: On (auto-listens after speaking)"
+                  : "Enable Hands-Free continuous voice conversation"
+              }
+              aria-pressed={voice.handsFree}
+            >
+              Hands-Free
+            </button>
+
+            <button
+              type="button"
+              className={`quickbar-icon-btn ${voice.ttsEnabled ? "active" : ""} ${
+                voice.isSpeaking ? "is-speaking" : ""
+              }`}
+              onClick={() => {
+                if (voice.isSpeaking) {
+                  void voice.stopSpeaking();
+                } else {
+                  voice.toggleTts();
+                }
+              }}
+              title={
+                voice.isSpeaking
+                  ? "Speaking (click to mute immediately)"
+                  : voice.ttsEnabled
+                  ? "Spoken replies: On"
+                  : "Spoken replies: Off"
+              }
+              aria-label={voice.ttsEnabled ? "Disable spoken replies" : "Enable spoken replies"}
+              aria-pressed={voice.ttsEnabled}
+            >
+              <QuickBarIcon name={voice.ttsEnabled ? "speaker" : "speakerOff"} />
+            </button>
+
+            <button
+              type="button"
+              className={`quickbar-icon-btn ${allowOnline ? "active" : ""}`}
+              onClick={() => setAllowOnline((v) => !v)}
+              title={
+                allowOnline
+                  ? "Web search: On (click to work offline only)"
+                  : "Web search: Off (click to enable live web lookups)"
+              }
+              aria-label={allowOnline ? "Disable web search" : "Enable web search"}
+              aria-pressed={allowOnline}
+            >
+              <QuickBarIcon name="globe" />
+            </button>
+
             <button
               type="button"
               className={`quickbar-icon-btn ${pinned ? "active" : ""}`}
@@ -696,9 +823,23 @@ export function QuickBarView() {
               title="Continue in full Local Desk window"
               aria-label="Continue in full Local Desk window"
             >
+              <span>Full Window</span>
               <QuickBarIcon name="open" size={13} />
             </button>
 
+            <button
+              type="button"
+              className="quickbar-icon-btn"
+              onClick={() => {
+                void voice.cancelListening();
+                void voice.stopSpeaking();
+                void invoke("hide_quick_bar");
+              }}
+              title="Hide (Esc)"
+              aria-label="Hide quick bar"
+            >
+              <QuickBarIcon name="close" />
+            </button>
           </div>
         </div>
 
@@ -713,7 +854,7 @@ export function QuickBarView() {
               <button
                 type="button"
                 className="quickbar-perm-primary"
-                onClick={() => void handleOpenPermissionSettings()}
+                onClick={() => void handleOpenScreenPermissionSettings()}
               >
                 Open System Settings
               </button>
@@ -728,10 +869,40 @@ export function QuickBarView() {
           </div>
         )}
 
+        {/* Inline Microphone / Speech Recognition Permission Banner */}
+        {voice.missingPermission && (
+          <div className="quickbar-permission-banner" role="region" aria-label="Voice permission">
+            <div className="quickbar-permission-copy">
+              <strong>
+                {voice.missingPermission === "microphone"
+                  ? "Microphone access needed"
+                  : "Speech Recognition access needed"}
+              </strong>
+              <span>Enable access in System Settings for local voice chat & screen guidance.</span>
+            </div>
+            <div className="quickbar-permission-actions">
+              <button
+                type="button"
+                className="quickbar-perm-primary"
+                onClick={() => void handleOpenVoicePermissionSettings()}
+              >
+                Open System Settings
+              </button>
+              <button
+                type="button"
+                className="quickbar-text-btn"
+                onClick={() => void voice.checkPermissions(false)}
+              >
+                Retry
+              </button>
+            </div>
+          </div>
+        )}
+
         {/* Compact Removable Screen Preview Pill */}
         {seeScreen && !permissionMissing && (
           <div className="quickbar-screen-row">
-            {isCapturingScreen && !screenCapture ? (
+            {isCapturingScreen ? (
               <div className="quickbar-screen-pill">
                 <QuickBarIcon name="loading" size={13} className="quickbar-icon-spin" />
                 <span className="quickbar-screen-app">Capturing active screen...</span>
@@ -779,6 +950,26 @@ export function QuickBarView() {
           </div>
         )}
 
+        {/* Live Voice Listening & Partial Transcript Strip */}
+        {(voice.isListening || voice.liveTranscript) && (
+          <div className="voice-listening-strip">
+            <span
+              className="voice-level-dot"
+              style={{ transform: `scale(${1 + voice.micLevel * 0.65})` }}
+            />
+            <span className="voice-listening-text">
+              {voice.liveTranscript || "Listening... speak naturally (pauses auto-send)"}
+            </span>
+            <button
+              type="button"
+              className="quickbar-text-btn"
+              onClick={() => void voice.cancelListening()}
+            >
+              Cancel
+            </button>
+          </div>
+        )}
+
         {/* Pasted Clipboard Screenshot Previews */}
         {pendingImages.length > 0 && (
           <div className="quickbar-images">
@@ -799,16 +990,18 @@ export function QuickBarView() {
           </div>
         )}
 
-        {/* Quick Prompt Row */}
-        <div className="quickbar-composer">
+        {/* Quick Prompt Row with Mic + Send */}
+        <div className="quickbar-input-row">
           <textarea
             ref={inputRef}
             rows={1}
-            className="composer-input quickbar-composer-input"
+            className="quickbar-input"
             placeholder={
-              activeScreenReady && screenCapture
-                ? `Ask about ${screenCapture.frontmostApp} on your screen (Esc to close)...`
-                : "Ask Local Desk anything or paste a screenshot (Esc to close)..."
+              voice.isListening
+                ? "Listening... click mic to send immediately"
+                : activeScreenReady && screenCapture
+                ? `Talk or ask about ${screenCapture.frontmostApp} on your screen...`
+                : "Ask Local Desk, tap the mic to talk, or paste a screenshot..."
             }
             value={input}
             autoFocus
@@ -817,114 +1010,67 @@ export function QuickBarView() {
             onKeyDown={(e) => {
               if (e.key === "Enter" && !e.shiftKey) {
                 e.preventDefault();
-                void handleSend();
+                void submitPrompt(input, false);
               }
             }}
           />
 
-          <div className="composer-toolbar">
-            <div className="composer-tools-left">
-              <button
-                type="button"
-                className={`circle-outline-btn quickbar-composer-toggle ${
-                  seeScreen ? "is-active" : ""
-                }`}
-                onClick={() => void handleToggleSeeScreen()}
-                title={
-                  seeScreen
-                    ? "See Screen: On (captures active screen locally)"
-                    : "See Screen: Off (click to ask about your active screen)"
-                }
-                aria-label={seeScreen ? "Disable See Screen" : "Enable See Screen"}
-                aria-pressed={seeScreen}
-              >
-                <QuickBarIcon name="screen" size={15} />
-              </button>
-              <button
-                type="button"
-                className={`circle-outline-btn quickbar-composer-toggle ${
-                  allowOnline ? "globe-active" : ""
-                }`}
-                onClick={() => setAllowOnline((value) => !value)}
-                title={
-                  allowOnline
-                    ? "Web search: On (click to work offline only)"
-                    : "Web search: Off (click to enable live web lookups)"
-                }
-                aria-label={allowOnline ? "Disable web search" : "Enable web search"}
-                aria-pressed={allowOnline}
-              >
-                <QuickBarIcon name="globe" size={15} />
-              </button>
-            </div>
+          <button
+            type="button"
+            className={`voice-mic-btn ${voice.isListening ? "is-listening" : ""}`}
+            onClick={() => void voice.toggleListening()}
+            style={
+              voice.isListening
+                ? {
+                    boxShadow: `0 0 0 ${Math.round(3 + voice.micLevel * 7)}px rgba(239, 68, 68, 0.22)`,
+                  }
+                : undefined
+            }
+            title={voice.isListening ? "Stop & send voice prompt" : "Talk to Local Desk"}
+            aria-label={voice.isListening ? "Stop voice input" : "Start voice input"}
+            aria-pressed={voice.isListening}
+          >
+            <QuickBarIcon name="mic" size={15} />
+          </button>
 
-            <div className="composer-tools-right">
-              <input
-                ref={imageInputRef}
-                type="file"
-                accept="image/*"
-                multiple
-                hidden
-                onChange={(e) => void handleImageSelect(e)}
-              />
-              <button
-                type="button"
-                className="circle-soft-btn"
-                onClick={() => imageInputRef.current?.click()}
-                title="Attach image"
-                aria-label="Attach image"
-              >
-                <QuickBarIcon name="attach" size={15} />
-              </button>
-
-              {isStreaming ? (
-                <button
-                  type="button"
-                  className="circle-send-btn"
-                  onClick={() => {
-                    activeReqRef.current = null;
-                    void invoke("stop_chat_stream");
-                    setIsStreaming(false);
-                  }}
-                  title="Stop"
-                  aria-label="Stop response"
-                >
-                  <QuickBarIcon name="stop" size={12} />
-                </button>
-              ) : (
-                <button
-                  type="button"
-                  className="circle-send-btn"
-                  disabled={!canSend}
-                  onClick={() => void handleSend()}
-                  title="Send (Enter)"
-                  aria-label="Send message"
-                >
-                  <QuickBarIcon name="send" size={15} />
-                </button>
-              )}
-            </div>
-          </div>
+          {isStreaming ? (
+            <button
+              type="button"
+              className="quickbar-send-btn"
+              onClick={() => {
+                activeReqRef.current = null;
+                void voice.stopSpeaking();
+                void invoke("stop_chat_stream");
+                setIsStreaming(false);
+              }}
+              title="Stop"
+              aria-label="Stop response"
+            >
+              <QuickBarIcon name="stop" size={12} />
+            </button>
+          ) : (
+            <button
+              type="button"
+              className="quickbar-send-btn"
+              disabled={!canSend}
+              onClick={() => void submitPrompt(input, false)}
+              title="Send (Enter)"
+              aria-label="Send message"
+            >
+              <QuickBarIcon name="send" size={15} />
+            </button>
+          )}
         </div>
 
         {/* Expandable Response Pane */}
-        {(messages.length > 0 || errorText) && (
+        {(messages.length > 0 || errorText || voice.voiceError) && (
           <div className="quickbar-body">
-            {errorText && <div className="quickbar-error">{errorText}</div>}
-
-            {messages.length > 2 && (
-              <button
-                type="button"
-                className="quickbar-text-btn quickbar-history-toggle"
-                onClick={() => setShowFullChat((value) => !value)}
-                aria-expanded={showFullChat}
-              >
-                {showFullChat ? "Show latest" : "Show full chat"}
-              </button>
+            {(errorText || voice.voiceError) && (
+              <div className="quickbar-error">{errorText || voice.voiceError}</div>
             )}
 
-            {visibleMessages.map((m, idx) => {
-              const isLast = idx === visibleMessages.length - 1;
+            {messages.map((m, idx) => {
+              const isLast = idx === messages.length - 1;
               return (
                 <div key={m.id} className={`quickbar-msg quickbar-msg-${m.role}`}>
                   {m.screenApp && (
@@ -980,6 +1126,20 @@ export function QuickBarView() {
         {/* Footer Action Strip once a reply finishes */}
         {lastAssistant && !isStreaming && (
           <div className="quickbar-footer">
+            <button
+              type="button"
+              className="quickbar-text-btn quickbar-with-icon"
+              onClick={() => {
+                if (voice.isSpeaking) {
+                  void voice.stopSpeaking();
+                } else {
+                  void voice.speakMessageOnce(lastAssistant.content);
+                }
+              }}
+            >
+              <QuickBarIcon name={voice.isSpeaking ? "stop" : "speaker"} size={13} />
+              <span>{voice.isSpeaking ? "Stop audio" : "Read aloud"}</span>
+            </button>
             <button
               type="button"
               className="quickbar-text-btn quickbar-with-icon"

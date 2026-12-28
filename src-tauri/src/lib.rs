@@ -1,5 +1,6 @@
 mod ocr;
 mod rag;
+mod screen;
 mod threads;
 mod tools;
 
@@ -2056,6 +2057,9 @@ pub fn build_app() -> tauri::App {
             hide_quick_bar,
             open_main_window,
             get_hotkey_label,
+            screen::check_screen_permissions,
+            screen::open_screen_permission_settings,
+            screen::capture_active_screen,
         ])
         .build(tauri::generate_context!())
         .expect("error while building tauri application")

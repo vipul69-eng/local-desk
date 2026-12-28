@@ -2,13 +2,15 @@
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "default",
   "description": "Default desktop permissions for Personal Assistant",
-  "windows": ["main", "quick-bar"],
+  "windows": ["main", "quick-bar", "screen-overlay"],
   "permissions": [
     "core:default",
     "core:window:allow-show",
     "core:window:allow-hide",
     "core:window:allow-set-focus",
     "core:window:allow-set-size",
+    "core:window:allow-set-position",
+    "core:window:allow-set-ignore-cursor-events",
     "core:window:allow-start-dragging",
     "core:event:default",
     {

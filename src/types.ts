@@ -66,6 +66,7 @@ export interface UiChatMessage {
   content: string;
   attachments?: string[];
   images?: string[];
+  screenApp?: string;
   toolSteps?: ToolStep[];
 }
 
@@ -122,4 +123,39 @@ export interface ChatMessage {
   role: "user" | "assistant";
   content: string;
   images?: string[];
+}
+
+export interface MonitorLogicalBounds {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+  scaleFactor: number;
+}
+
+export interface ScreenPermissions {
+  screenRecording: boolean;
+  accessibility: boolean;
+  platform: string;
+}
+
+export interface ScreenCapturePayload {
+  imageDataUrl: string;
+  imageWidth: number;
+  imageHeight: number;
+  monitor: MonitorLogicalBounds;
+  frontmostApp: string;
+  ocrText?: string | null;
+  capturedAtMs: number;
+}
+
+export interface ScreenTurnContext {
+  frontmostApp?: string | null;
+  ocrText?: string | null;
+}
+
+export interface QuickBarShownPayload {
+  capture?: ScreenCapturePayload | null;
+  permissionMissing?: boolean;
+  error?: string | null;
 }

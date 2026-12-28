@@ -1265,6 +1265,15 @@ async fn list_thread_documents(
 }
 
 #[tauri::command]
+async fn list_thread_attachments(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    thread_id: String,
+) -> Result<Vec<rag::ArchivedAttachment>, String> {
+    rag::list_attachments(&app, &state.rag_cache, &thread_id).await
+}
+
+#[tauri::command]
 async fn remove_thread_document(
     app: AppHandle,
     state: State<'_, AppState>,
@@ -1938,6 +1947,7 @@ pub fn build_app() -> tauri::App {
     };
 
     tauri::Builder::default()
+        .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_shell::init())
         .plugin(
             tauri_plugin_global_shortcut::Builder::new()
@@ -2036,6 +2046,7 @@ pub fn build_app() -> tauri::App {
             ingest_document_bytes,
             ingest_document_paths,
             list_thread_documents,
+            list_thread_attachments,
             remove_thread_document,
             list_chat_threads,
             load_chat_thread,

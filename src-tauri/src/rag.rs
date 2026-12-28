@@ -34,6 +34,15 @@ pub struct IndexedDocument {
     pub outline: Vec<String>,
 }
 
+#[derive(Serialize, Clone, Debug)]
+#[serde(rename_all = "camelCase")]
+pub struct ArchivedAttachment {
+    #[serde(flatten)]
+    pub document: IndexedDocument,
+    pub path: String,
+    pub indexed: bool,
+}
+
 #[derive(Serialize, Deserialize, Clone, Debug)]
 #[serde(rename_all = "camelCase")]
 pub struct DocumentChunk {
@@ -169,12 +178,6 @@ async fn persist_thread_index(
     index: &ThreadRagIndex,
 ) -> Result<(), String> {
     let dir = thread_rag_dir(app, thread_id)?;
-    if index.documents.is_empty() {
-        cache.write().await.remove(thread_id);
-        let _ = fs::remove_dir_all(&dir).await;
-        return Ok(());
-    }
-
     fs::create_dir_all(&dir)
         .await
         .map_err(|e| format!("Failed creating RAG directory: {e}"))?;
@@ -223,6 +226,129 @@ pub async fn list_documents(
     Ok(idx.documents)
 }
 
+fn attachment_file_name(file_name: &str) -> String {
+    file_name
+        .replace('\\', "/")
+        .rsplit('/')
+        .next()
+        .filter(|name| !name.is_empty() && *name != "." && *name != "..")
+        .unwrap_or("attachment")
+        .to_string()
+}
+
+fn attachment_path(dir: &Path, doc_id: &str, file_name: &str) -> PathBuf {
+    dir.join("attachments")
+        .join(format!("{doc_id}-{}", attachment_file_name(file_name)))
+}
+
+async fn save_archived_attachment(
+    app: &AppHandle,
+    thread_id: &str,
+    document: &IndexedDocument,
+    bytes: &[u8],
+) -> Result<(), String> {
+    let dir = thread_rag_dir(app, thread_id)?;
+    let attachments_dir = dir.join("attachments");
+    fs::create_dir_all(&attachments_dir)
+        .await
+        .map_err(|e| format!("Failed creating attachment archive: {e}"))?;
+    fs::write(
+        attachment_path(&dir, &document.doc_id, &document.file_name),
+        bytes,
+    )
+    .await
+    .map_err(|e| format!("Failed saving archived attachment '{}': {e}", document.file_name))?;
+
+    let catalog_path = dir.join("attachments.json");
+    let mut catalog = if fs::try_exists(&catalog_path).await.unwrap_or(false) {
+        let raw = fs::read_to_string(&catalog_path)
+            .await
+            .map_err(|e| format!("Failed reading attachment archive: {e}"))?;
+        serde_json::from_str::<Vec<IndexedDocument>>(&raw)
+            .map_err(|e| format!("Corrupted attachment archive: {e}"))?
+    } else {
+        Vec::new()
+    };
+
+    if let Some(existing) = catalog.iter_mut().find(|item| item.doc_id == document.doc_id) {
+        *existing = document.clone();
+    } else {
+        catalog.push(document.clone());
+    }
+
+    let payload = serde_json::to_string(&catalog)
+        .map_err(|e| format!("Failed serializing attachment archive: {e}"))?;
+    fs::write(&catalog_path, payload)
+        .await
+        .map_err(|e| format!("Failed updating attachment archive: {e}"))?;
+    Ok(())
+}
+
+async fn update_archived_attachment(
+    app: &AppHandle,
+    thread_id: &str,
+    document: &IndexedDocument,
+) -> Result<(), String> {
+    let catalog_path = thread_rag_dir(app, thread_id)?.join("attachments.json");
+    let raw = fs::read_to_string(&catalog_path)
+        .await
+        .map_err(|e| format!("Failed reading attachment archive: {e}"))?;
+    let mut catalog = serde_json::from_str::<Vec<IndexedDocument>>(&raw)
+        .map_err(|e| format!("Corrupted attachment archive: {e}"))?;
+    if let Some(existing) = catalog.iter_mut().find(|item| item.doc_id == document.doc_id) {
+        *existing = document.clone();
+    } else {
+        catalog.push(document.clone());
+    }
+    let payload = serde_json::to_string(&catalog)
+        .map_err(|e| format!("Failed serializing attachment archive: {e}"))?;
+    fs::write(&catalog_path, payload)
+        .await
+        .map_err(|e| format!("Failed updating attachment archive: {e}"))?;
+    Ok(())
+}
+
+pub async fn list_attachments(
+    app: &AppHandle,
+    cache: &RagCache,
+    thread_id: &str,
+) -> Result<Vec<ArchivedAttachment>, String> {
+    let dir = thread_rag_dir(app, thread_id)?;
+    let catalog_path = dir.join("attachments.json");
+    let mut catalog = if fs::try_exists(&catalog_path).await.unwrap_or(false) {
+        let raw = fs::read_to_string(&catalog_path)
+            .await
+            .map_err(|e| format!("Failed reading attachment archive: {e}"))?;
+        serde_json::from_str::<Vec<IndexedDocument>>(&raw)
+            .map_err(|e| format!("Corrupted attachment archive: {e}"))?
+    } else {
+        Vec::new()
+    };
+    let indexed = list_documents(app, cache, thread_id).await?;
+
+    for document in &indexed {
+        if !catalog.iter().any(|item| item.doc_id == document.doc_id) {
+            catalog.push(document.clone());
+        }
+    }
+
+    let mut attachments = Vec::with_capacity(catalog.len());
+    for document in catalog {
+        let path = attachment_path(&dir, &document.doc_id, &document.file_name);
+        attachments.push(ArchivedAttachment {
+            indexed: indexed.iter().any(|item| item.doc_id == document.doc_id),
+            document,
+            path: if fs::try_exists(&path).await.unwrap_or(false) {
+                path.to_string_lossy().into_owned()
+            } else {
+                String::new()
+            },
+        });
+    }
+    attachments.sort_by(|a, b| b.document.added_at.cmp(&a.document.added_at));
+    Ok(attachments)
+}
+
 pub async fn remove_document(
     app: &AppHandle,
     cache: &RagCache,
@@ -240,10 +366,6 @@ pub async fn remove_document(
     else {
         return Ok(idx.documents);
     };
-
-    if let Ok(dir) = thread_rag_dir(app, thread_id) {
-        let _ = fs::remove_file(dir.join("blobs").join(format!("{}.pdf", target_doc.doc_id))).await;
-    }
 
     let dim = idx.embedding_dim;
     let mut kept_chunks = Vec::with_capacity(idx.chunks.len());
@@ -352,19 +474,22 @@ pub async fn ingest_bytes(
         .find(|d| d.sha256 == sha256)
         .cloned()
     {
+        save_archived_attachment(app, thread_id, &existing, &bytes).await?;
         return Ok(existing);
     }
 
     let doc_id = format!("doc_{}", &sha256[..12]);
-
-    // Store a local copy of PDF bytes so `inspect_pdf_page_visually` can render charts/pages on demand
-    if file_name.to_ascii_lowercase().ends_with(".pdf") {
-        if let Ok(dir) = thread_rag_dir(app, thread_id) {
-            let blobs_dir = dir.join("blobs");
-            let _ = fs::create_dir_all(&blobs_dir).await;
-            let _ = fs::write(blobs_dir.join(format!("{doc_id}.pdf")), &bytes).await;
-        }
-    }
+    let archived_document = IndexedDocument {
+        doc_id: doc_id.clone(),
+        file_name: attachment_file_name(file_name),
+        sha256: sha256.clone(),
+        page_count: 0,
+        chunk_count: 0,
+        total_chars: 0,
+        added_at: Local::now().format("%Y-%m-%d %H:%M").to_string(),
+        outline: Vec::new(),
+    };
+    save_archived_attachment(app, thread_id, &archived_document, &bytes).await?;
 
     emit_progress(app, thread_id, file_name, "parsing", 0, 0, None);
 
@@ -459,7 +584,7 @@ pub async fn ingest_bytes(
 
     let doc_record = IndexedDocument {
         doc_id: doc_id.clone(),
-        file_name: file_name.to_string(),
+        file_name: archived_document.file_name,
         sha256,
         page_count: pages.len(),
         chunk_count: total_chunks,
@@ -467,6 +592,7 @@ pub async fn ingest_bytes(
         added_at: Local::now().format("%Y-%m-%d %H:%M").to_string(),
         outline,
     };
+    update_archived_attachment(app, thread_id, &doc_record).await?;
 
     let mut idx = load_or_init_thread_index(app, &state.rag_cache, thread_id).await?;
     if idx
@@ -1676,16 +1802,23 @@ pub async fn inspect_pdf_page_visually(
         .cloned()
         .ok_or_else(|| format!("No indexed PDF matching '{file_name}' found in this chat."))?;
 
-    let blob_path = thread_rag_dir(app, thread_id)?
-        .join("blobs")
-        .join(format!("{}.pdf", doc.doc_id));
+    let rag_dir = thread_rag_dir(app, thread_id)?;
+    let blob_path = attachment_path(&rag_dir, &doc.doc_id, &doc.file_name);
 
-    let pdf_bytes = fs::read(&blob_path).await.map_err(|_| {
-        format!(
-            "Original PDF bytes for '{}' are unavailable for visual rendering.",
-            doc.file_name
-        )
-    })?;
+    let pdf_bytes = match fs::read(&blob_path).await {
+        Ok(bytes) => bytes,
+        Err(_) => {
+            let legacy_path = rag_dir
+                .join("blobs")
+                .join(format!("{}.pdf", doc.doc_id));
+            fs::read(&legacy_path).await.map_err(|_| {
+                format!(
+                    "Original PDF bytes for '{}' are unavailable for visual rendering.",
+                    doc.file_name
+                )
+            })?
+        }
+    };
 
     let zero_idx = page_number_one_based.saturating_sub(1);
     tokio::task::spawn_blocking(move || {

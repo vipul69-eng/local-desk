@@ -104,6 +104,11 @@ export interface IndexedDocument {
   outline?: string[];
 }
 
+export interface ArchivedAttachment extends IndexedDocument {
+  path: string;
+  indexed: boolean;
+}
+
 export interface RagProgressPayload {
   threadId: string;
   fileName: string;

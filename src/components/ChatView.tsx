@@ -1,10 +1,12 @@
 import { useEffect, useMemo, useRef, useState } from "react";
-import { invoke } from "@tauri-apps/api/core";
+import { convertFileSrc, invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
+import { openPath } from "@tauri-apps/plugin-opener";
 import { LANGUAGE_OPTIONS } from "../hooks/useLocalAi";
 import type {
   AssistantModeId,
+  ArchivedAttachment,
   AttachedFile,
   ChatThreadSummary,
   FriendlyError,
@@ -205,6 +207,9 @@ export function ChatView({
   const [draftName, setDraftName] = useState(userName);
   const [copiedId, setCopiedId] = useState<string | null>(null);
   const [showTechDetail, setShowTechDetail] = useState(false);
+  const [attachmentLibraryOpen, setAttachmentLibraryOpen] = useState(false);
+  const [archivedAttachments, setArchivedAttachments] = useState<ArchivedAttachment[]>([]);
+  const [attachmentError, setAttachmentError] = useState<string | null>(null);
 
   const [indexedDocs, setIndexedDocs] = useState<IndexedDocument[]>([]);
   const [indexingStatus, setIndexingStatus] = useState<string | null>(null);
@@ -222,14 +227,29 @@ export function ChatView({
   const activeModeObj =
     ASSISTANT_MODES.find((m) => m.id === assistantMode) ?? ASSISTANT_MODES[0];
 
+  async function refreshAttachments(threadId: string) {
+    const [documents, attachments] = await Promise.all([
+      invoke<IndexedDocument[]>("list_thread_documents", { threadId }),
+      invoke<ArchivedAttachment[]>("list_thread_attachments", { threadId }),
+    ]);
+    if (activeThreadIdRef.current === threadId) {
+      setIndexedDocs(documents);
+      setArchivedAttachments(attachments);
+      setAttachmentError(null);
+    }
+  }
+
   // Sync indexed documents and reset pending image thumbnails when switching chats
   useEffect(() => {
     activeThreadIdRef.current = activeThreadId;
     setPendingImages([]);
     setIndexingStatus(null);
-    invoke<IndexedDocument[]>("list_thread_documents", { threadId: activeThreadId })
-      .then(setIndexedDocs)
-      .catch(() => setIndexedDocs([]));
+    setIndexedDocs([]);
+    setArchivedAttachments([]);
+    setAttachmentError(null);
+    void refreshAttachments(activeThreadId).catch((err) => {
+      setAttachmentError(String(err));
+    });
   }, [activeThreadId]);
 
   // Listen for live RAG/OCR progress events and native desktop drag-and-drop
@@ -299,12 +319,7 @@ export function ChatView({
               threadId: targetThread,
               paths,
             });
-            const refreshed = await invoke<IndexedDocument[]>("list_thread_documents", {
-              threadId: targetThread,
-            });
-            if (activeThreadIdRef.current === targetThread) {
-              setIndexedDocs(refreshed);
-            }
+            await refreshAttachments(targetThread);
           } catch (err) {
             setIndexingStatus(String(err));
             onReportError("Could not index dropped file.", String(err));
@@ -374,12 +389,7 @@ export function ChatView({
       );
     }
 
-    const refreshed = await invoke<IndexedDocument[]>("list_thread_documents", {
-      threadId: targetThread,
-    });
-    if (activeThreadIdRef.current === targetThread) {
-      setIndexedDocs(refreshed);
-    }
+    await refreshAttachments(targetThread);
   }
 
   async function handleFileSelect(e: React.ChangeEvent<HTMLInputElement>) {
@@ -404,12 +414,7 @@ export function ChatView({
           });
         }
       }
-      const refreshed = await invoke<IndexedDocument[]>("list_thread_documents", {
-        threadId: targetThread,
-      });
-      if (activeThreadIdRef.current === targetThread) {
-        setIndexedDocs(refreshed);
-      }
+      await refreshAttachments(targetThread);
     } catch (err) {
       setIndexingStatus(String(err));
       onReportError("Could not process attached file.", String(err));
@@ -480,13 +485,26 @@ export function ChatView({
 
   async function handleRemoveDoc(docId: string) {
     const targetThread = activeThreadIdRef.current;
-    const updated = await invoke<IndexedDocument[]>("remove_thread_document", {
+    await invoke<IndexedDocument[]>("remove_thread_document", {
       threadId: targetThread,
       docId,
     });
     if (activeThreadIdRef.current === targetThread) {
-      setIndexedDocs(updated);
       setPendingImages((prev) => prev.filter((image) => image.docId !== docId));
+    }
+    await refreshAttachments(targetThread);
+  }
+
+  async function openArchivedAttachment(attachment: ArchivedAttachment) {
+    if (!attachment.path) {
+      setAttachmentError(`The saved copy of "${attachment.fileName}" is unavailable.`);
+      return;
+    }
+    try {
+      await openPath(attachment.path);
+      setAttachmentError(null);
+    } catch (err) {
+      setAttachmentError(`Could not open "${attachment.fileName}": ${String(err)}`);
     }
   }
 
@@ -851,6 +869,91 @@ export function ChatView({
         onDeleteThread={onDeleteThread}
       />
 
+      {attachmentLibraryOpen && (
+        <div
+          className="attachment-library-backdrop"
+          onClick={() => setAttachmentLibraryOpen(false)}
+        >
+          <section
+            className="attachment-library"
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="attachment-library-title"
+            onClick={(event) => event.stopPropagation()}
+          >
+            <header className="attachment-library-header">
+              <div>
+                <h2 id="attachment-library-title">Chat attachments</h2>
+                <p>Saved files stay here even after they’re removed from chat context.</p>
+              </div>
+              <button
+                type="button"
+                className="attachment-library-close"
+                onClick={() => setAttachmentLibraryOpen(false)}
+                aria-label="Close attachments"
+              >
+                ×
+              </button>
+            </header>
+
+            {attachmentError && (
+              <p className="attachment-library-error" role="alert">
+                {attachmentError}
+              </p>
+            )}
+
+            {archivedAttachments.length === 0 ? (
+              <p className="attachment-library-empty">No files have been attached to this chat.</p>
+            ) : (
+              <div className="attachment-library-grid">
+                {archivedAttachments.map((attachment) => {
+                  const isImage = /\.(png|jpe?g|webp|heic|heif|tiff?|bmp)$/i.test(
+                    attachment.fileName
+                  );
+                  return (
+                    <article className="attachment-library-card" key={attachment.docId}>
+                      {isImage && attachment.path ? (
+                        <img
+                          className="attachment-library-thumbnail"
+                          src={convertFileSrc(attachment.path)}
+                          alt=""
+                          onError={(event) => {
+                            event.currentTarget.hidden = true;
+                          }}
+                        />
+                      ) : (
+                        <span className="attachment-library-icon" aria-hidden="true">
+                          {isImage ? "▧" : "▤"}
+                        </span>
+                      )}
+                      <div className="attachment-library-details">
+                        <strong title={attachment.fileName}>{attachment.fileName}</strong>
+                        <span className={attachment.indexed ? "attachment-library-active" : ""}>
+                          {attachment.indexed ? "In chat context" : "Removed from chat context"}
+                        </span>
+                        {attachment.path ? (
+                          <button
+                            type="button"
+                            className="attachment-library-open"
+                            onClick={() => void openArchivedAttachment(attachment)}
+                          >
+                            Open in system app
+                          </button>
+                        ) : (
+                          <span className="attachment-library-unavailable">
+                            Saved copy unavailable
+                          </span>
+                        )}
+                      </div>
+                    </article>
+                  );
+                })}
+              </div>
+            )}
+          </section>
+        </div>
+      )}
+
       {/* Minimal Top Navigation Bar */}
       <header className="craft-topbar">
         <div className="topbar-left">
@@ -889,6 +992,17 @@ export function ChatView({
               title="Open saved conversations"
             >
               Chats{threads.length > 0 ? ` (${threads.length})` : ""}
+            </button>
+          )}
+
+          {(archivedAttachments.length > 0 || attachmentError !== null) && (
+            <button
+              type="button"
+              className="top-pill-btn subtle-history-btn"
+              onClick={() => setAttachmentLibraryOpen(true)}
+              title="View every file attached to this chat, including removed files"
+            >
+              Attachments ({archivedAttachments.length})
             </button>
           )}
 

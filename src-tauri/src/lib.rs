@@ -1864,7 +1864,7 @@ pub fn kill_sidecar_sync(app: &AppHandle) {
 
 const QUICK_BAR_LABEL: &str = "quick-bar";
 const QUICK_BAR_WIDTH: f64 = 640.0;
-const QUICK_BAR_COMPACT_HEIGHT: f64 = 124.0;
+const QUICK_BAR_COMPACT_HEIGHT: f64 = 170.0;
 const SCREEN_OVERLAY_LABEL: &str = "screen-overlay";
 
 #[cfg(target_os = "macos")]

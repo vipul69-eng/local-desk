@@ -16,10 +16,12 @@ import { MarkdownMessage } from "./MarkdownMessage";
 
 const QUICK_WIDTH = 640;
 const SEE_SCREEN_STORAGE_KEY = "local_desk_quickbar_see_screen";
+const SCREEN_CAPTURE_REFRESH_INTERVAL_MS = 3000;
 
 type QuickBarIconName =
   | "screen"
   | "refresh"
+  | "attach"
   | "globe"
   | "pin"
   | "open"
@@ -65,6 +67,9 @@ function QuickBarIcon({
           <path d="M20 11a8 8 0 1 0 2 5.3" />
           <path d="M20 4v7h-7" />
         </>
+      )}
+      {name === "attach" && (
+        <path d="M21.44 11.05l-8.49 8.49a5.5 5.5 0 0 1-7.78-7.78l9.19-9.19a3.5 3.5 0 0 1 4.95 4.95l-9.2 9.19a1.5 1.5 0 0 1-2.12-2.12l8.49-8.48" />
       )}
       {name === "globe" && (
         <>
@@ -165,16 +170,26 @@ export function QuickBarView() {
   const permissionMissingRef = useRef(permissionMissing);
   const openingSettingsRef = useRef(false);
   const inputRef = useRef<HTMLTextAreaElement | null>(null);
+  const imageInputRef = useRef<HTMLInputElement | null>(null);
   const cardRef = useRef<HTMLDivElement | null>(null);
   const scrollEndRef = useRef<HTMLDivElement | null>(null);
+  const screenCaptureInFlightRef = useRef(false);
+  const screenCaptureRef = useRef(screenCapture);
 
   pinnedRef.current = pinned;
   streamingRef.current = isStreaming;
   seeScreenRef.current = seeScreen;
   permissionMissingRef.current = permissionMissing;
+  screenCaptureRef.current = screenCapture;
 
-  const refreshScreenCapture = useCallback(async (promptPermission = false) => {
-    setIsCapturingScreen(true);
+  const refreshScreenCapture = useCallback(async (
+    promptPermission = false,
+    background = false,
+  ) => {
+    if (screenCaptureInFlightRef.current) return;
+    screenCaptureInFlightRef.current = true;
+    const showLoading = !background || !screenCaptureRef.current;
+    if (showLoading) setIsCapturingScreen(true);
     setErrorText(null);
     try {
       const perms = await invoke<ScreenPermissions>("check_screen_permissions", {
@@ -200,9 +215,22 @@ export function QuickBarView() {
         setErrorText(msg);
       }
     } finally {
-      setIsCapturingScreen(false);
+      screenCaptureInFlightRef.current = false;
+      if (showLoading) setIsCapturingScreen(false);
     }
   }, []);
+
+  useEffect(() => {
+    if (!seeScreen || permissionMissing) return;
+
+    const intervalId = window.setInterval(() => {
+      if (!streamingRef.current) {
+        void refreshScreenCapture(false, true);
+      }
+    }, SCREEN_CAPTURE_REFRESH_INTERVAL_MS);
+
+    return () => window.clearInterval(intervalId);
+  }, [seeScreen, permissionMissing, refreshScreenCapture]);
 
   // Transparent window class, theme sync, and initial See Screen sync with Rust
   useEffect(() => {
@@ -232,7 +260,7 @@ export function QuickBarView() {
     const showPermBanner = seeScreen && permissionMissing;
     const showScreenBar = seeScreen && !permissionMissing;
 
-    let targetHeight = 124;
+    let targetHeight = 170;
     if (hasConversation) {
       targetHeight = 500;
     } else {
@@ -309,6 +337,13 @@ export function QuickBarView() {
             void refreshScreenCapture(false);
           }
           return;
+        }
+        if (seeScreenRef.current) {
+          window.setTimeout(() => {
+            if (!disposed && seeScreenRef.current) {
+              void refreshScreenCapture(false, true);
+            }
+          }, 250);
         }
         if (
           !focused &&
@@ -418,20 +453,35 @@ export function QuickBarView() {
     }
   }
 
-  async function handlePaste(e: React.ClipboardEvent<HTMLTextAreaElement>) {
-    const items = Array.from(e.clipboardData?.items ?? []);
-    const imgItems = items.filter((it) => it.type.startsWith("image/"));
-    if (imgItems.length === 0) return;
-
-    e.preventDefault();
-    for (const item of imgItems) {
-      const file = item.getAsFile();
-      if (!file) continue;
+  async function addPendingImages(files: File[]) {
+    const newImages: { id: string; dataUrl: string }[] = [];
+    for (const file of files) {
       const dataUrl = await resizeImageToDataUrl(file);
       if (dataUrl) {
-        setPendingImages((prev) => [...prev.slice(-2), { id: crypto.randomUUID(), dataUrl }]);
+        newImages.push({ id: crypto.randomUUID(), dataUrl });
       }
     }
+    if (newImages.length > 0) {
+      setPendingImages((prev) => [...prev, ...newImages].slice(-3));
+    }
+  }
+
+  async function handleImageSelect(e: React.ChangeEvent<HTMLInputElement>) {
+    const files = Array.from(e.currentTarget.files ?? []);
+    e.currentTarget.value = "";
+    await addPendingImages(files);
+  }
+
+  async function handlePaste(e: React.ClipboardEvent<HTMLTextAreaElement>) {
+    const items = Array.from(e.clipboardData?.items ?? []);
+    const imgFiles = items
+      .filter((item) => item.type.startsWith("image/"))
+      .map((item) => item.getAsFile())
+      .filter((file): file is File => file !== null);
+    if (imgFiles.length === 0) return;
+
+    e.preventDefault();
+    await addPendingImages(imgFiles);
   }
 
   async function handleSend() {
@@ -612,44 +662,11 @@ export function QuickBarView() {
         {/* Draggable Header Strip */}
         <div className="quickbar-header" data-tauri-drag-region>
           <div className="quickbar-brand" data-tauri-drag-region>
-            <span className="quickbar-dot" />
+            <span className="quickbar-dot"></span>
             <span>Local Desk</span>
           </div>
 
           <div className="quickbar-actions">
-            <button
-              type="button"
-              className={`quickbar-text-btn quickbar-with-icon quickbar-screen-toggle ${
-                seeScreen ? "active" : ""
-              }`}
-              onClick={() => void handleToggleSeeScreen()}
-              title={
-                seeScreen
-                  ? "See Screen: On (captures active screen locally)"
-                  : "See Screen: Off (click to ask about your active screen)"
-              }
-              aria-label={seeScreen ? "Disable See Screen" : "Enable See Screen"}
-              aria-pressed={seeScreen}
-            >
-              <QuickBarIcon name="screen" size={14} />
-              <span>See Screen</span>
-            </button>
-
-            <button
-              type="button"
-              className={`quickbar-icon-btn ${allowOnline ? "active" : ""}`}
-              onClick={() => setAllowOnline((v) => !v)}
-              title={
-                allowOnline
-                  ? "Web search: On (click to work offline only)"
-                  : "Web search: Off (click to enable live web lookups)"
-              }
-              aria-label={allowOnline ? "Disable web search" : "Enable web search"}
-              aria-pressed={allowOnline}
-            >
-              <QuickBarIcon name="globe" />
-            </button>
-
             <button
               type="button"
               className={`quickbar-icon-btn ${pinned ? "active" : ""}`}
@@ -679,7 +696,6 @@ export function QuickBarView() {
               title="Continue in full Local Desk window"
               aria-label="Continue in full Local Desk window"
             >
-              <span>Full Window</span>
               <QuickBarIcon name="open" size={13} />
             </button>
 
@@ -715,7 +731,7 @@ export function QuickBarView() {
         {/* Compact Removable Screen Preview Pill */}
         {seeScreen && !permissionMissing && (
           <div className="quickbar-screen-row">
-            {isCapturingScreen ? (
+            {isCapturingScreen && !screenCapture ? (
               <div className="quickbar-screen-pill">
                 <QuickBarIcon name="loading" size={13} className="quickbar-icon-spin" />
                 <span className="quickbar-screen-app">Capturing active screen...</span>
@@ -784,11 +800,11 @@ export function QuickBarView() {
         )}
 
         {/* Quick Prompt Row */}
-        <div className="quickbar-input-row">
+        <div className="quickbar-composer">
           <textarea
             ref={inputRef}
             rows={1}
-            className="quickbar-input"
+            className="composer-input quickbar-composer-input"
             placeholder={
               activeScreenReady && screenCapture
                 ? `Ask about ${screenCapture.frontmostApp} on your screen (Esc to close)...`
@@ -806,32 +822,89 @@ export function QuickBarView() {
             }}
           />
 
-          {isStreaming ? (
-            <button
-              type="button"
-              className="quickbar-send-btn"
-              onClick={() => {
-                activeReqRef.current = null;
-                void invoke("stop_chat_stream");
-                setIsStreaming(false);
-              }}
-              title="Stop"
-              aria-label="Stop response"
-            >
-              <QuickBarIcon name="stop" size={12} />
-            </button>
-          ) : (
-            <button
-              type="button"
-              className="quickbar-send-btn"
-              disabled={!canSend}
-              onClick={() => void handleSend()}
-              title="Send (Enter)"
-              aria-label="Send message"
-            >
-              <QuickBarIcon name="send" size={15} />
-            </button>
-          )}
+          <div className="composer-toolbar">
+            <div className="composer-tools-left">
+              <button
+                type="button"
+                className={`circle-outline-btn quickbar-composer-toggle ${
+                  seeScreen ? "is-active" : ""
+                }`}
+                onClick={() => void handleToggleSeeScreen()}
+                title={
+                  seeScreen
+                    ? "See Screen: On (captures active screen locally)"
+                    : "See Screen: Off (click to ask about your active screen)"
+                }
+                aria-label={seeScreen ? "Disable See Screen" : "Enable See Screen"}
+                aria-pressed={seeScreen}
+              >
+                <QuickBarIcon name="screen" size={15} />
+              </button>
+              <button
+                type="button"
+                className={`circle-outline-btn quickbar-composer-toggle ${
+                  allowOnline ? "globe-active" : ""
+                }`}
+                onClick={() => setAllowOnline((value) => !value)}
+                title={
+                  allowOnline
+                    ? "Web search: On (click to work offline only)"
+                    : "Web search: Off (click to enable live web lookups)"
+                }
+                aria-label={allowOnline ? "Disable web search" : "Enable web search"}
+                aria-pressed={allowOnline}
+              >
+                <QuickBarIcon name="globe" size={15} />
+              </button>
+            </div>
+
+            <div className="composer-tools-right">
+              <input
+                ref={imageInputRef}
+                type="file"
+                accept="image/*"
+                multiple
+                hidden
+                onChange={(e) => void handleImageSelect(e)}
+              />
+              <button
+                type="button"
+                className="circle-soft-btn"
+                onClick={() => imageInputRef.current?.click()}
+                title="Attach image"
+                aria-label="Attach image"
+              >
+                <QuickBarIcon name="attach" size={15} />
+              </button>
+
+              {isStreaming ? (
+                <button
+                  type="button"
+                  className="circle-send-btn"
+                  onClick={() => {
+                    activeReqRef.current = null;
+                    void invoke("stop_chat_stream");
+                    setIsStreaming(false);
+                  }}
+                  title="Stop"
+                  aria-label="Stop response"
+                >
+                  <QuickBarIcon name="stop" size={12} />
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  className="circle-send-btn"
+                  disabled={!canSend}
+                  onClick={() => void handleSend()}
+                  title="Send (Enter)"
+                  aria-label="Send message"
+                >
+                  <QuickBarIcon name="send" size={15} />
+                </button>
+              )}
+            </div>
+          </div>
         </div>
 
         {/* Expandable Response Pane */}

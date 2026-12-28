@@ -36,22 +36,6 @@ pub struct ScreenCapturePayload {
     pub captured_at_ms: i64,
 }
 
-#[derive(Clone, Debug)]
-struct ResolvedMonitor {
-    phys_x: i32,
-    phys_y: i32,
-    phys_width: u32,
-    phys_height: u32,
-    logical: MonitorLogicalBounds,
-}
-
-struct RawScreenCapture {
-    jpeg_bytes: Vec<u8>,
-    width: u32,
-    height: u32,
-    frontmost_app: String,
-}
-
 /// Uses the same active-monitor cursor lookup as `quick-bar` in `lib.rs`.
 pub fn find_active_monitor(app: &AppHandle) -> Option<Monitor> {
     let cursor = app.cursor_position().ok();
@@ -91,7 +75,7 @@ pub(crate) struct RawScreenCapture {
     pub frontmost_app: String,
 }
 
-fn resolve_active_monitor_bounds(app: &AppHandle) -> Result<ResolvedMonitor, String> {
+pub(crate) fn resolve_active_monitor_bounds(app: &AppHandle) -> Result<ResolvedMonitor, String> {
     let mon = find_active_monitor(app)
         .ok_or_else(|| "Could not detect an active display monitor.".to_string())?;
 

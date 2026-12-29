@@ -9,6 +9,7 @@ import type {
   ChatStreamPayload,
   QuickBarShownPayload,
   ScreenAgentAction,
+  ScreenAgentStep,
   ScreenCapturePayload,
   ScreenPermissions,
   ScreenTurnContext,
@@ -16,6 +17,7 @@ import type {
   ToolActivityPayload,
   UiChatMessage,
 } from "../types";
+import { ActivitySteps, TypingDots } from "./ActivitySteps";
 import { MarkdownMessage } from "./MarkdownMessage";
 import { SpeechSetupBanner } from "./SpeechSetupBanner";
 import { VoiceLiveBar } from "./VoiceLiveBar";
@@ -222,7 +224,7 @@ export function QuickBarView() {
   const screenTurnReqRef = useRef<string | null>(null);
   /** The assistant pointed at or pressed something on screen while writing this reply. */
   const agentActedReqRef = useRef<string | null>(null);
-  /** The assistant pressed something on screen while writing this reply. */
+  /** The assistant changed something on screen (click, typing, key, scroll, app) in this reply. */
   const agentClickedReqRef = useRef<string | null>(null);
   /** Whether the app is talking right now, and until when its echo could still arrive. */
   const appSpeakingRef = useRef(false);
@@ -318,7 +320,8 @@ export function QuickBarView() {
       // Follow-ups about what is already outlined ("click it", "yes", "the other one") and the
       // plainest requests ("click Export" with exactly one Export on screen) are carried out
       // right here, without waiting for the model. Everything else falls through to the
-      // assistant below, which decides what to point at or press from the user's words.
+      // assistant below, which works out from the user's words what to click, type, scroll
+      // or open.
       if (trimmed && pendingImagesRef.current.length === 0) {
         if (
           seeScreenRef.current &&
@@ -449,7 +452,8 @@ export function QuickBarView() {
       agentActedReqRef.current = null;
       agentClickedReqRef.current = null;
 
-      // In a turn about the screen the assistant gets tools to point at and press controls.
+      // In a turn about the screen the assistant gets tools to operate it: click, type, press
+      // keys, scroll, switch apps.
       // Not when the "request" sounds like the app's own voice picked up by the microphone.
       const soundsLikeAppEcho = recentlySpokenByApp
         ? isLikelyEchoOf(trimmed, recentlySpokenByApp)
@@ -827,6 +831,23 @@ export function QuickBarView() {
       });
       if (disposed) return unAgent();
       unsubs.push(unAgent);
+
+      // The assistant typed, pressed a key, scrolled or opened an app.
+      const unStep = await listen<ScreenAgentStep>("screen-agent-step", (e) => {
+        if (disposed) return;
+        const step = e.payload;
+        if (activeReqRef.current !== step.requestId) return;
+        agentActedReqRef.current = step.requestId;
+        if (step.kind === "confirm") {
+          // It is asking about a key press. An older outline must not turn the user's "yes"
+          // into a click on something else; the answer goes back to the assistant.
+          clearScreenActionsRef.current();
+        } else {
+          agentClickedReqRef.current = step.requestId;
+        }
+      });
+      if (disposed) return unStep();
+      unsubs.push(unStep);
 
       const unStream = await listen<ChatStreamPayload>("chat-stream", (e) => {
         if (disposed) return;
@@ -1436,7 +1457,7 @@ export function QuickBarView() {
               className="quickbar-input"
               placeholder={
                 activeScreenReady && screenCapture
-                  ? `Ask about ${screenCapture.frontmostApp}, or tell me what to open or click`
+                  ? `Ask about ${screenCapture.frontmostApp}, or tell me what to do there`
                   : "Ask Local Desk, tap the mic for live voice, or paste a screenshot..."
               }
               value={input}
@@ -1510,7 +1531,12 @@ export function QuickBarView() {
             {visibleMessages.map((m, idx) => {
               const isLast = idx === visibleMessages.length - 1;
               return (
-                <div key={m.id} className={`quickbar-msg quickbar-msg-${m.role}`}>
+                <div
+                  key={m.id}
+                  className={`quickbar-msg quickbar-msg-${m.role}${
+                    isStreaming && isLast && m.role === "assistant" ? " is-streaming" : ""
+                  }`}
+                >
                   {m.screenApp && (
                     <div className="quickbar-msg-screen-tag">
                       <QuickBarIcon name="screen" size={12} />
@@ -1527,22 +1553,7 @@ export function QuickBarView() {
                   )}
 
                   {m.role === "assistant" && m.toolSteps && m.toolSteps.length > 0 && (
-                    <div className="quickbar-tools">
-                      {m.toolSteps.map((s) => (
-                        <span key={s.stepId} className="quickbar-tool-pill">
-                          {s.status === "done" ? (
-                            <QuickBarIcon name="check" size={13} />
-                          ) : (
-                            <QuickBarIcon
-                              name="loading"
-                              size={13}
-                              className="quickbar-icon-spin"
-                            />
-                          )}
-                          <span>{s.label}</span>
-                        </span>
-                      ))}
-                    </div>
+                    <ActivitySteps steps={m.toolSteps} active={isStreaming && isLast} />
                   )}
 
                   {m.role === "user" ? (
@@ -1551,8 +1562,10 @@ export function QuickBarView() {
                     <div className="quickbar-assistant-body">
                       <MarkdownMessage content={m.content} />
                     </div>
-                  ) : isStreaming && isLast ? (
-                    <div className="quickbar-thinking">Thinking locally...</div>
+                  ) : isStreaming && isLast && !m.toolSteps?.some((s) => s.status !== "done") ? (
+                    <div className="quickbar-thinking">
+                      <TypingDots />
+                    </div>
                   ) : null}
                 </div>
               );

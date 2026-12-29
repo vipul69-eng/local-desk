@@ -1042,3 +1042,545 @@ int macos_ax_activate_element(int pid, double x, double y, double w, double h) {
         return result;
     }
 }
+
+// ---------------------------------------------------------------------------
+// Keyboard, scrolling, other mouse clicks and switching apps, for the assistant's screen tools.
+//
+// These act on whatever the target app has focused, so each one first makes sure the target app
+// really is in front (or, for the mouse, that nothing else covers the spot). The caller decides
+// whether the action is allowed at all.
+//
+// Return codes:
+//    1  done
+//    0  failed
+//   -1  Accessibility permission is missing (the system prompt has been requested)
+//   -2  a Local Desk window is covering the spot
+//   -3  bad arguments
+//   -5  another app's window is covering the spot
+//   -6  the target app could not be brought to the front, so nothing was sent
+//   -7  the focused field is a password field; nothing was typed
+//   -8  (open application only) several applications match the name
+// ---------------------------------------------------------------------------
+
+#define LD_MOD_COMMAND 1
+#define LD_MOD_SHIFT 2
+#define LD_MOD_OPTION 4
+#define LD_MOD_CONTROL 8
+
+static bool ensure_ax_trusted_or_prompt(void) {
+    if (AXIsProcessTrusted()) return true;
+    NSDictionary *opts = @{(__bridge NSString *)kAXTrustedCheckOptionPrompt: @YES};
+    AXIsProcessTrustedWithOptions((__bridge CFDictionaryRef)opts);
+    return false;
+}
+
+/// The process that currently receives keyboard input, or 0 if it cannot be determined.
+static pid_t keyboard_focus_pid(void) {
+    pid_t pid = 0;
+    AXUIElementRef systemWide = AXUIElementCreateSystemWide();
+    if (systemWide) {
+        CFTypeRef appVal = NULL;
+        if (AXUIElementCopyAttributeValue(systemWide, kAXFocusedApplicationAttribute, &appVal) ==
+                kAXErrorSuccess &&
+            appVal) {
+            if (CFGetTypeID(appVal) == AXUIElementGetTypeID()) {
+                AXUIElementGetPid((AXUIElementRef)appVal, &pid);
+            }
+            CFRelease(appVal);
+        }
+        CFRelease(systemWide);
+    }
+    if (pid == 0) {
+        NSRunningApplication *front = [[NSWorkspace sharedWorkspace] frontmostApplication];
+        if (front) pid = front.processIdentifier;
+    }
+    return pid;
+}
+
+/// Brings `pid` to the front and waits until it has keyboard focus. Keys are posted to whichever
+/// app is in front, so nothing may be sent before this returns true.
+static bool make_target_frontmost(pid_t pid, AXUIElementRef appElem) {
+    if (keyboard_focus_pid() == pid) return true;
+    bring_target_app_forward(pid, appElem, NULL);
+    for (int waited = 0; waited < 900; waited += 45) {
+        usleep(45 * 1000);
+        if (keyboard_focus_pid() == pid) {
+            usleep(60 * 1000); // let the app finish becoming active
+            return true;
+        }
+    }
+    return false;
+}
+
+static bool focused_element_is_secure(AXUIElementRef appElem) {
+    CFTypeRef focusedVal = NULL;
+    if (AXUIElementCopyAttributeValue(appElem, kAXFocusedUIElementAttribute, &focusedVal) !=
+            kAXErrorSuccess ||
+        !focusedVal) {
+        return false;
+    }
+    bool secure = false;
+    if (CFGetTypeID(focusedVal) == AXUIElementGetTypeID()) {
+        AXUIElementRef focused = (AXUIElementRef)focusedVal;
+        NSString *role = copy_ax_string(focused, kAXRoleAttribute);
+        NSString *subrole = copy_ax_string(focused, kAXSubroleAttribute);
+        secure = [role isEqualToString:@"AXSecureTextField"] ||
+                 [subrole isEqualToString:@"AXSecureTextField"];
+    }
+    CFRelease(focusedVal);
+    return secure;
+}
+
+/// Types `utf8_text` into whatever the target app has focused, one character at a time, as if
+/// from the keyboard. Stops at once if another app comes to the front while typing.
+int macos_ax_type_text(int pid, const char *utf8_text) {
+    @autoreleasepool {
+        if (pid <= 0 || (pid_t)pid == getpid() || !utf8_text) return -3;
+        NSString *text = [NSString stringWithUTF8String:utf8_text];
+        if (!text || text.length == 0 || text.length > 4000) return -3;
+        if (!ensure_ax_trusted_or_prompt()) return -1;
+
+        AXUIElementRef appElem = AXUIElementCreateApplication((pid_t)pid);
+        if (!appElem) return 0;
+        AXUIElementSetMessagingTimeout(appElem, 1.5f);
+
+        if (!make_target_frontmost((pid_t)pid, appElem)) {
+            CFRelease(appElem);
+            return -6;
+        }
+        if (focused_element_is_secure(appElem)) {
+            CFRelease(appElem);
+            return -7;
+        }
+        CFRelease(appElem);
+
+        CGEventSourceRef source = CGEventSourceCreate(kCGEventSourceStateHIDSystemState);
+        int result = 1;
+        NSUInteger length = text.length;
+        NSUInteger index = 0;
+        NSUInteger typed = 0;
+
+        while (index < length) {
+            NSRange range = [text rangeOfComposedCharacterSequenceAtIndex:index];
+            if (range.length == 0) break;
+            UniChar buffer[24];
+            NSUInteger count = MIN(range.length, (NSUInteger)24);
+            [text getCharacters:buffer range:NSMakeRange(range.location, count)];
+
+            // The user may click into another app while this runs; never type there.
+            if (typed % 20 == 0 && keyboard_focus_pid() != (pid_t)pid) {
+                result = 0;
+                break;
+            }
+
+            CGEventRef down = CGEventCreateKeyboardEvent(source, 0, true);
+            CGEventRef up = CGEventCreateKeyboardEvent(source, 0, false);
+            if (!down || !up) {
+                if (down) CFRelease(down);
+                if (up) CFRelease(up);
+                result = 0;
+                break;
+            }
+            // No modifiers: a key the user happens to be holding must not turn this into a shortcut.
+            CGEventSetFlags(down, 0);
+            CGEventSetFlags(up, 0);
+            CGEventKeyboardSetUnicodeString(down, (UniCharCount)count, buffer);
+            CGEventKeyboardSetUnicodeString(up, (UniCharCount)count, buffer);
+            CGEventPost(kCGHIDEventTap, down);
+            usleep(3 * 1000);
+            CGEventPost(kCGHIDEventTap, up);
+            usleep(6 * 1000);
+            CFRelease(down);
+            CFRelease(up);
+
+            index = NSMaxRange(range);
+            typed += 1;
+        }
+
+        if (source) CFRelease(source);
+        return result;
+    }
+}
+
+/// Presses one key (a macOS virtual key code), optionally with modifiers, `repeat` times.
+int macos_ax_press_key(int pid, int keycode, int modifiers, int repeat) {
+    @autoreleasepool {
+        if (pid <= 0 || (pid_t)pid == getpid()) return -3;
+        if (keycode < 0 || keycode > 127 || repeat < 1 || repeat > 30) return -3;
+        if (!ensure_ax_trusted_or_prompt()) return -1;
+
+        AXUIElementRef appElem = AXUIElementCreateApplication((pid_t)pid);
+        if (!appElem) return 0;
+        AXUIElementSetMessagingTimeout(appElem, 1.5f);
+        bool front = make_target_frontmost((pid_t)pid, appElem);
+        if (!front) {
+            CFRelease(appElem);
+            return -6;
+        }
+        // In a password field only keys that move on or dismiss are allowed (Tab, Return,
+        // Escape, arrows). Letters, digits, Delete and shortcuts such as paste are refused, so
+        // a password can be neither entered nor altered one key at a time.
+        bool leaves_text_alone = keycode == 48 || keycode == 36 || keycode == 53 ||
+                                 (keycode >= 123 && keycode <= 126);
+        bool secure = !leaves_text_alone && focused_element_is_secure(appElem);
+        CFRelease(appElem);
+        if (secure) return -7;
+
+        CGEventFlags flags = 0;
+        if (modifiers & LD_MOD_COMMAND) flags |= kCGEventFlagMaskCommand;
+        if (modifiers & LD_MOD_SHIFT) flags |= kCGEventFlagMaskShift;
+        if (modifiers & LD_MOD_OPTION) flags |= kCGEventFlagMaskAlternate;
+        if (modifiers & LD_MOD_CONTROL) flags |= kCGEventFlagMaskControl;
+
+        CGEventSourceRef source = CGEventSourceCreate(kCGEventSourceStateHIDSystemState);
+        int result = 1;
+        for (int i = 0; i < repeat; i++) {
+            if (keyboard_focus_pid() != (pid_t)pid) {
+                result = 0;
+                break;
+            }
+            CGEventRef down = CGEventCreateKeyboardEvent(source, (CGKeyCode)keycode, true);
+            CGEventRef up = CGEventCreateKeyboardEvent(source, (CGKeyCode)keycode, false);
+            if (!down || !up) {
+                if (down) CFRelease(down);
+                if (up) CFRelease(up);
+                result = 0;
+                break;
+            }
+            CGEventSetFlags(down, flags);
+            CGEventSetFlags(up, flags);
+            CGEventPost(kCGHIDEventTap, down);
+            usleep(18 * 1000);
+            CGEventPost(kCGHIDEventTap, up);
+            usleep(40 * 1000);
+            CFRelease(down);
+            CFRelease(up);
+        }
+        if (source) CFRelease(source);
+        return result;
+    }
+}
+
+static bool copy_app_window_rect(AXUIElementRef appElem, CGRect *outRect) {
+    for (int attempt = 0; attempt < 2; attempt++) {
+        CFStringRef attr = attempt == 0 ? kAXFocusedWindowAttribute : kAXMainWindowAttribute;
+        CFTypeRef winVal = NULL;
+        if (AXUIElementCopyAttributeValue(appElem, attr, &winVal) != kAXErrorSuccess || !winVal) {
+            continue;
+        }
+        bool ok = false;
+        if (CFGetTypeID(winVal) == AXUIElementGetTypeID()) {
+            ok = get_ax_rect((AXUIElementRef)winVal, outRect);
+        }
+        CFRelease(winVal);
+        if (ok && outRect->size.width > 20.0 && outRect->size.height > 20.0) return true;
+    }
+    return false;
+}
+
+/// Scrolls the target app's window. `pages_down` / `pages_right` are fractions of the window's
+/// height / width (negative for up / left). With `has_point` the pointer is placed at (x, y)
+/// first; otherwise somewhere in the window that nothing else covers.
+int macos_ax_scroll(
+    int pid,
+    double x,
+    double y,
+    int has_point,
+    double pages_down,
+    double pages_right
+) {
+    @autoreleasepool {
+        if (pid <= 0 || (pid_t)pid == getpid()) return -3;
+        if (!isfinite(pages_down) || !isfinite(pages_right)) return -3;
+        if (has_point && (!isfinite(x) || !isfinite(y))) return -3;
+        if (fabs(pages_down) < 0.01 && fabs(pages_right) < 0.01) return -3;
+        if (!ensure_ax_trusted_or_prompt()) return -1;
+
+        AXUIElementRef appElem = AXUIElementCreateApplication((pid_t)pid);
+        if (!appElem) return 0;
+        AXUIElementSetMessagingTimeout(appElem, 1.5f);
+        CGRect windowRect = CGRectZero;
+        bool hasWindow = copy_app_window_rect(appElem, &windowRect);
+        CFRelease(appElem);
+
+        CGPoint point = CGPointZero;
+        int obstruction = 0;
+        if (has_point) {
+            point = CGPointMake(x, y);
+            obstruction = click_point_obstruction(point, (pid_t)pid);
+        } else {
+            if (!hasWindow) return 0;
+            // Try a few spots: the Local Desk bar often floats over the middle of the window.
+            const double fx[] = {0.5, 0.5, 0.5, 0.3, 0.7};
+            const double fy[] = {0.55, 0.75, 0.35, 0.6, 0.6};
+            obstruction = -5;
+            for (int i = 0; i < 5; i++) {
+                CGPoint candidate = CGPointMake(
+                    windowRect.origin.x + windowRect.size.width * fx[i],
+                    windowRect.origin.y + windowRect.size.height * fy[i]
+                );
+                int blocked = click_point_obstruction(candidate, (pid_t)pid);
+                if (blocked == 0) {
+                    point = candidate;
+                    obstruction = 0;
+                    break;
+                }
+                obstruction = blocked;
+            }
+        }
+        if (obstruction != 0) return obstruction;
+
+        uint32_t displayCount = 0;
+        CGDirectDisplayID display = 0;
+        if (CGGetDisplaysWithPoint(point, 1, &display, &displayCount) != kCGErrorSuccess ||
+            displayCount == 0) {
+            return -3;
+        }
+
+        double pageHeight = hasWindow ? windowRect.size.height * 0.8 : 600.0;
+        double pageWidth = hasWindow ? windowRect.size.width * 0.8 : 800.0;
+        double remainingDown = fmax(-12.0, fmin(12.0, pages_down)) * pageHeight;
+        double remainingRight = fmax(-12.0, fmin(12.0, pages_right)) * pageWidth;
+
+        CGEventSourceRef source = CGEventSourceCreate(kCGEventSourceStateHIDSystemState);
+        CGEventRef move =
+            CGEventCreateMouseEvent(source, kCGEventMouseMoved, point, kCGMouseButtonLeft);
+        if (move) {
+            CGEventPost(kCGHIDEventTap, move);
+            CFRelease(move);
+        }
+        usleep(50 * 1000);
+
+        int result = 1;
+        const double step = 90.0;
+        int guard = 0;
+        while ((fabs(remainingDown) >= 1.0 || fabs(remainingRight) >= 1.0) && guard++ < 400) {
+            double down = fmax(-step, fmin(step, remainingDown));
+            double right = fmax(-step, fmin(step, remainingRight));
+            remainingDown -= down;
+            remainingRight -= right;
+            // Wheel values are "content moves this way": negative shows what is further down/right.
+            CGEventRef scroll = CGEventCreateScrollWheelEvent(
+                source, kCGScrollEventUnitPixel, 2, (int32_t)lround(-down), (int32_t)lround(-right)
+            );
+            if (!scroll) {
+                result = 0;
+                break;
+            }
+            CGEventSetLocation(scroll, point);
+            CGEventPost(kCGHIDEventTap, scroll);
+            CFRelease(scroll);
+            usleep(7 * 1000);
+        }
+        if (source) CFRelease(source);
+        return result;
+    }
+}
+
+static bool post_mouse_click(CGPoint pt, bool rightButton, int clickCount) {
+    CGEventSourceRef source = CGEventSourceCreate(kCGEventSourceStateHIDSystemState);
+    CGMouseButton button = rightButton ? kCGMouseButtonRight : kCGMouseButtonLeft;
+    CGEventType downType = rightButton ? kCGEventRightMouseDown : kCGEventLeftMouseDown;
+    CGEventType upType = rightButton ? kCGEventRightMouseUp : kCGEventLeftMouseUp;
+
+    CGEventRef move = CGEventCreateMouseEvent(source, kCGEventMouseMoved, pt, button);
+    bool ok = move != NULL;
+    if (move) {
+        CGEventPost(kCGHIDEventTap, move);
+        CFRelease(move);
+        usleep(60 * 1000);
+    }
+
+    for (int n = 1; ok && n <= clickCount; n++) {
+        CGEventRef down = CGEventCreateMouseEvent(source, downType, pt, button);
+        CGEventRef up = CGEventCreateMouseEvent(source, upType, pt, button);
+        if (!down || !up) {
+            ok = false;
+        } else {
+            CGEventSetIntegerValueField(down, kCGMouseEventClickState, n);
+            CGEventSetIntegerValueField(up, kCGMouseEventClickState, n);
+            CGEventPost(kCGHIDEventTap, down);
+            usleep(40 * 1000);
+            CGEventPost(kCGHIDEventTap, up);
+            usleep(70 * 1000);
+        }
+        if (down) CFRelease(down);
+        if (up) CFRelease(up);
+    }
+    if (source) CFRelease(source);
+    return ok;
+}
+
+/// A double click or a right click at the centre of a rectangle. These have no Accessibility
+/// equivalent, so they always use the pointer. Returns 2 when the click was sent.
+int macos_ax_mouse_click(
+    int pid,
+    double x,
+    double y,
+    double w,
+    double h,
+    int right_button,
+    int click_count
+) {
+    @autoreleasepool {
+        if (pid <= 0 || (pid_t)pid == getpid()) return -3;
+        if (!isfinite(x) || !isfinite(y) || !isfinite(w) || !isfinite(h)) return -3;
+        if (w < 1.0 || h < 1.0 || click_count < 1 || click_count > 2) return -3;
+        if (!ensure_ax_trusted_or_prompt()) return -1;
+
+        CGPoint center = CGPointMake(x + w / 2.0, y + h / 2.0);
+        uint32_t displayCount = 0;
+        CGDirectDisplayID display = 0;
+        if (CGGetDisplaysWithPoint(center, 1, &display, &displayCount) != kCGErrorSuccess ||
+            displayCount == 0) {
+            return -3;
+        }
+
+        AXUIElementRef appElem = AXUIElementCreateApplication((pid_t)pid);
+        if (!appElem) return 0;
+        AXUIElementSetMessagingTimeout(appElem, 1.5f);
+        AXUIElementRef hit = NULL;
+        if (AXUIElementCopyElementAtPosition(appElem, (float)center.x, (float)center.y, &hit) !=
+            kAXErrorSuccess) {
+            hit = NULL;
+        }
+        bring_target_app_forward((pid_t)pid, appElem, hit);
+        if (hit) CFRelease(hit);
+        CFRelease(appElem);
+        usleep(180 * 1000);
+
+        int obstruction = click_point_obstruction(center, (pid_t)pid);
+        if (obstruction != 0) return obstruction;
+        return post_mouse_click(center, right_button != 0, click_count) ? 2 : 0;
+    }
+}
+
+static char *copy_c_string(NSString *value) {
+    const char *utf8 = value ? [value UTF8String] : NULL;
+    return utf8 ? strdup(utf8) : NULL;
+}
+
+static NSString *app_display_name(NSURL *url) {
+    NSString *file = [[url lastPathComponent] stringByDeletingPathExtension];
+    return file ?: @"";
+}
+
+/// Opens an installed application by name, or switches to it if it is already running. Only
+/// application bundles in the standard application folders are considered; a path is never
+/// accepted. On success `*out_name` is the application's name and `*out_pid` its process id.
+/// On -8, `*out_name` lists the names that matched. Free `*out_name` with macos_ax_free_string.
+int macos_open_application(const char *name_utf8, char **out_name, int *out_pid) {
+    @autoreleasepool {
+        if (out_name) *out_name = NULL;
+        if (out_pid) *out_pid = 0;
+        if (!name_utf8) return -3;
+
+        NSString *wanted = [[NSString stringWithUTF8String:name_utf8]
+            stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+        if ([[wanted lowercaseString] hasSuffix:@".app"]) {
+            wanted = [wanted substringToIndex:wanted.length - 4];
+        }
+        if (!wanted || wanted.length == 0 || wanted.length > 80) return -3;
+        if ([wanted rangeOfString:@"/"].location != NSNotFound ||
+            [wanted rangeOfString:@":"].location != NSNotFound ||
+            [wanted hasPrefix:@"."]) {
+            return -3;
+        }
+
+        pid_t selfPid = getpid();
+        NSRunningApplication *runningExact = nil;
+        NSMutableArray<NSRunningApplication *> *runningPartial = [NSMutableArray array];
+        for (NSRunningApplication *app in [[NSWorkspace sharedWorkspace] runningApplications]) {
+            if (app.processIdentifier == selfPid) continue;
+            if (app.activationPolicy != NSApplicationActivationPolicyRegular) continue;
+            NSString *name = app.localizedName;
+            if (name.length == 0) continue;
+            if ([name caseInsensitiveCompare:wanted] == NSOrderedSame) {
+                runningExact = app;
+                break;
+            }
+            if ([name rangeOfString:wanted options:NSCaseInsensitiveSearch].location != NSNotFound) {
+                [runningPartial addObject:app];
+            }
+        }
+
+        NSArray<NSString *> *folders = @[
+            @"/Applications",
+            @"/System/Applications",
+            @"/System/Applications/Utilities",
+            @"/Applications/Utilities",
+            [NSHomeDirectory() stringByAppendingPathComponent:@"Applications"],
+        ];
+        NSURL *installedExact = nil;
+        NSMutableArray<NSURL *> *installedPartial = [NSMutableArray array];
+        if (!runningExact) {
+            NSFileManager *fm = [NSFileManager defaultManager];
+            for (NSString *folder in folders) {
+                NSArray<NSString *> *entries = [fm contentsOfDirectoryAtPath:folder error:nil];
+                for (NSString *entry in entries) {
+                    if (![[entry pathExtension] isEqualToString:@"app"]) continue;
+                    NSURL *url = [NSURL fileURLWithPath:[folder stringByAppendingPathComponent:entry]];
+                    NSString *name = app_display_name(url);
+                    if ([name caseInsensitiveCompare:wanted] == NSOrderedSame) {
+                        installedExact = url;
+                        break;
+                    }
+                    if ([name rangeOfString:wanted options:NSCaseInsensitiveSearch].location !=
+                        NSNotFound) {
+                        [installedPartial addObject:url];
+                    }
+                }
+                if (installedExact) break;
+            }
+        }
+
+        NSRunningApplication *toActivate = runningExact;
+        NSURL *toLaunch = installedExact;
+        if (!toActivate && !toLaunch) {
+            // No exact name. Accept a partial match only if it points at one application.
+            NSMutableOrderedSet<NSString *> *names = [NSMutableOrderedSet orderedSet];
+            for (NSRunningApplication *app in runningPartial) [names addObject:app.localizedName];
+            for (NSURL *url in installedPartial) [names addObject:app_display_name(url)];
+            if (names.count == 0) return 0;
+            if (names.count > 1) {
+                NSArray<NSString *> *shown =
+                    [[names array] subarrayWithRange:NSMakeRange(0, MIN(names.count, (NSUInteger)6))];
+                if (out_name) *out_name = copy_c_string([shown componentsJoinedByString:@", "]);
+                return -8;
+            }
+            if (runningPartial.count > 0) {
+                toActivate = runningPartial.firstObject;
+            } else {
+                toLaunch = installedPartial.firstObject;
+            }
+        }
+
+        if (toActivate) {
+            [toActivate unhide];
+            [toActivate activateWithOptions:0];
+            if (out_name) *out_name = copy_c_string(toActivate.localizedName);
+            if (out_pid) *out_pid = (int)toActivate.processIdentifier;
+            return 1;
+        }
+
+        __block NSRunningApplication *launched = nil;
+        if (@available(macOS 10.15, *)) {
+            dispatch_semaphore_t done = dispatch_semaphore_create(0);
+            NSWorkspaceOpenConfiguration *config = [NSWorkspaceOpenConfiguration configuration];
+            config.activates = YES;
+            [[NSWorkspace sharedWorkspace]
+                openApplicationAtURL:toLaunch
+                       configuration:config
+                   completionHandler:^(NSRunningApplication *app, NSError *error) {
+                       if (app && !error) launched = app;
+                       dispatch_semaphore_signal(done);
+                   }];
+            dispatch_semaphore_wait(done, dispatch_time(DISPATCH_TIME_NOW, 8 * NSEC_PER_SEC));
+        }
+        if (!launched) return 0;
+
+        if (out_name) *out_name = copy_c_string(app_display_name(toLaunch));
+        if (out_pid) *out_pid = (int)launched.processIdentifier;
+        return 1;
+    }
+}

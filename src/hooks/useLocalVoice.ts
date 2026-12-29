@@ -10,6 +10,10 @@ import type {
   VoiceTtsStatePayload,
 } from "../types";
 
+interface VoiceBargeInPayload {
+  windowLabel: string;
+}
+
 interface UseLocalVoiceOptions {
   windowLabel: "main" | "quick-bar";
   languageName: string;
@@ -32,23 +36,30 @@ interface BrowserSpeechRecognition extends EventTarget {
   onend: (() => void) | null;
 }
 
-const SINGLE_WORD_BARGE_IN_CUES = new Set([
+const CONVERSATIONAL_CUE_WORDS = new Set([
   "wait",
   "stop",
   "pause",
+  "hold",
   "cancel",
   "quiet",
   "actually",
   "listen",
-]);
-
-const TWO_WORD_BARGE_IN_CUES = new Set([
-  "hold on",
-  "hang on",
-  "be quiet",
-  "excuse me",
-  "stop speaking",
-  "stop talking",
+  "no",
+  "nope",
+  "yes",
+  "yeah",
+  "yep",
+  "okay",
+  "ok",
+  "next",
+  "back",
+  "skip",
+  "done",
+  "why",
+  "how",
+  "where",
+  "what",
 ]);
 
 const CONTRACTION_MAP: Record<string, string[]> = {
@@ -124,12 +135,30 @@ function expandRawWordToTokens(rawWord: string): string[] {
     .filter(Boolean);
 }
 
-function tokenizeReferenceSpeech(rawText: string): string[] {
-  const out: string[] = [];
-  for (const w of rawText.split(/\s+/)) {
-    out.push(...expandRawWordToTokens(w));
+interface WordTokenEntry {
+  rawWord: string;
+  tokens: string[];
+}
+
+function tokenizeWithWordMap(rawText: string): {
+  entries: WordTokenEntry[];
+  flatTokens: string[];
+  tokenToWordIdx: number[];
+} {
+  const entries: WordTokenEntry[] = [];
+  const flatTokens: string[] = [];
+  const tokenToWordIdx: number[] = [];
+
+  for (const rawWord of rawText.trim().split(/\s+/).filter(Boolean)) {
+    const tokens = expandRawWordToTokens(rawWord);
+    const wordIdx = entries.length;
+    entries.push({ rawWord, tokens });
+    for (const tok of tokens) {
+      flatTokens.push(tok);
+      tokenToWordIdx.push(wordIdx);
+    }
   }
-  return out;
+  return { entries, flatTokens, tokenToWordIdx };
 }
 
 function isOneEditOrLess(a: string, b: string): boolean {
@@ -148,11 +177,9 @@ function isOneEditOrLess(a: string, b: string): boolean {
     } else {
       edits++;
       if (edits > 1) return false;
-      if (la > lb) {
-        i++;
-      } else if (lb > la) {
-        j++;
-      } else {
+      if (la > lb) i++;
+      else if (lb > la) j++;
+      else {
         i++;
         j++;
       }
@@ -175,15 +202,6 @@ function tokensRoughlyMatch(a: string, b: string): boolean {
   return false;
 }
 
-function tokenExistsInPool(token: string, refTokens: string[]): boolean {
-  for (let i = 0; i < refTokens.length; i++) {
-    if (tokensRoughlyMatch(token, refTokens[i])) {
-      return true;
-    }
-  }
-  return false;
-}
-
 function isQuietVoiceCommand(raw: string): boolean {
   const command = raw
     .trim()
@@ -195,6 +213,59 @@ function isQuietVoiceCommand(raw: string): boolean {
   );
 }
 
+/**
+ * Measures the longest sequential (ordered) prefix of `heardTokens` that aligns with
+ * a contiguous window inside `refTokens` (allowing at most 1 minor STT drop/substitution per 4 words).
+ */
+function longestOrderedEchoPrefix(heardTokens: string[], refTokens: string[]): number {
+  if (heardTokens.length === 0 || refTokens.length === 0) return 0;
+
+  let bestConsumed = 0;
+
+  for (let r = 0; r < refTokens.length; r++) {
+    if (!tokensRoughlyMatch(heardTokens[0], refTokens[r])) continue;
+
+    let h = 0;
+    let k = r;
+    let matched = 0;
+    let mismatches = 0;
+
+    while (h < heardTokens.length && k < refTokens.length) {
+      if (tokensRoughlyMatch(heardTokens[h], refTokens[k])) {
+        matched++;
+        h++;
+        k++;
+      } else if (
+        mismatches < Math.floor((matched + 1) / 3) &&
+        h + 1 < heardTokens.length &&
+        k + 1 < refTokens.length &&
+        tokensRoughlyMatch(heardTokens[h + 1], refTokens[k + 1])
+      ) {
+        // 1 substituted word in a longer sequential TTS phrase
+        mismatches++;
+        h++;
+        k++;
+      } else if (
+        mismatches < Math.floor((matched + 1) / 3) &&
+        k + 1 < refTokens.length &&
+        tokensRoughlyMatch(heardTokens[h], refTokens[k + 1])
+      ) {
+        // 1 quiet TTS word skipped by STT
+        mismatches++;
+        k++;
+      } else {
+        break;
+      }
+
+      if (matched >= 2 && matched / h >= 0.75 && h > bestConsumed) {
+        bestConsumed = h;
+      }
+    }
+  }
+
+  return bestConsumed;
+}
+
 interface EchoAnalysisResult {
   isEcho: boolean;
   shouldBargeIn: boolean;
@@ -202,12 +273,13 @@ interface EchoAnalysisResult {
 }
 
 /**
- * Compares microphone STT output against the assistant's own spoken/streamed words.
- * Strips leading TTS speaker bleed and determines whether real human speech remains.
+ * Distinguishes sequential speaker echo from real user speech (even if the user
+ * asks a short question or reuses words the assistant just spoke).
  */
 function analyzeTranscriptAgainstEcho(
   heardRaw: string,
-  assistantReferenceRaw: string
+  assistantReferenceRaw: string,
+  ttsCurrentlyPlaying: boolean
 ): EchoAnalysisResult {
   const trimmed = heardRaw.trim();
   if (!trimmed) {
@@ -217,83 +289,81 @@ function analyzeTranscriptAgainstEcho(
     return { isEcho: false, shouldBargeIn: true, cleanUserText: trimmed };
   }
 
-  const refTokens = tokenizeReferenceSpeech(assistantReferenceRaw.slice(-900));
+  const { entries, flatTokens: heardTokens, tokenToWordIdx } = tokenizeWithWordMap(trimmed);
+  if (heardTokens.length === 0) {
+    return { isEcho: true, shouldBargeIn: false, cleanUserText: "" };
+  }
+
+  const { flatTokens: refTokens } = tokenizeWithWordMap(assistantReferenceRaw.slice(-900));
   if (refTokens.length === 0) {
-    const plainWords = tokenizeReferenceSpeech(trimmed);
     return {
       isEcho: false,
-      shouldBargeIn: plainWords.length >= 2,
+      shouldBargeIn:
+        heardTokens.length >= 2 || CONVERSATIONAL_CUE_WORDS.has(heardTokens[0]),
       cleanUserText: trimmed,
     };
   }
 
-  const rawWords = trimmed.split(/\s+/).filter(Boolean);
-  const wordMatchesRef = rawWords.map((rw) => {
-    const toks = expandRawWordToTokens(rw);
-    if (toks.length === 0) return true;
-    return toks.every((t) => tokenExistsInPool(t, refTokens));
-  });
+  // Single-word check while TTS is actively playing out of speakers
+  if (heardTokens.length === 1) {
+    const word = heardTokens[0];
+    const recentTail = refTokens.slice(-14);
+    const inRecentTail = recentTail.some((rt) => tokensRoughlyMatch(word, rt));
 
-  // Strip contiguous leading words that match the assistant's own TTS output
-  // (allowing a single mangled word in a run if the immediately following word also matches TTS).
-  let prefixEnd = 0;
-  while (prefixEnd < rawWords.length) {
-    if (wordMatchesRef[prefixEnd]) {
-      prefixEnd++;
-      continue;
+    if (CONVERSATIONAL_CUE_WORDS.has(word) && !inRecentTail) {
+      return { isEcho: false, shouldBargeIn: true, cleanUserText: trimmed };
     }
-    if (prefixEnd + 1 < rawWords.length && wordMatchesRef[prefixEnd + 1]) {
-      prefixEnd += 2;
-      continue;
+    if (ttsCurrentlyPlaying && inRecentTail) {
+      return { isEcho: true, shouldBargeIn: false, cleanUserText: "" };
     }
-    break;
+    return {
+      isEcho: false,
+      shouldBargeIn: !ttsCurrentlyPlaying || CONVERSATIONAL_CUE_WORDS.has(word),
+      cleanUserText: trimmed,
+    };
   }
 
-  const remainingWords = rawWords.slice(prefixEnd);
-  const cleanUserText = remainingWords.join(" ").trim();
-  if (!cleanUserText) {
+  // Check if the entire heard phrase is a sequential ordered run from TTS output
+  const prefixTokens = longestOrderedEchoPrefix(heardTokens, refTokens);
+  if (prefixTokens >= heardTokens.length) {
     return { isEcho: true, shouldBargeIn: false, cleanUserText: "" };
   }
 
-  const remTokens: string[] = [];
-  for (const rw of remainingWords) {
-    remTokens.push(...expandRawWordToTokens(rw));
-  }
-  if (remTokens.length === 0) {
-    return { isEcho: true, shouldBargeIn: false, cleanUserText: "" };
-  }
-
-  const recentTailTokens = refTokens.slice(-30);
-  const firstOne = remTokens[0];
-  const firstTwo = remTokens.length >= 2 ? `${remTokens[0]} ${remTokens[1]}` : "";
-
+  // Strip a leading TTS bleed prefix only when it's a clear >=3-token sequential run
+  // (or followed immediately by an interruption cue word like "wait" / "no" / "stop"),
+  // so user sentences like "Click the Downloads tab" never lose their opening verb.
+  let stripWordCount = 0;
+  const nextTokAfterPrefix = heardTokens[prefixTokens] ?? "";
   if (
-    (SINGLE_WORD_BARGE_IN_CUES.has(firstOne) &&
-      !tokenExistsInPool(firstOne, recentTailTokens)) ||
-    (firstTwo && TWO_WORD_BARGE_IN_CUES.has(firstTwo))
+    prefixTokens >= 3 ||
+    (prefixTokens >= 1 && CONVERSATIONAL_CUE_WORDS.has(nextTokAfterPrefix))
   ) {
-    return { isEcho: false, shouldBargeIn: true, cleanUserText };
+    const lastEchoWordIdx = tokenToWordIdx[prefixTokens - 1] ?? -1;
+    stripWordCount = lastEchoWordIdx + 1;
   }
 
-  let matchedCount = 0;
-  let novelContentCount = 0;
-  for (const tok of remTokens) {
-    if (tokenExistsInPool(tok, refTokens)) {
-      matchedCount++;
-    } else if (tok.length >= 3) {
-      novelContentCount++;
-    }
+  const remainingEntries = entries.slice(stripWordCount);
+  const cleanUserText = remainingEntries
+    .map((e) => e.rawWord)
+    .join(" ")
+    .trim();
+  const remTokens = remainingEntries.flatMap((e) => e.tokens);
+
+  if (!cleanUserText || remTokens.length === 0) {
+    return { isEcho: true, shouldBargeIn: false, cleanUserText: "" };
   }
 
-  const overlapRatio = matchedCount / remTokens.length;
-
-  // Require 3+ remaining words with at least 2 distinct content words and < 45% overlap
-  // to avoid false barge-ins on imperfectly transcribed laptop-speaker bleed.
-  if (remTokens.length >= 3 && novelContentCount >= 2 && overlapRatio < 0.45) {
-    return { isEcho: false, shouldBargeIn: true, cleanUserText };
+  // Verify the remaining slice isn't itself another sequential TTS echo chunk
+  const remEchoLen = longestOrderedEchoPrefix(remTokens, refTokens);
+  if (remTokens.length >= 2 && remEchoLen >= remTokens.length) {
+    return { isEcho: true, shouldBargeIn: false, cleanUserText: "" };
   }
 
-  return { isEcho: true, shouldBargeIn: false, cleanUserText: "" };
+  return {
+    isEcho: false,
+    shouldBargeIn: true,
+    cleanUserText,
+  };
 }
 
 export function useLocalVoice({
@@ -366,7 +436,7 @@ export function useLocalVoice({
     return `${spokenTurnHistoryRef.current} ${latestStreamTextRef.current}`.trim();
   }, []);
 
-  const isWithinTtsEchoWindow = useCallback((msAfterEnd = 2400) => {
+  const isWithinTtsEchoWindow = useCallback((msAfterEnd = 850) => {
     if (isSpeakingRef.current) return true;
     const elapsed = Date.now() - lastTtsEndedAtRef.current;
     return lastTtsEndedAtRef.current > 0 && elapsed < msAfterEnd;
@@ -394,18 +464,35 @@ export function useLocalVoice({
     }, 1800);
   }, []);
 
-  const performMidSpeechBargeIn = useCallback(() => {
-    activeTurnSuppressedRef.current = true;
-    bargeInUnlockedRef.current = true;
-    void stopSpeaking(true);
-    if (isStreamingRef.current) {
-      onInterruptRef.current?.();
-    }
-    flashInterruptedBadge();
-  }, [flashInterruptedBadge, stopSpeaking]);
+  const performMidSpeechBargeIn = useCallback(
+    (alreadyStoppedNatively = false) => {
+      activeTurnSuppressedRef.current = true;
+      bargeInUnlockedRef.current = true;
+
+      if (alreadyStoppedNatively) {
+        if (isSpeakingRef.current) {
+          lastTtsEndedAtRef.current = Date.now();
+        }
+        setIsSpeaking(false);
+        isSpeakingRef.current = false;
+        if (typeof window !== "undefined" && "speechSynthesis" in window) {
+          window.speechSynthesis.cancel();
+        }
+      } else {
+        void stopSpeaking(true);
+      }
+
+      if (isStreamingRef.current) {
+        onInterruptRef.current?.();
+      }
+      flashInterruptedBadge();
+    },
+    [flashInterruptedBadge, stopSpeaking]
+  );
 
   const enqueueSpeechChunk = useCallback(
     async (rawChunk: string, interrupt: boolean) => {
+      if (activeTurnSuppressedRef.current) return;
       const cleaned = cleanSpeechTextClient(rawChunk);
       if (!cleaned) return;
 
@@ -424,8 +511,10 @@ export function useLocalVoice({
           rate: 1.04,
         });
         if (handledNatively) {
-          setIsSpeaking(true);
-          isSpeakingRef.current = true;
+          if (!activeTurnSuppressedRef.current) {
+            setIsSpeaking(true);
+            isSpeakingRef.current = true;
+          }
           return;
         }
       } catch {
@@ -433,6 +522,7 @@ export function useLocalVoice({
       }
 
       if (typeof window !== "undefined" && "speechSynthesis" in window) {
+        if (activeTurnSuppressedRef.current) return;
         if (interrupt) {
           window.speechSynthesis.cancel();
         }
@@ -449,7 +539,6 @@ export function useLocalVoice({
             lastTtsEndedAtRef.current = Date.now();
             setIsSpeaking(false);
             isSpeakingRef.current = false;
-            // Flush browser SpeechRecognition echo buffer 450ms after WebView TTS completes
             if (browserRecRef.current && !bargeInUnlockedRef.current) {
               setTimeout(() => {
                 if (!isSpeakingRef.current && !bargeInUnlockedRef.current) {
@@ -457,7 +546,7 @@ export function useLocalVoice({
                   browserTouchedTtsRef.current = false;
                   browserRecRef.current?.abort();
                 }
-              }, 450);
+              }, 420);
             }
           }
         };
@@ -661,10 +750,14 @@ export function useLocalVoice({
       const overlappedTts =
         bargeInUnlockedRef.current ||
         browserTouchedTtsRef.current ||
-        isWithinTtsEchoWindow(2600);
+        isWithinTtsEchoWindow(900);
 
       if (overlappedTts) {
-        const analysis = analyzeTranscriptAgainstEcho(transcript, getAssistantReferencePool());
+        const analysis = analyzeTranscriptAgainstEcho(
+          transcript,
+          getAssistantReferencePool(),
+          isSpeakingRef.current
+        );
         if (analysis.isEcho || !analysis.cleanUserText) {
           bargeInUnlockedRef.current = false;
           browserTouchedTtsRef.current = false;
@@ -677,7 +770,7 @@ export function useLocalVoice({
       browserTouchedTtsRef.current = false;
 
       if (isSpeakingRef.current || isStreamingRef.current) {
-        performMidSpeechBargeIn();
+        performMidSpeechBargeIn(false);
       }
 
       prepareTurnForSpeech("__next__");
@@ -779,21 +872,22 @@ export function useLocalVoice({
           if (
             isSpeakingRef.current ||
             browserTouchedTtsRef.current ||
-            isWithinTtsEchoWindow(1600)
+            isWithinTtsEchoWindow(850)
           ) {
-            const analysis = analyzeTranscriptAgainstEcho(clean, getAssistantReferencePool());
+            const analysis = analyzeTranscriptAgainstEcho(
+              clean,
+              getAssistantReferencePool(),
+              isSpeakingRef.current
+            );
             if (analysis.isEcho) {
               return;
             }
             displayClean = analysis.cleanUserText;
             if (analysis.shouldBargeIn && (isSpeakingRef.current || isStreamingRef.current)) {
-              performMidSpeechBargeIn();
+              performMidSpeechBargeIn(false);
             }
           } else if (isStreamingRef.current) {
-            const words = tokenizeReferenceSpeech(clean);
-            if (words.length >= 2 || SINGLE_WORD_BARGE_IN_CUES.has(words[0] ?? "")) {
-              performMidSpeechBargeIn();
-            }
+            performMidSpeechBargeIn(false);
           }
 
           browserAccumTextRef.current = displayClean;
@@ -803,7 +897,7 @@ export function useLocalVoice({
             clearTimeout(browserSilenceTimerRef.current);
           }
           if (!isSpeakingRef.current || bargeInUnlockedRef.current) {
-            browserSilenceTimerRef.current = setTimeout(commitBrowserUtterance, 1050);
+            browserSilenceTimerRef.current = setTimeout(commitBrowserUtterance, 1000);
           }
         };
 
@@ -829,7 +923,7 @@ export function useLocalVoice({
               if (isCallActiveRef.current && !isMutedRef.current && !isListeningRef.current) {
                 void ensureMicRunning(false);
               }
-            }, 180);
+            }, 160);
           }
         };
 
@@ -1000,29 +1094,36 @@ export function useLocalVoice({
     void checkPermissions(false);
 
     async function setupListeners() {
+      const unBargeIn = await listen<VoiceBargeInPayload>("voice-barge-in", (e) => {
+        if (disposed || e.payload.windowLabel !== windowLabel) return;
+        performMidSpeechBargeIn(true);
+      });
+      if (disposed) return unBargeIn();
+      unsubs.push(unBargeIn);
+
       const unTranscript = await listen<VoiceTranscriptPayload>("voice-transcript", (e) => {
         if (disposed || e.payload.windowLabel !== windowLabel) return;
         const { text, isFinal } = e.payload;
 
         if (!isFinal) {
-          if (isWithinTtsEchoWindow(1600) || bargeInUnlockedRef.current) {
-            const analysis = analyzeTranscriptAgainstEcho(text, getAssistantReferencePool());
+          if (isWithinTtsEchoWindow(850) || bargeInUnlockedRef.current) {
+            const analysis = analyzeTranscriptAgainstEcho(
+              text,
+              getAssistantReferencePool(),
+              isSpeakingRef.current
+            );
             if (analysis.isEcho) {
               return;
             }
             if (analysis.shouldBargeIn && (isSpeakingRef.current || isStreamingRef.current)) {
-              performMidSpeechBargeIn();
+              performMidSpeechBargeIn(false);
             }
             setLiveTranscript(analysis.cleanUserText);
             return;
           }
 
-          // Stream is generating silently before first TTS audio starts: allow quick interruption
-          if (isStreamingRef.current) {
-            const toks = tokenizeReferenceSpeech(text);
-            if (toks.length >= 2 || SINGLE_WORD_BARGE_IN_CUES.has(toks[0] ?? "")) {
-              performMidSpeechBargeIn();
-            }
+          if (isStreamingRef.current && text.trim().length > 0) {
+            performMidSpeechBargeIn(false);
           }
 
           setLiveTranscript(text);

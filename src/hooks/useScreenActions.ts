@@ -5,23 +5,22 @@ import type {
   LogicalRect,
   MonitorLogicalBounds,
   ScreenAgentAction,
+  UiElement,
   UiInspectionResult,
 } from "../types";
 import {
-  GUIDE_MIN_SCORE,
+  agentActionView,
   centerDistance,
   describePosition,
   displayLabel,
-  extractQuotedLabels,
   isLikelyEchoOf,
+  mayPressLocally,
   parseScreenIntent,
-  rankElements,
+  pickExactControl,
   scoreLabelMatch,
   screenHints,
   screenReplies,
   tokenizeLabel,
-  topCandidates,
-  type ElementMatch,
 } from "../lib/screenActions";
 
 /**
@@ -32,18 +31,23 @@ import {
  * "open the second tab" need no fixed wording. This hook does three smaller things around that:
  *
  *   • Follow-ups about what is already outlined, which need no model and should be instant:
- *       "click it", "yes" (when a click was offered), "the other one", "never mind".
+ *       "click it", "yes" (in the turn right after the app itself offered a click), "the other
+ *       one", "never mind".
  *   • A shortcut for the plainest requests: "click Export" / "show me Export" when exactly one
- *     control carries that name.
+ *     control on screen carries exactly that name. Text read off the screen never counts, files
+ *     and folders are only shown here, never pressed (`mayPressLocally`), and anything less
+ *     certain goes to the assistant.
  *   • Showing what the assistant did (`applyAgentAction`): outlining the control it pointed at
  *     or pressed, and remembering it so "click it" refers to it.
+ *
+ * Nothing here outlines a control just because an assistant reply mentions it.
  */
 
 /** A spoken "click it" refers to the highlight for this long after it appeared. */
 const PENDING_CLICK_WINDOW_MS = 60_000;
 /**
- * A bare "yes" only counts as "click it" this soon after a click was offered. Long enough for
- * the assistant to finish asking the question aloud first.
+ * A bare "yes" only counts as "click it" this soon after the app offered a click. Long enough
+ * for the offer to be read aloud first.
  */
 const CONFIRM_WINDOW_MS = 45_000;
 /** How long a highlight stays on screen when nothing else happens. */
@@ -52,10 +56,10 @@ const HIGHLIGHT_LINGER_MS = 20_000;
 const CLICKED_LINGER_MS = 1_300;
 /** How closely a re-found element's label must match the one that was outlined. */
 const EXACT_ENOUGH_SCORE = 0.97;
-/** The shortcut for "click X" / "show me X" only applies to a near-exact, unique label. */
-const SHORTCUT_MIN_SCORE = 0.9;
 /** A re-found element further away than this is treated as a different element. */
 const MAX_REFIND_DRIFT_PX = 600;
+/** Longest wait for a replaced command to wind down before a new one starts. */
+const SUPERSEDED_WAIT_MS = 3_000;
 
 export interface ScreenCommandOutcome {
   /** `false`: not a screen command (or nothing matched) — send the words to the assistant as usual. */
@@ -72,10 +76,24 @@ export interface ScreenCommandContext {
   recentlySpokenByApp?: string;
 }
 
-const NOT_HANDLED: ScreenCommandOutcome = { handled: false, reply: "" };
+interface LocalOutcome extends ScreenCommandOutcome {
+  /**
+   * The user's turn was answered here. False for words that were not really a turn of theirs:
+   * a likely echo of the app's own voice, a "one moment" reply, or a command that a newer one
+   * replaced.
+   */
+  userTurn: boolean;
+}
 
-function handled(reply: string): ScreenCommandOutcome {
-  return { handled: true, reply };
+const NOT_HANDLED: LocalOutcome = { handled: false, reply: "", userTurn: false };
+
+function handled(reply: string): LocalOutcome {
+  return { handled: true, reply, userTurn: true };
+}
+
+/** Handled, so nothing goes to the assistant, but not an answer to anything the user asked. */
+function notATurn(reply = ""): LocalOutcome {
+  return { handled: true, reply, userTurn: false };
 }
 
 interface TargetSpot {
@@ -97,21 +115,29 @@ interface PendingTarget extends TargetSpot {
   monitor: MonitorLogicalBounds;
   shownAtMs: number;
   /**
-   * The app itself asked whether to press this, so a short "yes" may confirm. Never set for
-   * highlights that came from an assistant reply, and reset once the conversation moves on.
+   * The app itself asked whether to press this, so a short "yes" may confirm. Only the local
+   * shortcut offers that; anything the assistant outlined or asked about never does. Reset
+   * once the conversation moves on.
    */
   offeredClick: boolean;
-  /** Other equally good matches, for "the other one". */
+  /**
+   * The user's turn (see `turnRef`) in which this was set up. A "yes" only answers the app's
+   * offer in the very next turn.
+   */
+  offerTurn: number;
+  /** "shortcut": the app found it by its exact name. "assistant": the assistant outlined it. */
+  origin: "shortcut" | "assistant";
+  /** Other controls with exactly the same name, for "the other one". Only the shortcut fills it. */
   alternatives: TargetSpot[];
 }
 
-function toSpot(match: ElementMatch): TargetSpot {
+function spotOf(element: UiElement): TargetSpot {
   return {
-    label: match.element.label,
-    role: match.element.role,
-    rect: match.rect,
-    elementBounds: match.element.bounds,
-    source: match.element.source === "ocr" ? "ocr" : "ax",
+    label: element.label,
+    role: element.role,
+    rect: element.bounds,
+    elementBounds: element.bounds,
+    source: element.source === "ocr" ? "ocr" : "ax",
   };
 }
 
@@ -133,9 +159,19 @@ export function useScreenActions() {
   const pendingRef = useRef<PendingTarget | null>(null);
   const clearTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const overlayShownRef = useRef(false);
-  /** Bumped by every new command so a slow, superseded one cannot touch the screen afterwards. */
+  /**
+   * Bumped by every new command, by `clear`, `supersede` and the assistant's own actions, so a
+   * slow command that was replaced cannot touch the screen afterwards.
+   */
   const runIdRef = useRef(0);
-  const busyRef = useRef(false);
+  /** The command that may still touch the screen, so the next one never overlaps it. */
+  const inflightRef = useRef<{ runId: number; done: Promise<void> } | null>(null);
+  /**
+   * Counts the user's turns. The quick bar calls `supersede` once at the start of each one,
+   * including turns that go straight to the assistant and never reach `handleUtterance`. That
+   * is how the app knows a question came in between its offer and a later "yes".
+   */
+  const turnRef = useRef(0);
 
   const cancelClearTimer = useCallback(() => {
     if (clearTimerRef.current) {
@@ -157,6 +193,17 @@ export function useScreenActions() {
     pendingRef.current = null;
     hideOverlay();
   }, [hideOverlay]);
+
+  /**
+   * A newer turn has started: a local command still in flight drops its result instead of
+   * outlining or pressing anything. The current outline and what "it" refers to stay. Call it
+   * once at the start of every turn: it also counts turns, so an offer the app made is only
+   * answered by the turn right after it.
+   */
+  const supersede = useCallback(() => {
+    runIdRef.current += 1;
+    turnRef.current += 1;
+  }, []);
 
   const showOverlay = useCallback(
     async (
@@ -190,32 +237,14 @@ export function useScreenActions() {
     [cancelClearTimer]
   );
 
-  const setPending = useCallback(
-    (
-      spot: TargetSpot,
-      ui: UiInspectionResult,
-      offeredClick: boolean,
-      alternatives: TargetSpot[] = []
-    ) => {
-      pendingRef.current = {
-        ...spot,
-        pid: ui.app.pid,
-        monitor: ui.monitor,
-        shownAtMs: Date.now(),
-        offeredClick,
-        alternatives,
-      };
-    },
-    []
-  );
-
   const pressSpot = useCallback(
     async (
       spot: TargetSpot,
       pid: number,
       monitor: MonitorLogicalBounds,
+      origin: PendingTarget["origin"],
       runId: number
-    ): Promise<ScreenCommandOutcome> => {
+    ): Promise<LocalOutcome> => {
       if (!pid) {
         pendingRef.current = null;
         await showOverlay(spot, monitor, "guide", screenHints.here, HIGHLIGHT_LINGER_MS);
@@ -223,8 +252,8 @@ export function useScreenActions() {
       }
 
       await showOverlay(spot, monitor, "pilot", screenHints.clicking, CLICKED_LINGER_MS + 1_500);
-      // Cancelled (Escape, bar closed) while the highlight was going up: do not click.
-      if (runIdRef.current !== runId) return handled("");
+      // Cancelled (Escape, bar closed, a newer turn) while the highlight was going up: do not click.
+      if (runIdRef.current !== runId) return notATurn();
 
       let result: ElementActivationResult;
       try {
@@ -235,9 +264,13 @@ export function useScreenActions() {
       } catch {
         result = { ok: false, method: "none", reason: "failed" };
       }
+      const superseded = runIdRef.current !== runId;
 
       if (result.ok) {
+        // Pressed and done with, even if a newer turn started meanwhile: a later "yes" or
+        // "click it" must not press it a second time.
         pendingRef.current = null;
+        if (superseded) return notATurn();
         void showOverlay(spot, monitor, "pilot", screenHints.clicked, CLICKED_LINGER_MS);
         return handled(
           result.method === "press_unconfirmed"
@@ -246,6 +279,9 @@ export function useScreenActions() {
         );
       }
 
+      // Something newer took over during the press. Leave what it set up alone.
+      if (superseded) return notATurn();
+
       // Leave it highlighted so the user can see what was meant and ask again.
       pendingRef.current = {
         ...spot,
@@ -253,6 +289,8 @@ export function useScreenActions() {
         monitor,
         shownAtMs: Date.now(),
         offeredClick: false,
+        offerTurn: turnRef.current,
+        origin,
         alternatives: [],
       };
       void showOverlay(spot, monitor, "confirm", screenHints.failed, HIGHLIGHT_LINGER_MS);
@@ -263,7 +301,7 @@ export function useScreenActions() {
 
   /** "click it": make sure the highlighted element is still there, then press it. */
   const pressPending = useCallback(
-    async (pending: PendingTarget, runId: number): Promise<ScreenCommandOutcome> => {
+    async (pending: PendingTarget, runId: number): Promise<LocalOutcome> => {
       const labelTokens = tokenizeLabel(pending.label);
 
       let ui: UiInspectionResult;
@@ -274,11 +312,15 @@ export function useScreenActions() {
       } catch {
         return handled(screenReplies.screenUnreadable());
       }
-      if (runIdRef.current !== runId) return handled("");
+      if (runIdRef.current !== runId) return notATurn();
 
       // The same label, closest to where it was highlighted. The screen may have scrolled.
       let refound: { rect: LogicalRect; bounds: LogicalRect; distance: number } | null = null;
       for (const el of ui.elements) {
+        // Text read off the screen is never pressed, and a control found through Accessibility
+        // must be found that way again, not guessed from the screen image.
+        if (el.role === "text") continue;
+        if (pending.source === "ax" && el.source !== "ax") continue;
         const { score } = scoreLabelMatch(labelTokens, tokenizeLabel(el.label));
         if (score < EXACT_ENOUGH_SCORE) continue;
         // Same element, possibly resized: if its size changed a lot it is not the same thing.
@@ -301,6 +343,7 @@ export function useScreenActions() {
         { ...pending, rect: refound.rect, elementBounds: refound.bounds },
         ui.app.pid,
         ui.monitor,
+        pending.origin,
         // `clear()` was not called on this path, so the run id is unchanged.
         runId
       );
@@ -309,16 +352,32 @@ export function useScreenActions() {
   );
 
   const runCommand = useCallback(
-    async (text: string, context: ScreenCommandContext): Promise<ScreenCommandOutcome> => {
+    async (text: string, context: ScreenCommandContext): Promise<LocalOutcome> => {
       const intent = parseScreenIntent(text);
       if (!intent) return NOT_HANDLED;
+
+      // A command that was replaced drops its result at its next step. Let it get there first,
+      // so two commands never touch the screen at once and this one sees what it left behind.
+      // If it is stuck, the busy check below answers instead of waiting forever.
+      const earlier = inflightRef.current;
+      if (earlier && earlier.runId !== runIdRef.current) {
+        await Promise.race([
+          earlier.done,
+          new Promise<void>((resolve) => setTimeout(resolve, SUPERSEDED_WAIT_MS)),
+        ]);
+      }
 
       const now = Date.now();
       const pending = pendingRef.current;
       const pendingAgeMs = pending ? now - pending.shownAtMs : Infinity;
       const livePending = pending && pendingAgeMs <= PENDING_CLICK_WINDOW_MS ? pending : null;
+      // Only the turn right after the offer can answer it. If anything was said in between, it
+      // went to the assistant, which may have asked its own question; a "yes" now answers that.
       const canConfirmWithYes =
-        pending !== null && pending.offeredClick && pendingAgeMs <= CONFIRM_WINDOW_MS;
+        pending !== null &&
+        pending.offeredClick &&
+        pendingAgeMs <= CONFIRM_WINDOW_MS &&
+        turnRef.current - pending.offerTurn <= 1;
 
       if (intent.kind === "dismiss") {
         if (intent.explicit) {
@@ -335,10 +394,12 @@ export function useScreenActions() {
 
       if (intent.kind === "next-match") {
         if (!livePending) return NOT_HANDLED;
-        if (livePending.alternatives.length === 0) {
-          return handled(screenReplies.onlyMatch(livePending.label));
-        }
-        const [next, ...rest] = livePending.alternatives;
+        const choices = livePending.alternatives.filter((spot) => spot.role !== "text");
+        // No other control with exactly this name. The shortcut only knows exact names, so
+        // whatever else the user may mean is for the assistant to find: it sees every control
+        // on screen. It also picked an outline of its own from that whole list.
+        if (choices.length === 0) return NOT_HANDLED;
+        const [next, ...rest] = choices;
         const current: TargetSpot = {
           label: livePending.label,
           role: livePending.role,
@@ -350,7 +411,9 @@ export function useScreenActions() {
           ...livePending,
           ...next,
           shownAtMs: now,
-          offeredClick: true,
+          // Only controls the app itself found by their exact name are offered for a "yes".
+          offeredClick: livePending.origin === "shortcut",
+          offerTurn: turnRef.current,
           alternatives: [...rest, current],
         };
         await showOverlay(
@@ -363,9 +426,20 @@ export function useScreenActions() {
         return handled(screenReplies.nextMatch(describePosition(next.rect, livePending.monitor)));
       }
 
-      // A bare "yes" is only consent right after the app itself offered to click.
-      if (intent.kind === "click-pending" && !intent.explicit && !canConfirmWithYes) {
-        return NOT_HANDLED;
+      let pressTarget: PendingTarget | null = null;
+      if (intent.kind === "click-pending") {
+        // A bare "yes" is only consent right after the app itself offered to click.
+        if (!intent.explicit && !canConfirmWithYes) return NOT_HANDLED;
+        pressTarget = intent.explicit ? livePending : pending;
+        // Nothing is outlined, so "it" is something from the conversation; the assistant has
+        // that context and can work out what is meant. Text read off the screen is not a
+        // control. Files and folders are never pressed here, since pressing one may open it
+        // (see `mayPressLocally`): the assistant selects it with one pointer click, or opens it
+        // with its open tool, which checks for apps, installers and scripts first. "open it"
+        // on a list row (a mail message, a row in a file list) goes to that open tool too.
+        if (!pressTarget || !mayPressLocally(pressTarget.role, intent.wantsOpen)) {
+          return NOT_HANDLED;
+        }
       }
 
       // Everything below can end in a click. If the "command" is just words the app was saying
@@ -376,32 +450,31 @@ export function useScreenActions() {
         context.recentlySpokenByApp &&
         isLikelyEchoOf(text, context.recentlySpokenByApp)
       ) {
-        return handled(screenReplies.possibleEcho());
+        return notATurn(screenReplies.possibleEcho());
       }
 
-      if (busyRef.current) {
+      if (inflightRef.current) {
         // A previous command is still touching the screen; do not stack a second action on it.
-        return handled(screenReplies.busy());
+        return notATurn(screenReplies.busy());
       }
 
       const runId = ++runIdRef.current;
-      busyRef.current = true;
+      let finish = () => {};
+      const done = new Promise<void>((resolve) => {
+        finish = resolve;
+      });
+      inflightRef.current = { runId, done };
       try {
         if (intent.kind === "click-pending") {
-          const target = intent.explicit ? livePending : pending;
-          if (!target) {
-            // Nothing is outlined, so "it" is something from the conversation. The assistant
-            // has that context and can work out what is meant.
-            return NOT_HANDLED;
-          }
-          return await pressPending(target, runId);
+          return pressTarget ? await pressPending(pressTarget, runId) : NOT_HANDLED;
         }
 
         // "show me X" / "click X". Handled here only in the plain case: the user used a
-        // direct verb and exactly one control on screen carries that name. That is instant
-        // and needs no model. Everything else — "open", "go to", "take me to", a near miss,
-        // several matches, or a name that is nowhere on screen — goes to the assistant, which
-        // sees the whole list of controls and has tools to point at them and press them.
+        // direct verb and exactly one control on screen carries exactly that name. That is
+        // instant and needs no model. Everything else — "open", "go to", "take me to", a near
+        // miss, several matches, text read off the screen, or a name that is nowhere on
+        // screen — goes to the assistant, which sees the whole list of controls and has tools
+        // to point at them and press them.
         if (intent.kind === "click" && intent.soft) return NOT_HANDLED;
 
         let ui: UiInspectionResult;
@@ -410,29 +483,41 @@ export function useScreenActions() {
         } catch {
           return NOT_HANDLED;
         }
-        if (runIdRef.current !== runId) return handled("");
+        if (runIdRef.current !== runId) return notATurn();
 
-        const sure = topCandidates(
-          rankElements(ui.elements, intent.target, intent.roleHint),
-          SHORTCUT_MIN_SCORE
-        );
-        if (sure.length !== 1) return NOT_HANDLED;
-        const spot = toSpot(sure[0]);
+        // Matched on the words as said, role words included: "click copy link" must not press
+        // a button called "Copy" just because "link" can also be a role word.
+        const pick = pickExactControl(ui.elements, intent.spoken, intent.roleHint);
+        if (!pick) return NOT_HANDLED;
+        const spot = spotOf(pick.element);
+        // "click report" on a file or folder: pressing it here may open it, while one click
+        // must only select it. The assistant does that with the pointer. "show" stays here.
+        if (intent.kind === "click" && !mayPressLocally(spot.role, false)) return NOT_HANDLED;
 
         if (intent.kind === "show") {
-          setPending(spot, ui, true);
+          pendingRef.current = {
+            ...spot,
+            pid: ui.app.pid,
+            monitor: ui.monitor,
+            shownAtMs: Date.now(),
+            offeredClick: true,
+            offerTurn: turnRef.current,
+            origin: "shortcut",
+            alternatives: pick.others.map(spotOf),
+          };
           await showOverlay(spot, ui.monitor, "guide", screenHints.offerClick, HIGHLIGHT_LINGER_MS);
           return handled(
             screenReplies.highlighted(spot.label, describePosition(spot.rect, ui.monitor))
           );
         }
 
-        return await pressSpot(spot, ui.app.pid, ui.monitor, runId);
+        return await pressSpot(spot, ui.app.pid, ui.monitor, "shortcut", runId);
       } finally {
-        busyRef.current = false;
+        if (inflightRef.current?.runId === runId) inflightRef.current = null;
+        finish();
       }
     },
-    [clear, pressPending, pressSpot, setPending, showOverlay]
+    [clear, pressPending, pressSpot, showOverlay]
   );
 
   /**
@@ -442,52 +527,24 @@ export function useScreenActions() {
   const handleUtterance = useCallback(
     async (text: string, context: ScreenCommandContext = {}): Promise<ScreenCommandOutcome> => {
       const outcome = await runCommand(text, context);
+      if (outcome.handled && outcome.userTurn) {
+        // This turn was answered here, not by the assistant. A press the assistant asked
+        // permission for earlier must not be allowed later by an unrelated "ok".
+        void invoke("forget_screen_approval").catch(() => {});
+      }
       if (!outcome.handled && pendingRef.current) {
         // The conversation moved on to the assistant. A later "yes" answers the assistant,
         // not the app's earlier offer; an explicit "click it" still works.
         pendingRef.current.offeredClick = false;
       }
-      return outcome;
+      return { handled: outcome.handled, reply: outcome.reply };
     },
     [runCommand]
   );
 
   /**
-   * After the assistant answers a question about the screen, highlight the first control it
-   * named in quotes, if that control is really there. Guidance only: this never clicks, and a
-   * plain "yes" afterwards is not treated as permission to click.
-   */
-  const guideFromAssistantReply = useCallback(
-    async (replyText: string): Promise<void> => {
-      const labels = extractQuotedLabels(replyText);
-      if (labels.length === 0 || busyRef.current) return;
-
-      const runId = runIdRef.current;
-      let ui: UiInspectionResult;
-      try {
-        ui = await invoke<UiInspectionResult>("inspect_active_ui", { includeText: true });
-      } catch {
-        return;
-      }
-      // The user moved on (new command, cleared, closed) while the screen was being read.
-      if (runIdRef.current !== runId || busyRef.current) return;
-
-      for (const label of labels) {
-        const candidates = topCandidates(rankElements(ui.elements, label, null), GUIDE_MIN_SCORE);
-        if (candidates.length === 0) continue;
-
-        const first = toSpot(candidates[0]);
-        setPending(first, ui, false, candidates.slice(1).map(toSpot));
-        await showOverlay(first, ui.monitor, "guide", screenHints.nextStep, HIGHLIGHT_LINGER_MS);
-        return;
-      }
-    },
-    [setPending, showOverlay]
-  );
-
-  /**
    * Shows what the assistant just did on screen with its tools, and remembers the control so
-   * the user can follow up with "click it".
+   * the user can follow up with "click it". Nothing it outlines is offered for a bare "yes".
    */
   const applyAgentAction = useCallback(
     async (action: ScreenAgentAction): Promise<void> => {
@@ -501,37 +558,28 @@ export function useScreenActions() {
         elementBounds: action.elementBounds,
         source: action.source === "ocr" ? "ocr" : "ax",
       };
-      const remember = (offeredClick: boolean) => {
-        pendingRef.current = {
-          ...spot,
-          pid: action.pid,
-          monitor: action.monitor,
-          shownAtMs: Date.now(),
-          offeredClick,
-          alternatives: [],
-        };
-      };
-
-      if (action.kind === "clicked") {
-        pendingRef.current = null;
-        await showOverlay(spot, action.monitor, "pilot", screenHints.clicked, CLICKED_LINGER_MS);
-        return;
-      }
-      if (action.kind === "failed") {
-        remember(false);
-        await showOverlay(spot, action.monitor, "confirm", screenHints.failed, HIGHLIGHT_LINGER_MS);
-        return;
-      }
-      if (action.kind === "confirm") {
-        // The assistant wanted to press something that sends, pays for or deletes, and the
-        // user had not asked for that by name. It is only outlined; a plain "yes" from the
-        // user now presses it, through the same checked path as "click it".
-        remember(true);
-        await showOverlay(spot, action.monitor, "confirm", screenHints.confirmSpot, HIGHLIGHT_LINGER_MS);
-        return;
-      }
-      remember(false);
-      await showOverlay(spot, action.monitor, "guide", screenHints.offerClick, HIGHLIGHT_LINGER_MS);
+      const view = agentActionView(action.kind, action.role);
+      // Not remembering a confirm outline also drops any older one, so the user's "yes" or
+      // "click it" goes to the assistant and cannot press some earlier outline instead.
+      pendingRef.current = view.remember
+        ? {
+            ...spot,
+            pid: action.pid,
+            monitor: action.monitor,
+            shownAtMs: Date.now(),
+            offeredClick: false,
+            offerTurn: turnRef.current,
+            origin: "assistant",
+            alternatives: [],
+          }
+        : null;
+      await showOverlay(
+        spot,
+        action.monitor,
+        view.style,
+        view.hint,
+        view.brief ? CLICKED_LINGER_MS : HIGHLIGHT_LINGER_MS
+      );
     },
     [showOverlay]
   );
@@ -546,5 +594,5 @@ export function useScreenActions() {
     };
   }, []);
 
-  return { handleUtterance, guideFromAssistantReply, applyAgentAction, clear };
+  return { handleUtterance, applyAgentAction, clear, supersede };
 }

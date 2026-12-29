@@ -251,12 +251,61 @@ export interface VoiceStatus {
   speechStatus?: string;
   onDeviceSttAvailable: boolean;
   platform: string;
+  /** Who turns speech into text: a local Whisper model, the OS recognizer, or the WebView's. */
+  sttEngine?: "whisper" | "system" | "browser";
+  /** The fields below only mean something when `sttEngine` is "whisper". */
+  whisperEngineAvailable?: boolean;
+  whisperModelReady?: boolean;
+  whisperModelName?: string;
+  whisperModelBytes?: number;
 }
 
 export interface VoiceTranscriptPayload {
   windowLabel: string;
   text: string;
   isFinal: boolean;
+  engine?: "whisper" | "system";
+  /** Whisper: the assistant was speaking while this was recorded, so it may be its own voice. */
+  duringTts?: boolean;
+  /** Whisper: the user had already been recognised as interrupting. */
+  userUnlocked?: boolean;
+  /** Whisper: recorded through the echo-cancelling microphone path. */
+  echoCancelled?: boolean;
+  /** Whisper: how much of the recording was actual sound, in milliseconds. */
+  voicedMs?: number;
+}
+
+/** What voice chat still needs before a local Whisper model can transcribe. */
+export type SpeechSetupNeed = "engine-missing" | "model-missing";
+
+export interface SpeechModelProgress {
+  downloaded: number;
+  total: number;
+  status: "downloading" | "verifying" | "ready" | "cancelled" | "error";
+  message?: string | null;
+}
+
+/**
+ * Something the assistant did on the user's screen with its `screen_click` /
+ * `screen_highlight` tools. Sent by the backend so the quick bar can outline the control and
+ * remember it for a follow-up such as "click it".
+ */
+export interface ScreenAgentAction {
+  requestId: string;
+  /**
+   * "highlight": pointed at, not pressed. "confirm": the assistant wanted to press a control
+   * that sends, pays for or deletes something and the user has to say yes first.
+   * "clicked" / "failed": outcome of a press.
+   */
+  kind: "highlight" | "confirm" | "clicked" | "failed";
+  label: string;
+  role: string;
+  rect: LogicalRect;
+  elementBounds: LogicalRect;
+  source: string;
+  pid: number;
+  monitor: MonitorLogicalBounds;
+  reason?: string;
 }
 
 export interface VoiceLevelPayload {

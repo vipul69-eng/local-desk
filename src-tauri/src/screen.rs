@@ -120,6 +120,13 @@ pub(crate) fn capture_monitor_raw(target: &ResolvedMonitor) -> Result<RawScreenC
     platform_capture_monitor(target, false)
 }
 
+/// Same capture, plus the full-resolution copy used for reading small on-screen text.
+pub(crate) fn capture_monitor_for_text(
+    target: &ResolvedMonitor,
+) -> Result<RawScreenCapture, String> {
+    platform_capture_monitor(target, true)
+}
+
 // ---------------- TAURI COMMANDS ----------------
 
 #[tauri::command]

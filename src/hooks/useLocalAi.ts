@@ -99,6 +99,7 @@ export function useLocalAi() {
   const [messages, setMessages] = useState<UiChatMessage[]>([]);
   const messagesRef = useRef<UiChatMessage[]>([]);
   const [isStreaming, setIsStreaming] = useState(false);
+  const isStreamingRef = useRef(false);
   const [timers, setTimers] = useState<TimerUpdatePayload[]>([]);
 
   const updateMessages = useCallback(
@@ -445,7 +446,7 @@ export function useLocalAi() {
     [isStreaming, updateMessages]
   );
 
-  const sendMessage = useCallback(
+const sendMessage = useCallback(
     async (
       rawText: string,
       attachedFiles: AttachedFile[] = [],
@@ -453,8 +454,23 @@ export function useLocalAi() {
       voiceMode = false
     ) => {
       const text = rawText.trim();
-      if ((!text && attachedFiles.length === 0 && images.length === 0) || isStreaming) {
+      if (!text && attachedFiles.length === 0 && images.length === 0) {
         return;
+      }
+
+      if (isStreamingRef.current) {
+        if (!voiceMode) return;
+        // Barge-in safety: abort any lingering stream so the new spoken prompt proceeds immediately
+        const prevId = activeRequestIdRef.current;
+        activeRequestIdRef.current = null;
+        isStreamingRef.current = false;
+        setIsStreaming(false);
+        updateMessages((prev) =>
+          prev.filter(
+            (m) => !(m.id === prevId && m.role === "assistant" && m.content.trim().length === 0)
+          )
+        );
+        await invoke("stop_chat_stream").catch(() => {});
       }
 
       setError(null);
@@ -508,6 +524,7 @@ export function useLocalAi() {
 
       activeRequestIdRef.current = assistantId;
       updateMessages(() => [...priorNonEmpty, userMsgForUi, assistantPlaceholder]);
+      isStreamingRef.current = true;
       setIsStreaming(true);
 
       void persistSnapshot(currentMeta, [...priorNonEmpty, userMsgForUi]);
@@ -526,9 +543,10 @@ export function useLocalAi() {
       } catch (err) {
         if (activeRequestIdRef.current === assistantId) {
           activeRequestIdRef.current = null;
+          isStreamingRef.current = false;
+          setIsStreaming(false);
         }
         setError(toFriendlyError(String(err)));
-        setIsStreaming(false);
         updateMessages((prev) =>
           prev.filter((m) => !(m.id === assistantId && m.content.trim().length === 0))
         );
@@ -537,7 +555,6 @@ export function useLocalAi() {
     [
       allowOnlineTools,
       assistantMode,
-      isStreaming,
       language.name,
       persistSnapshot,
       updateMessages,
@@ -546,14 +563,21 @@ export function useLocalAi() {
   );
 
   const stopGeneration = useCallback(async () => {
+    const cancelledId = activeRequestIdRef.current;
     activeRequestIdRef.current = null;
+    isStreamingRef.current = false;
+    setIsStreaming(false);
+    updateMessages((prev) =>
+      prev.filter(
+        (m) => !(m.id === cancelledId && m.role === "assistant" && m.content.trim().length === 0)
+      )
+    );
     try {
       await invoke("stop_chat_stream");
     } finally {
-      setIsStreaming(false);
       void persistSnapshot(activeThreadMetaRef.current, messagesRef.current);
     }
-  }, [persistSnapshot]);
+  }, [persistSnapshot, updateMessages]);
 
   const dismissTimer = useCallback((id: number) => {
     setTimers((prev) => prev.filter((t) => t.id !== id));

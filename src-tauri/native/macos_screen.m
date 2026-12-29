@@ -15,9 +15,20 @@
 #include <unistd.h>
 
 static char *dup_nsstring(NSString *str) {
-    if (!str) return NULL;
+    if (!str || str.length == 0) return NULL;
     const char *utf8 = [str UTF8String];
     return utf8 ? strdup(utf8) : NULL;
+}
+
+static BOOL is_system_chrome_owner(NSString *ownerName) {
+    if (!ownerName || ownerName.length == 0) return YES;
+    return [ownerName isEqualToString:@"Window Server"] ||
+           [ownerName isEqualToString:@"Dock"] ||
+           [ownerName isEqualToString:@"Control Center"] ||
+           [ownerName isEqualToString:@"Notification Center"] ||
+           [ownerName isEqualToString:@"Wallpaper"] ||
+           [ownerName isEqualToString:@"SystemUIServer"] ||
+           [ownerName isEqualToString:@"Spotlight"];
 }
 
 // Fallback single-frame SCStream delegate for macOS 12.3–13.x (SCScreenshotManager is macOS 14.0+)
@@ -81,16 +92,42 @@ API_AVAILABLE(macos(12.3))
 
 @end
 
-// Resolves the topmost visible application that is not Local Desk, preferring the target display
-static NSString *resolve_frontmost_external_app_name(CGRect targetDisplayBounds) {
+// Resolves the target display, frontmost non-Local-Desk app name, and active window/tab title.
+static void resolve_target_display_and_front_window(
+    CGDirectDisplayID cursorDisplayID,
+    CGDirectDisplayID *outTargetDisplayID,
+    NSString **outAppName,
+    NSString **outWindowTitle,
+    uint32_t *outMatchedWindowID
+) {
     pid_t selfPid = getpid();
+    CGDirectDisplayID chosenDisplay = cursorDisplayID;
+    NSString *resolvedApp = nil;
+    NSString *resolvedTitle = nil;
+    uint32_t resolvedWinID = 0;
+
+    NSRunningApplication *workspaceFront = [[NSWorkspace sharedWorkspace] frontmostApplication];
+    pid_t activeExternalPid =
+        (workspaceFront && workspaceFront.processIdentifier != selfPid)
+            ? workspaceFront.processIdentifier
+            : 0;
+
+    CGRect cursorDisplayBounds = CGDisplayBounds(cursorDisplayID);
 
     CFArrayRef winList = CGWindowListCopyWindowInfo(
         kCGWindowListOptionOnScreenOnly | kCGWindowListExcludeDesktopElements,
         kCGNullWindowID
     );
 
-    NSString *fallbackAnyDisplay = nil;
+    NSString *onCursorApp = nil;
+    NSString *onCursorTitle = nil;
+    uint32_t onCursorWinID = 0;
+
+    NSString *anyDisplayApp = nil;
+    NSString *anyDisplayTitle = nil;
+    uint32_t anyDisplayWinID = 0;
+    CGRect anyDisplayWinRect = CGRectZero;
+
     if (winList) {
         NSArray *windows = CFBridgingRelease(winList);
         for (NSDictionary *entry in windows) {
@@ -129,31 +166,76 @@ static NSString *resolve_frontmost_external_app_name(CGRect targetDisplayBounds)
             } else {
                 ownerName = entry[(__bridge NSString *)kCGWindowOwnerName];
             }
-
-            if (!ownerName || ownerName.length == 0) {
-                continue;
-            }
-            if ([ownerName isEqualToString:@"Window Server"] ||
-                [ownerName isEqualToString:@"Dock"]) {
+            if (is_system_chrome_owner(ownerName)) {
                 continue;
             }
 
-            if (!fallbackAnyDisplay) {
-                fallbackAnyDisplay = ownerName;
+            NSString *winTitle = entry[(__bridge NSString *)kCGWindowName];
+            uint32_t winID = [entry[(__bridge NSString *)kCGWindowNumber] unsignedIntValue];
+
+            // If an external app (e.g. Safari) currently owns macOS focus, lock directly onto its topmost window
+            if (activeExternalPid > 0 && ownerPid == activeExternalPid) {
+                resolvedApp = ownerName;
+                resolvedTitle = winTitle;
+                resolvedWinID = winID;
+
+                CGPoint winCenter = CGPointMake(CGRectGetMidX(winRect), CGRectGetMidY(winRect));
+                CGDirectDisplayID winDisplay = 0;
+                uint32_t count = 0;
+                if (CGGetDisplaysWithPoint(winCenter, 1, &winDisplay, &count) == kCGErrorSuccess &&
+                    count > 0) {
+                    chosenDisplay = winDisplay;
+                }
+                break;
             }
-            if (!CGRectIsEmpty(targetDisplayBounds) &&
-                CGRectIntersectsRect(targetDisplayBounds, winRect)) {
-                return ownerName;
+
+            if (!anyDisplayApp) {
+                anyDisplayApp = ownerName;
+                anyDisplayTitle = winTitle;
+                anyDisplayWinID = winID;
+                anyDisplayWinRect = winRect;
+            }
+
+            if (!onCursorApp &&
+                !CGRectIsEmpty(cursorDisplayBounds) &&
+                CGRectIntersectsRect(cursorDisplayBounds, winRect)) {
+                onCursorApp = ownerName;
+                onCursorTitle = winTitle;
+                onCursorWinID = winID;
             }
         }
     }
 
-    NSRunningApplication *front = [[NSWorkspace sharedWorkspace] frontmostApplication];
-    if (front && front.processIdentifier != selfPid && front.localizedName.length > 0) {
-        return front.localizedName;
+    if (!resolvedApp) {
+        if (onCursorApp) {
+            resolvedApp = onCursorApp;
+            resolvedTitle = onCursorTitle;
+            resolvedWinID = onCursorWinID;
+            chosenDisplay = cursorDisplayID;
+        } else if (anyDisplayApp) {
+            resolvedApp = anyDisplayApp;
+            resolvedTitle = anyDisplayTitle;
+            resolvedWinID = anyDisplayWinID;
+
+            CGPoint winCenter =
+                CGPointMake(CGRectGetMidX(anyDisplayWinRect), CGRectGetMidY(anyDisplayWinRect));
+            CGDirectDisplayID winDisplay = 0;
+            uint32_t count = 0;
+            if (CGGetDisplaysWithPoint(winCenter, 1, &winDisplay, &count) == kCGErrorSuccess &&
+                count > 0) {
+                chosenDisplay = winDisplay;
+            }
+        } else if (activeExternalPid > 0 && workspaceFront.localizedName.length > 0) {
+            resolvedApp = workspaceFront.localizedName;
+        } else {
+            resolvedApp = @"Desktop";
+        }
     }
 
-    return fallbackAnyDisplay ?: @"Desktop";
+    if (outTargetDisplayID) *outTargetDisplayID = chosenDisplay;
+    if (outAppName) *outAppName = resolvedApp ?: @"Desktop";
+    if (outWindowTitle) *outWindowTitle = resolvedTitle;
+    if (outMatchedWindowID) *outMatchedWindowID = resolvedWinID;
 }
 
 static CGImageRef downscale_cgimage_if_needed(CGImageRef src, uint32_t max_dim) {
@@ -192,6 +274,46 @@ static CGImageRef downscale_cgimage_if_needed(CGImageRef src, uint32_t max_dim) 
     CGImageRef scaled = CGBitmapContextCreateImage(ctx);
     CGContextRelease(ctx);
     return scaled ? scaled : CGImageRetain(src);
+}
+
+static uint8_t *encode_cgimage_to_jpeg_malloc(
+    CGImageRef image,
+    double quality,
+    size_t *out_len
+) {
+    if (out_len) *out_len = 0;
+    if (!image) return NULL;
+
+    NSMutableData *jpegData = [NSMutableData data];
+    CGImageDestinationRef dest = CGImageDestinationCreateWithData(
+        (__bridge CFMutableDataRef)jpegData,
+        CFSTR("public.jpeg"),
+        1,
+        NULL
+    );
+    if (!dest) {
+        return NULL;
+    }
+
+    double clampedQuality = fmax(0.3, fmin(0.95, quality));
+    NSDictionary *props = @{
+        (__bridge NSString *)kCGImageDestinationLossyCompressionQuality: @(clampedQuality)
+    };
+    CGImageDestinationAddImage(dest, image, (__bridge CFDictionaryRef)props);
+    BOOL finalized = CGImageDestinationFinalize(dest);
+    CFRelease(dest);
+
+    if (!finalized || jpegData.length == 0) {
+        return NULL;
+    }
+
+    uint8_t *buf = (uint8_t *)malloc(jpegData.length);
+    if (!buf) {
+        return NULL;
+    }
+    memcpy(buf, jpegData.bytes, jpegData.length);
+    if (out_len) *out_len = jpegData.length;
+    return buf;
 }
 
 void macos_check_screen_permissions(
@@ -245,17 +367,29 @@ uint8_t *macos_capture_screen_jpeg(
     double logical_center_x,
     double logical_center_y,
     uint32_t max_dim,
+    uint32_t ocr_max_dim,
     double jpeg_quality,
     size_t *out_jpeg_len,
+    uint8_t **out_ocr_jpeg,
+    size_t *out_ocr_jpeg_len,
     uint32_t *out_width,
     uint32_t *out_height,
+    double *out_mon_x,
+    double *out_mon_y,
+    double *out_mon_w,
+    double *out_mon_h,
+    double *out_mon_scale,
     char **out_frontmost_app,
+    char **out_window_title,
     char **out_error
 ) {
     if (out_jpeg_len) *out_jpeg_len = 0;
+    if (out_ocr_jpeg) *out_ocr_jpeg = NULL;
+    if (out_ocr_jpeg_len) *out_ocr_jpeg_len = 0;
     if (out_width) *out_width = 0;
     if (out_height) *out_height = 0;
     if (out_frontmost_app) *out_frontmost_app = NULL;
+    if (out_window_title) *out_window_title = NULL;
     if (out_error) *out_error = NULL;
 
     @autoreleasepool {
@@ -269,20 +403,27 @@ uint8_t *macos_capture_screen_jpeg(
         }
 
         if (@available(macOS 12.3, *)) {
-            CGDirectDisplayID targetDisplayID = CGMainDisplayID();
+            CGDirectDisplayID cursorDisplayID = CGMainDisplayID();
             uint32_t matchCount = 0;
             CGDirectDisplayID matchedDisplay = 0;
             CGPoint probe = CGPointMake(logical_center_x, logical_center_y);
             if (CGGetDisplaysWithPoint(probe, 1, &matchedDisplay, &matchCount) == kCGErrorSuccess &&
                 matchCount > 0) {
-                targetDisplayID = matchedDisplay;
+                cursorDisplayID = matchedDisplay;
             }
 
-            CGRect displayBounds = CGDisplayBounds(targetDisplayID);
-            NSString *frontAppName = resolve_frontmost_external_app_name(displayBounds);
-            if (out_frontmost_app) {
-                *out_frontmost_app = dup_nsstring(frontAppName);
-            }
+            CGDirectDisplayID targetDisplayID = cursorDisplayID;
+            NSString *frontAppName = nil;
+            NSString *frontWindowTitle = nil;
+            uint32_t matchedWindowID = 0;
+
+            resolve_target_display_and_front_window(
+                cursorDisplayID,
+                &targetDisplayID,
+                &frontAppName,
+                &frontWindowTitle,
+                &matchedWindowID
+            );
 
             __block SCShareableContent *shareable = nil;
             __block NSError *shareErr = nil;
@@ -312,6 +453,23 @@ uint8_t *macos_capture_screen_jpeg(
                 return NULL;
             }
 
+            // Backfill or refresh active window title from ScreenCaptureKit's live SCWindow list
+            if ((!frontWindowTitle || frontWindowTitle.length == 0) && matchedWindowID != 0) {
+                for (SCWindow *w in shareable.windows) {
+                    if (w.windowID == matchedWindowID && w.title.length > 0) {
+                        frontWindowTitle = w.title;
+                        break;
+                    }
+                }
+            }
+
+            if (out_frontmost_app) {
+                *out_frontmost_app = dup_nsstring(frontAppName ?: @"Desktop");
+            }
+            if (out_window_title && frontWindowTitle.length > 0) {
+                *out_window_title = dup_nsstring(frontWindowTitle);
+            }
+
             SCDisplay *scDisplay = nil;
             for (SCDisplay *d in shareable.displays) {
                 if (d.displayID == targetDisplayID) {
@@ -329,7 +487,22 @@ uint8_t *macos_capture_screen_jpeg(
                 return NULL;
             }
 
-            // Exclude all windows owned by our own Local Desk process (main, quick-bar, etc.)
+            CGRect actualBounds = CGDisplayBounds(scDisplay.displayID);
+            size_t pixelW = CGDisplayPixelsWide(scDisplay.displayID);
+            size_t pixelH = CGDisplayPixelsHigh(scDisplay.displayID);
+            double logicalW = actualBounds.size.width > 1.0 ? actualBounds.size.width : (double)scDisplay.width;
+            double logicalH = actualBounds.size.height > 1.0 ? actualBounds.size.height : (double)scDisplay.height;
+            double nativeW = (pixelW > 0) ? (double)pixelW : fmax(1.0, logicalW * 2.0);
+            double nativeH = (pixelH > 0) ? (double)pixelH : fmax(1.0, logicalH * 2.0);
+            double displayScale = (logicalW > 0.0) ? (nativeW / logicalW) : 2.0;
+
+            if (out_mon_x) *out_mon_x = actualBounds.origin.x;
+            if (out_mon_y) *out_mon_y = actualBounds.origin.y;
+            if (out_mon_w) *out_mon_w = fmax(1.0, logicalW);
+            if (out_mon_h) *out_mon_h = fmax(1.0, logicalH);
+            if (out_mon_scale) *out_mon_scale = (displayScale > 0.25) ? displayScale : 1.0;
+
+            // Exclude all windows owned by our own Local Desk process (`main`, `quick-bar`, etc.)
             pid_t selfPid = getpid();
             NSMutableArray<SCRunningApplication *> *selfApps = [NSMutableArray array];
             for (SCRunningApplication *app in shareable.applications) {
@@ -354,23 +527,19 @@ uint8_t *macos_capture_screen_jpeg(
                                                  excludingWindows:selfWindows];
             }
 
-            size_t pixelW = CGDisplayPixelsWide(scDisplay.displayID);
-            size_t pixelH = CGDisplayPixelsHigh(scDisplay.displayID);
-            double nativeW = (pixelW > 0) ? (double)pixelW : fmax(1.0, (double)scDisplay.width * 2.0);
-            double nativeH = (pixelH > 0) ? (double)pixelH : fmax(1.0, (double)scDisplay.height * 2.0);
+            uint32_t llmLimit = (max_dim > 64) ? max_dim : 1280;
+            uint32_t requestedCaptureMax = (ocr_max_dim > llmLimit) ? ocr_max_dim : llmLimit;
+            double longestNative = fmax(nativeW, nativeH);
+            double captureScale = (longestNative > (double)requestedCaptureMax)
+                ? ((double)requestedCaptureMax / longestNative)
+                : 1.0;
 
-            double limit = (max_dim > 64) ? (double)max_dim : 1280.0;
-            double scale = 1.0;
-            double longest = fmax(nativeW, nativeH);
-            if (longest > limit) {
-                scale = limit / longest;
-            }
-            size_t targetW = (size_t)fmax(1.0, round(nativeW * scale));
-            size_t targetH = (size_t)fmax(1.0, round(nativeH * scale));
+            size_t captureW = (size_t)fmax(1.0, round(nativeW * captureScale));
+            size_t captureH = (size_t)fmax(1.0, round(nativeH * captureScale));
 
             SCStreamConfiguration *config = [[SCStreamConfiguration alloc] init];
-            config.width = targetW;
-            config.height = targetH;
+            config.width = captureW;
+            config.height = captureH;
             config.showsCursor = NO;
             config.scalesToFit = YES;
             config.pixelFormat = kCVPixelFormatType_32BGRA;
@@ -422,7 +591,6 @@ uint8_t *macos_capture_screen_jpeg(
                 }
                 rawImage = shotImg;
             } else {
-                // macOS 12.3–13.x single-frame SCStream fallback
                 LocalDeskSingleFrameCapturer *capturer =
                     [[LocalDeskSingleFrameCapturer alloc] init];
                 SCStream *stream = [[SCStream alloc] initWithFilter:filter
@@ -491,9 +659,29 @@ uint8_t *macos_capture_screen_jpeg(
                 }
             }
 
-            CGImageRef finalImage = downscale_cgimage_if_needed(rawImage, max_dim);
+            // 1. Encode high-resolution (~2200px) JPEG specifically for crisp Vision OCR
+            if (out_ocr_jpeg && ocr_max_dim > 0) {
+                CGImageRef ocrImg = downscale_cgimage_if_needed(rawImage, ocr_max_dim);
+                if (ocrImg) {
+                    size_t ocrLen = 0;
+                    uint8_t *ocrBuf = encode_cgimage_to_jpeg_malloc(ocrImg, 0.88, &ocrLen);
+                    CGImageRelease(ocrImg);
+                    if (ocrBuf && ocrLen > 0) {
+                        *out_ocr_jpeg = ocrBuf;
+                        if (out_ocr_jpeg_len) *out_ocr_jpeg_len = ocrLen;
+                    }
+                }
+            }
+
+            // 2. Downscale to compact 1280px JPEG for Gemma 4 E2B multimodal input
+            CGImageRef finalImage = downscale_cgimage_if_needed(rawImage, llmLimit);
             CGImageRelease(rawImage);
             if (!finalImage) {
+                if (out_ocr_jpeg && *out_ocr_jpeg) {
+                    free(*out_ocr_jpeg);
+                    *out_ocr_jpeg = NULL;
+                    if (out_ocr_jpeg_len) *out_ocr_jpeg_len = 0;
+                }
                 if (out_error) {
                     *out_error = strdup("Failed scaling captured display image.");
                 }
@@ -502,47 +690,24 @@ uint8_t *macos_capture_screen_jpeg(
 
             size_t finalW = CGImageGetWidth(finalImage);
             size_t finalH = CGImageGetHeight(finalImage);
-
-            NSMutableData *jpegData = [NSMutableData data];
-            CGImageDestinationRef dest = CGImageDestinationCreateWithData(
-                (__bridge CFMutableDataRef)jpegData,
-                CFSTR("public.jpeg"),
-                1,
-                NULL
-            );
-            if (!dest) {
-                CGImageRelease(finalImage);
-                if (out_error) {
-                    *out_error = strdup("Failed creating JPEG encoder destination.");
-                }
-                return NULL;
-            }
-
-            double clampedQuality = fmax(0.3, fmin(0.95, jpeg_quality));
-            NSDictionary *props = @{
-                (__bridge NSString *)kCGImageDestinationLossyCompressionQuality: @(clampedQuality)
-            };
-            CGImageDestinationAddImage(dest, finalImage, (__bridge CFDictionaryRef)props);
-            BOOL finalized = CGImageDestinationFinalize(dest);
-            CFRelease(dest);
+            size_t llmLen = 0;
+            uint8_t *buf = encode_cgimage_to_jpeg_malloc(finalImage, jpeg_quality, &llmLen);
             CGImageRelease(finalImage);
 
-            if (!finalized || jpegData.length == 0) {
+            if (!buf || llmLen == 0) {
+                if (buf) free(buf);
+                if (out_ocr_jpeg && *out_ocr_jpeg) {
+                    free(*out_ocr_jpeg);
+                    *out_ocr_jpeg = NULL;
+                    if (out_ocr_jpeg_len) *out_ocr_jpeg_len = 0;
+                }
                 if (out_error) {
-                    *out_error = strdup("Failed finalizing captured screen JPEG.");
+                    *out_error = strdup("Failed encoding captured screen JPEG.");
                 }
                 return NULL;
             }
 
-            uint8_t *buf = (uint8_t *)malloc(jpegData.length);
-            if (!buf) {
-                if (out_error) {
-                    *out_error = strdup("Out of memory allocating JPEG buffer.");
-                }
-                return NULL;
-            }
-            memcpy(buf, jpegData.bytes, jpegData.length);
-            if (out_jpeg_len) *out_jpeg_len = jpegData.length;
+            if (out_jpeg_len) *out_jpeg_len = llmLen;
             if (out_width) *out_width = (uint32_t)finalW;
             if (out_height) *out_height = (uint32_t)finalH;
             return buf;

@@ -4,6 +4,9 @@ use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Monitor};
 
 const MAX_CAPTURE_DIM: u32 = 1280;
+#[allow(dead_code)]
+const MAX_OCR_CAPTURE_DIM: u32 = 2200;
+#[allow(dead_code)]
 const CAPTURE_JPEG_QUALITY: f64 = 0.82;
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -32,6 +35,7 @@ pub struct ScreenCapturePayload {
     pub image_height: u32,
     pub monitor: MonitorLogicalBounds,
     pub frontmost_app: String,
+    pub window_title: Option<String>,
     pub ocr_text: Option<String>,
     pub captured_at_ms: i64,
 }
@@ -61,18 +65,25 @@ pub fn find_active_monitor(app: &AppHandle) -> Option<Monitor> {
 
 #[derive(Clone, Debug)]
 pub(crate) struct ResolvedMonitor {
+    #[allow(dead_code)]
     pub phys_x: i32,
+    #[allow(dead_code)]
     pub phys_y: i32,
+    #[allow(dead_code)]
     pub phys_width: u32,
+    #[allow(dead_code)]
     pub phys_height: u32,
     pub logical: MonitorLogicalBounds,
 }
 
 pub(crate) struct RawScreenCapture {
     pub jpeg_bytes: Vec<u8>,
+    pub ocr_jpeg_bytes: Option<Vec<u8>>,
     pub width: u32,
     pub height: u32,
     pub frontmost_app: String,
+    pub window_title: Option<String>,
+    pub monitor_bounds: Option<MonitorLogicalBounds>,
 }
 
 pub(crate) fn resolve_active_monitor_bounds(app: &AppHandle) -> Result<ResolvedMonitor, String> {
@@ -106,7 +117,7 @@ pub(crate) fn resolve_active_monitor_bounds(app: &AppHandle) -> Result<ResolvedM
 }
 
 pub(crate) fn capture_monitor_raw(target: &ResolvedMonitor) -> Result<RawScreenCapture, String> {
-    platform_capture_monitor(target)
+    platform_capture_monitor(target, false)
 }
 
 // ---------------- TAURI COMMANDS ----------------
@@ -135,30 +146,38 @@ pub async fn capture_active_screen(
     let should_run_ocr = include_ocr.unwrap_or(true);
 
     let target_for_capture = target.clone();
-    let (raw, ocr_text) = tokio::task::spawn_blocking(move || -> Result<(RawScreenCapture, Option<String>), String> {
-        let captured = platform_capture_monitor(&target_for_capture)?;
-        let extracted_ocr = if should_run_ocr {
-            crate::ocr::ocr_image_bytes_to_markdown(&captured.jpeg_bytes)
-                .ok()
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty())
-        } else {
-            None
-        };
-        Ok((captured, extracted_ocr))
-    })
+    let (raw, ocr_text) = tokio::task::spawn_blocking(
+        move || -> Result<(RawScreenCapture, Option<String>), String> {
+            let captured = platform_capture_monitor(&target_for_capture, should_run_ocr)?;
+            let extracted_ocr = if should_run_ocr {
+                let ocr_source = captured
+                    .ocr_jpeg_bytes
+                    .as_deref()
+                    .unwrap_or(&captured.jpeg_bytes);
+                crate::ocr::ocr_image_bytes_to_markdown(ocr_source)
+                    .ok()
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+            } else {
+                None
+            };
+            Ok((captured, extracted_ocr))
+        },
+    )
     .await
     .map_err(|e| format!("Screen capture worker failed: {e}"))??;
 
     let b64 = base64::engine::general_purpose::STANDARD.encode(&raw.jpeg_bytes);
     let image_data_url = format!("data:image/jpeg;base64,{b64}");
+    let resolved_monitor = raw.monitor_bounds.unwrap_or(target.logical);
 
     Ok(ScreenCapturePayload {
         image_data_url,
         image_width: raw.width,
         image_height: raw.height,
-        monitor: target.logical,
+        monitor: resolved_monitor,
         frontmost_app: raw.frontmost_app,
+        window_title: raw.window_title,
         ocr_text,
         captured_at_ms: Utc::now().timestamp_millis(),
     })
@@ -223,7 +242,6 @@ pub fn tag_image_with_set_of_mark(
     let mon_h = monitor.height.max(1.0);
     let font_scale: i32 = if img_w.min(img_h) < 420 { 1 } else { 2 };
 
-    // Resolve pixel boxes on the target canvas
     let mut resolved_boxes: Vec<(&crate::accessibility::UiElement, i32, i32, i32, i32)> =
         Vec::with_capacity(elements.len());
 
@@ -253,10 +271,8 @@ pub fn tag_image_with_set_of_mark(
         }
     }
 
-    // Pass 1: Draw subtle semi-transparent bounding outlines first so outlines never cross digits
     for &(el, x0, y0, x1, y1) in &resolved_boxes {
         let accent = role_accent_rgb(&el.role, el.is_secure);
-        // Faint outer white contrast hairline
         draw_rect_outline_alpha(
             &mut canvas,
             (x0 - 1).max(0),
@@ -267,11 +283,9 @@ pub fn tag_image_with_set_of_mark(
             [255, 255, 255],
             0.28,
         );
-        // Subtle 2px role-colored outline
         draw_rect_outline_alpha(&mut canvas, x0, y0, x1, y1, 2, accent, 0.58);
     }
 
-    // Pass 2: Place & render high-contrast luma-sharp numbered badges
     let mut placed_badges: Vec<(i32, i32, i32, i32)> = Vec::with_capacity(resolved_boxes.len());
     for &(el, x0, y0, x1, y1) in &resolved_boxes {
         let text = el.id.to_string();
@@ -319,7 +333,7 @@ pub async fn capture_active_screen_with_som(
 ) -> Result<SetOfMarkCapturePayload, String> {
     let target = resolve_active_monitor_bounds(app)?;
     tokio::task::spawn_blocking(move || {
-        let raw = platform_capture_monitor(&target)?;
+        let raw = platform_capture_monitor(&target, false)?;
         let ui = crate::accessibility::inspect_monitor_with_capture(&target, Some(&raw))?;
         let annotated = tag_image_with_set_of_mark(&raw.jpeg_bytes, &ui.monitor, &ui.elements)?;
 
@@ -344,13 +358,13 @@ pub async fn capture_set_of_mark(app: AppHandle) -> Result<SetOfMarkCapturePaylo
 
 fn role_accent_rgb(role: &str, is_secure: bool) -> [u8; 3] {
     if is_secure || role == "password_input" {
-        return [245, 158, 11]; // Amber
+        return [245, 158, 11];
     }
     match role {
-        "input" | "dropdown" => [14, 165, 233],    // Sky blue
-        "tab" | "menu_item" => [16, 185, 129],     // Emerald
-        "checkbox" | "radio" => [139, 92, 246],    // Violet
-        _ => [239, 68, 68],                        // Coral red
+        "input" | "dropdown" => [14, 165, 233],
+        "tab" | "menu_item" => [16, 185, 129],
+        "checkbox" | "radio" => [139, 92, 246],
+        _ => [239, 68, 68],
     }
 }
 
@@ -511,11 +525,9 @@ fn draw_number_badge(
     scale: i32,
     accent: [u8; 3],
 ) {
-    // 1. Soft white outer 1px halo for contrast on dark UIs
     for dy in -1..=bh {
         for dx in -1..=bw {
             if dx == -1 || dx == bw || dy == -1 || dy == bh {
-                // Trim extreme outer corners for a clean pill silhouette
                 if (dx == -1 || dx == bw) && (dy == -1 || dy == bh) {
                     continue;
                 }
@@ -524,7 +536,6 @@ fn draw_number_badge(
         }
     }
 
-    // 2. High-contrast dark slate body + 1px role-accent inner rim
     for dy in 0..bh {
         for dx in 0..bw {
             if (dx == 0 || dx == bw - 1) && (dy == 0 || dy == bh - 1) {
@@ -539,7 +550,6 @@ fn draw_number_badge(
         }
     }
 
-    // 3. Crisp pure-white bitmap digits (survives JPEG 4:2:2 subsampling via Y-luma channel)
     let pad_x = 2 * scale + 2;
     let pad_y = scale + 2;
     let glyph_w = 5 * scale;
@@ -577,7 +587,6 @@ mod som_tests {
 
     #[test]
     fn formats_compact_som_index_and_tags_downscaled_jpeg() {
-        // Construct a synthetic 1600x1000 PNG/JPEG image (> 1280px max dim)
         let raw_img = image::RgbImage::from_pixel(1600, 1000, image::Rgb([240, 242, 245]));
         let mut src_jpeg = Vec::new();
         image::codecs::jpeg::JpegEncoder::new_with_quality(&mut src_jpeg, 85)
@@ -655,7 +664,8 @@ mod som_tests {
 #[cfg(target_os = "macos")]
 mod macos_impl {
     use super::{
-        RawScreenCapture, ResolvedMonitor, ScreenPermissions, CAPTURE_JPEG_QUALITY, MAX_CAPTURE_DIM,
+        MonitorLogicalBounds, RawScreenCapture, ResolvedMonitor, ScreenPermissions,
+        CAPTURE_JPEG_QUALITY, MAX_CAPTURE_DIM, MAX_OCR_CAPTURE_DIM,
     };
     use std::ffi::{CStr, CString};
     use std::os::raw::c_char;
@@ -671,11 +681,20 @@ mod macos_impl {
             logical_center_x: f64,
             logical_center_y: f64,
             max_dim: u32,
+            ocr_max_dim: u32,
             jpeg_quality: f64,
             out_jpeg_len: *mut usize,
+            out_ocr_jpeg: *mut *mut u8,
+            out_ocr_jpeg_len: *mut usize,
             out_width: *mut u32,
             out_height: *mut u32,
+            out_mon_x: *mut f64,
+            out_mon_y: *mut f64,
+            out_mon_w: *mut f64,
+            out_mon_h: *mut f64,
+            out_mon_scale: *mut f64,
             out_frontmost_app: *mut *mut c_char,
+            out_window_title: *mut *mut c_char,
             out_error: *mut *mut c_char,
         ) -> *mut u8;
         fn macos_screen_free_bytes(ptr: *mut u8);
@@ -715,14 +734,30 @@ mod macos_impl {
         }
     }
 
-    pub fn capture_monitor(target: &ResolvedMonitor) -> Result<RawScreenCapture, String> {
+    pub fn capture_monitor(
+        target: &ResolvedMonitor,
+        want_hires_ocr: bool,
+    ) -> Result<RawScreenCapture, String> {
         let center_x = target.logical.x + target.logical.width * 0.5;
         let center_y = target.logical.y + target.logical.height * 0.5;
+        let ocr_max_dim = if want_hires_ocr {
+            MAX_OCR_CAPTURE_DIM
+        } else {
+            0
+        };
 
         let mut jpeg_len: usize = 0;
+        let mut ocr_ptr: *mut u8 = std::ptr::null_mut();
+        let mut ocr_len: usize = 0;
         let mut width: u32 = 0;
         let mut height: u32 = 0;
+        let mut mon_x: f64 = target.logical.x;
+        let mut mon_y: f64 = target.logical.y;
+        let mut mon_w: f64 = 0.0;
+        let mut mon_h: f64 = 0.0;
+        let mut mon_scale: f64 = target.logical.scale_factor;
         let mut app_ptr: *mut c_char = std::ptr::null_mut();
+        let mut title_ptr: *mut c_char = std::ptr::null_mut();
         let mut err_ptr: *mut c_char = std::ptr::null_mut();
 
         let buf_ptr = unsafe {
@@ -730,19 +765,44 @@ mod macos_impl {
                 center_x,
                 center_y,
                 MAX_CAPTURE_DIM,
+                ocr_max_dim,
                 CAPTURE_JPEG_QUALITY,
                 &mut jpeg_len,
+                &mut ocr_ptr,
+                &mut ocr_len,
                 &mut width,
                 &mut height,
+                &mut mon_x,
+                &mut mon_y,
+                &mut mon_w,
+                &mut mon_h,
+                &mut mon_scale,
                 &mut app_ptr,
+                &mut title_ptr,
                 &mut err_ptr,
             )
         };
 
         let frontmost_app = unsafe { take_c_string(app_ptr) }
-            .filter(|s| !s.trim().is_empty())
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
             .unwrap_or_else(|| "Desktop".into());
+        let window_title = unsafe { take_c_string(title_ptr) }
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
         let err_msg = unsafe { take_c_string(err_ptr) };
+
+        let ocr_jpeg_bytes = if !ocr_ptr.is_null() {
+            let copied = if ocr_len > 0 {
+                Some(unsafe { std::slice::from_raw_parts(ocr_ptr, ocr_len).to_vec() })
+            } else {
+                None
+            };
+            unsafe { macos_screen_free_bytes(ocr_ptr) };
+            copied
+        } else {
+            None
+        };
 
         if buf_ptr.is_null() || jpeg_len == 0 {
             if !buf_ptr.is_null() {
@@ -758,11 +818,30 @@ mod macos_impl {
             copied
         };
 
+        let monitor_bounds = if mon_w > 1.0 && mon_h > 1.0 {
+            Some(MonitorLogicalBounds {
+                x: mon_x,
+                y: mon_y,
+                width: mon_w,
+                height: mon_h,
+                scale_factor: if mon_scale.is_finite() && mon_scale > 0.0 {
+                    mon_scale
+                } else {
+                    target.logical.scale_factor
+                },
+            })
+        } else {
+            None
+        };
+
         Ok(RawScreenCapture {
             jpeg_bytes,
+            ocr_jpeg_bytes,
             width,
             height,
             frontmost_app,
+            window_title,
+            monitor_bounds,
         })
     }
 }
@@ -778,15 +857,20 @@ fn platform_open_permission_settings(kind: Option<&str>) -> Result<(), String> {
 }
 
 #[cfg(target_os = "macos")]
-fn platform_capture_monitor(target: &ResolvedMonitor) -> Result<RawScreenCapture, String> {
-    macos_impl::capture_monitor(target)
+fn platform_capture_monitor(
+    target: &ResolvedMonitor,
+    want_hires_ocr: bool,
+) -> Result<RawScreenCapture, String> {
+    macos_impl::capture_monitor(target, want_hires_ocr)
 }
 
 // ---------------- PLATFORM BACKEND: Windows ----------------
 
 #[cfg(target_os = "windows")]
 mod win_impl {
-    use super::{RawScreenCapture, ResolvedMonitor, ScreenPermissions, MAX_CAPTURE_DIM};
+    use super::{
+        RawScreenCapture, ResolvedMonitor, ScreenPermissions, MAX_CAPTURE_DIM, MAX_OCR_CAPTURE_DIM,
+    };
     use std::ffi::c_void;
     use std::path::Path;
     use std::time::Duration;
@@ -816,8 +900,8 @@ mod win_impl {
         mon_right: i32,
         mon_bottom: i32,
         own_visible_hwnds: Vec<HWND>,
-        front_on_monitor: Option<String>,
-        front_any_monitor: Option<String>,
+        front_on_monitor: Option<(String, Option<String>)>,
+        front_any_monitor: Option<(String, Option<String>)>,
     }
 
     struct AffinityRestoreGuard {
@@ -849,7 +933,33 @@ mod win_impl {
         Ok(())
     }
 
-    fn process_display_name(pid: u32, hwnd: HWND) -> Option<String> {
+    fn read_hwnd_title(hwnd: HWND) -> Option<String> {
+        unsafe {
+            let title_len = GetWindowTextLengthW(hwnd);
+            if title_len <= 0 {
+                return None;
+            }
+            let mut title_buf = vec![0u16; (title_len as usize) + 1];
+            let copied = GetWindowTextW(hwnd, &mut title_buf);
+            if copied <= 0 {
+                return None;
+            }
+            let title = String::from_utf16_lossy(&title_buf[..copied as usize])
+                .trim()
+                .to_string();
+            if title.is_empty()
+                || title == "Program Manager"
+                || title == "Windows Input Experience"
+            {
+                None
+            } else {
+                Some(title)
+            }
+        }
+    }
+
+    fn process_display_name_and_title(pid: u32, hwnd: HWND) -> Option<(String, Option<String>)> {
+        let win_title = read_hwnd_title(hwnd);
         unsafe {
             if let Ok(handle) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) {
                 let mut buf = [0u16; 512];
@@ -875,27 +985,13 @@ mod win_impl {
                                 }
                                 None => stem.to_string(),
                             };
-                            return Some(formatted);
+                            return Some((formatted, win_title));
                         }
                     }
                 }
             }
-
-            let title_len = GetWindowTextLengthW(hwnd);
-            if title_len > 0 {
-                let mut title_buf = vec![0u16; (title_len as usize) + 1];
-                let copied = GetWindowTextW(hwnd, &mut title_buf);
-                if copied > 0 {
-                    let title = String::from_utf16_lossy(&title_buf[..copied as usize])
-                        .trim()
-                        .to_string();
-                    if !title.is_empty() && title != "Program Manager" {
-                        return Some(title);
-                    }
-                }
-            }
         }
-        None
+        win_title.map(|t| (t.clone(), Some(t)))
     }
 
     unsafe extern "system" fn enum_windows_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
@@ -934,26 +1030,21 @@ mod win_impl {
             return BOOL::from(true);
         }
 
-        let mut title_probe = [0u16; 64];
-        let tlen = GetWindowTextW(hwnd, &mut title_probe);
-        if tlen > 0 {
-            let t = String::from_utf16_lossy(&title_probe[..tlen as usize]);
-            if t == "Program Manager" || t == "Windows Input Experience" {
-                return BOOL::from(true);
-            }
+        if read_hwnd_title(hwnd).is_none() {
+            return BOOL::from(true);
         }
 
         if ctx.front_on_monitor.is_none() || ctx.front_any_monitor.is_none() {
-            if let Some(app_name) = process_display_name(pid, hwnd) {
+            if let Some(info) = process_display_name_and_title(pid, hwnd) {
                 if ctx.front_any_monitor.is_none() {
-                    ctx.front_any_monitor = Some(app_name.clone());
+                    ctx.front_any_monitor = Some(info.clone());
                 }
                 let intersects = rect.left < ctx.mon_right
                     && rect.right > ctx.mon_left
                     && rect.top < ctx.mon_bottom
                     && rect.bottom > ctx.mon_top;
                 if intersects && ctx.front_on_monitor.is_none() {
-                    ctx.front_on_monitor = Some(app_name);
+                    ctx.front_on_monitor = Some(info);
                 }
             }
         }
@@ -961,7 +1052,10 @@ mod win_impl {
         BOOL::from(true)
     }
 
-    pub fn capture_monitor(target: &ResolvedMonitor) -> Result<RawScreenCapture, String> {
+    pub fn capture_monitor(
+        target: &ResolvedMonitor,
+        want_hires_ocr: bool,
+    ) -> Result<RawScreenCapture, String> {
         let self_pid = unsafe { GetCurrentProcessId() };
         let src_w = target.phys_width.max(1);
         let src_h = target.phys_height.max(1);
@@ -984,25 +1078,26 @@ mod win_impl {
             );
         }
 
-        let frontmost_app = scan
-            .front_on_monitor
-            .or_else(|| {
-                unsafe {
-                    let fg = GetForegroundWindow();
-                    if !fg.is_invalid() {
-                        let mut fg_pid = 0u32;
-                        GetWindowThreadProcessId(fg, Some(&mut fg_pid));
-                        if fg_pid != 0 && fg_pid != self_pid {
-                            return process_display_name(fg_pid, fg);
-                        }
-                    }
+        let fg_external = unsafe {
+            let fg = GetForegroundWindow();
+            if !fg.is_invalid() {
+                let mut fg_pid = 0u32;
+                GetWindowThreadProcessId(fg, Some(&mut fg_pid));
+                if fg_pid != 0 && fg_pid != self_pid {
+                    process_display_name_and_title(fg_pid, fg)
+                } else {
+                    None
                 }
+            } else {
                 None
-            })
-            .or(scan.front_any_monitor)
-            .unwrap_or_else(|| "Desktop".into());
+            }
+        };
 
-        // Exclude our own visible windows (`main`, `quick-bar`) from DWM screen capture
+        let (frontmost_app, window_title) = fg_external
+            .or(scan.front_on_monitor)
+            .or(scan.front_any_monitor)
+            .unwrap_or_else(|| ("Desktop".into(), None));
+
         let mut affinity_guard = AffinityRestoreGuard {
             restores: Vec::new(),
         };
@@ -1037,7 +1132,7 @@ mod win_impl {
                 bmiHeader: BITMAPINFOHEADER {
                     biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
                     biWidth: src_w as i32,
-                    biHeight: -(src_h as i32), // Top-down BGRA layout
+                    biHeight: -(src_h as i32),
                     biPlanes: 1,
                     biBitCount: 32,
                     biCompression: BI_RGB.0,
@@ -1091,8 +1186,16 @@ mod win_impl {
             copied.ok_or_else(|| "Windows BitBlt screen capture failed.".to_string())?
         };
 
-        // Restore window display affinity immediately after BitBlt completes
         drop(affinity_guard);
+
+        let ocr_jpeg_bytes = if want_hires_ocr && src_w.max(src_h) > MAX_CAPTURE_DIM {
+            let (ocr_bgra, ow, oh) =
+                downscale_bgra_box(&raw_bgra, src_w, src_h, MAX_OCR_CAPTURE_DIM);
+            let ocr_bmp = build_top_down_bmp(&ocr_bgra, ow, oh);
+            transcode_bmp_to_jpeg(&ocr_bmp).ok()
+        } else {
+            None
+        };
 
         let (scaled_bgra, dst_w, dst_h) =
             downscale_bgra_box(&raw_bgra, src_w, src_h, MAX_CAPTURE_DIM);
@@ -1101,9 +1204,12 @@ mod win_impl {
 
         Ok(RawScreenCapture {
             jpeg_bytes,
+            ocr_jpeg_bytes,
             width: dst_w,
             height: dst_h,
             frontmost_app,
+            window_title,
+            monitor_bounds: None,
         })
     }
 
@@ -1171,14 +1277,12 @@ mod win_impl {
         let file_size = (header_size + bgra.len()) as u32;
         let mut bmp = Vec::with_capacity(file_size as usize);
 
-        // BITMAPFILEHEADER (14 bytes)
         bmp.extend_from_slice(b"BM");
         bmp.extend_from_slice(&file_size.to_le_bytes());
         bmp.extend_from_slice(&0u16.to_le_bytes());
         bmp.extend_from_slice(&0u16.to_le_bytes());
         bmp.extend_from_slice(&(header_size as u32).to_le_bytes());
 
-        // BITMAPINFOHEADER (40 bytes)
         bmp.extend_from_slice(&40u32.to_le_bytes());
         bmp.extend_from_slice(&(width as i32).to_le_bytes());
         bmp.extend_from_slice(&(-(height as i32)).to_le_bytes());
@@ -1262,8 +1366,11 @@ fn platform_open_permission_settings(kind: Option<&str>) -> Result<(), String> {
 }
 
 #[cfg(target_os = "windows")]
-fn platform_capture_monitor(target: &ResolvedMonitor) -> Result<RawScreenCapture, String> {
-    win_impl::capture_monitor(target)
+fn platform_capture_monitor(
+    target: &ResolvedMonitor,
+    want_hires_ocr: bool,
+) -> Result<RawScreenCapture, String> {
+    win_impl::capture_monitor(target, want_hires_ocr)
 }
 
 // ---------------- PLATFORM FALLBACK: Linux ----------------
@@ -1283,6 +1390,9 @@ fn platform_open_permission_settings(_kind: Option<&str>) -> Result<(), String> 
 }
 
 #[cfg(not(any(target_os = "macos", target_os = "windows")))]
-fn platform_capture_monitor(_target: &ResolvedMonitor) -> Result<RawScreenCapture, String> {
+fn platform_capture_monitor(
+    _target: &ResolvedMonitor,
+    _want_hires_ocr: bool,
+) -> Result<RawScreenCapture, String> {
     Err("Native active-monitor screen capture is supported on macOS and Windows.".into())
 }

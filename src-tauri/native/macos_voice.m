@@ -802,10 +802,11 @@ static int normalize_speech_status(SFSpeechRecognizerAuthorizationStatus st) {
             }
         }
 
-        // Only reset the recognizer window when nobody is mid-sentence. If the user has already
-        // barged in, keep their captured words instead of wiping them when a new reply starts.
-        if (!self.isSynthesizerSpeaking && !self.bargeInUnlockedCurrentUtterance) {
+        // New reply starting: re-lock echo gating so the assistant's own voice is never accepted
+        // as user speech. (Stale chunks from an interrupted turn are already dropped by epoch.)
+        if (!self.isSynthesizerSpeaking) {
             self.latestTranscript = @"";
+            self.bargeInUnlockedCurrentUtterance = NO;
         }
         self.utteranceTouchedTts = YES;
         self.isSynthesizerSpeaking = YES;

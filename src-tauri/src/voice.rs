@@ -97,13 +97,13 @@ pub fn stop_voice_for_window_sync(window_label: &str) {
         platform_cancel_listening();
     }
     if stop_tts {
-        platform_stop_speaking(false);
+        platform_stop_speaking(false, 0);
     }
 }
 
 pub fn stop_all_voice_sync() {
     platform_cancel_listening();
-    platform_stop_speaking(false);
+    platform_stop_speaking(false, 0);
 }
 
 /// Strips Markdown syntax, citations, URLs, and fenced code blocks so spoken TTS reads cleanly.
@@ -237,7 +237,9 @@ pub async fn start_voice_listening(
     language: Option<String>,
     continuous: Option<bool>,
     interrupt_tts: Option<bool>,
-) -> Result<(), String> {
+) -> Result<bool, String> {
+    // Ok(true) means the microphone is running with system echo cancellation, so the assistant's
+    // own speech is removed from the mic signal before it reaches speech recognition.
     init_voice_bridge(&app);
     if let Ok(mut route) = routing_lock().lock() {
         route.stt_window = window_label;
@@ -274,6 +276,7 @@ pub async fn speak_text(
     language: Option<String>,
     interrupt: Option<bool>,
     rate: Option<f32>,
+    epoch: Option<u64>,
 ) -> Result<bool, String> {
     init_voice_bridge(&app);
     let cleaned = sanitize_text_for_speech(&text);
@@ -286,18 +289,23 @@ pub async fn speak_text(
     let lang = language.unwrap_or_else(|| "English".into());
     let should_interrupt = interrupt.unwrap_or(false);
     let rate_mult = rate.unwrap_or(1.03);
+    let tts_epoch = epoch.unwrap_or(0);
 
     tokio::task::spawn_blocking(move || {
-        platform_speak(&cleaned, &lang, should_interrupt, rate_mult)
+        platform_speak(&cleaned, &lang, should_interrupt, rate_mult, tts_epoch)
     })
     .await
     .map_err(|e| format!("TTS worker failed: {e}"))
 }
 
 #[tauri::command]
-pub async fn stop_speaking(for_barge_in: Option<bool>) -> Result<(), String> {
+pub async fn stop_speaking(
+    for_barge_in: Option<bool>,
+    epoch: Option<u64>,
+) -> Result<(), String> {
     let barge_in = for_barge_in.unwrap_or(false);
-    tokio::task::spawn_blocking(move || platform_stop_speaking(barge_in))
+    let tts_epoch = epoch.unwrap_or(0);
+    tokio::task::spawn_blocking(move || platform_stop_speaking(barge_in, tts_epoch))
         .await
         .map_err(|e| format!("Failed stopping speech synthesis: {e}"))
 }
@@ -333,6 +341,7 @@ mod macos_impl {
             lang_utf8: *const c_char,
             continuous_mode: bool,
             interrupt_tts: bool,
+            out_echo_cancelling: *mut bool,
             out_error: *mut *mut c_char,
         ) -> bool;
         fn macos_voice_stop_listening();
@@ -342,8 +351,9 @@ mod macos_impl {
             lang_utf8: *const c_char,
             interrupt: bool,
             rate_multiplier: f32,
+            epoch: u64,
         );
-        fn macos_voice_stop_speaking(for_barge_in: bool);
+        fn macos_voice_stop_speaking(for_barge_in: bool, epoch: u64);
         fn macos_voice_free_string(ptr: *mut c_char);
     }
 
@@ -497,15 +507,22 @@ mod macos_impl {
         lang: &str,
         continuous: bool,
         interrupt_tts: bool,
-    ) -> Result<(), String> {
+    ) -> Result<bool, String> {
         register_callback();
         let c_lang = CString::new(lang).unwrap_or_else(|_| CString::new("English").unwrap());
         let mut err_ptr: *mut c_char = std::ptr::null_mut();
+        let mut echo_cancelling = false;
         let ok = unsafe {
-            macos_voice_start_listening(c_lang.as_ptr(), continuous, interrupt_tts, &mut err_ptr)
+            macos_voice_start_listening(
+                c_lang.as_ptr(),
+                continuous,
+                interrupt_tts,
+                &mut echo_cancelling,
+                &mut err_ptr,
+            )
         };
         if ok {
-            Ok(())
+            Ok(echo_cancelling)
         } else {
             let msg = if err_ptr.is_null() {
                 "Could not start macOS microphone recognition.".to_string()
@@ -532,21 +549,21 @@ mod macos_impl {
         }
     }
 
-    pub fn speak(text: &str, lang: &str, interrupt: bool, rate: f32) -> bool {
+    pub fn speak(text: &str, lang: &str, interrupt: bool, rate: f32, epoch: u64) -> bool {
         register_callback();
         let Ok(c_text) = CString::new(text) else {
             return true;
         };
         let c_lang = CString::new(lang).unwrap_or_else(|_| CString::new("English").unwrap());
         unsafe {
-            macos_voice_speak(c_text.as_ptr(), c_lang.as_ptr(), interrupt, rate);
+            macos_voice_speak(c_text.as_ptr(), c_lang.as_ptr(), interrupt, rate, epoch);
         }
         true
     }
 
-    pub fn stop_speaking(for_barge_in: bool) {
+    pub fn stop_speaking(for_barge_in: bool, epoch: u64) {
         unsafe {
-            macos_voice_stop_speaking(for_barge_in);
+            macos_voice_stop_speaking(for_barge_in, epoch);
         }
     }
 }
@@ -571,7 +588,7 @@ fn platform_start_listening(
     lang: &str,
     continuous: bool,
     interrupt_tts: bool,
-) -> Result<(), String> {
+) -> Result<bool, String> {
     macos_impl::start_listening(lang, continuous, interrupt_tts)
 }
 
@@ -586,13 +603,13 @@ fn platform_cancel_listening() {
 }
 
 #[cfg(target_os = "macos")]
-fn platform_speak(text: &str, lang: &str, interrupt: bool, rate: f32) -> bool {
-    macos_impl::speak(text, lang, interrupt, rate)
+fn platform_speak(text: &str, lang: &str, interrupt: bool, rate: f32, epoch: u64) -> bool {
+    macos_impl::speak(text, lang, interrupt, rate, epoch)
 }
 
 #[cfg(target_os = "macos")]
-fn platform_stop_speaking(for_barge_in: bool) {
-    macos_impl::stop_speaking(for_barge_in);
+fn platform_stop_speaking(for_barge_in: bool, epoch: u64) {
+    macos_impl::stop_speaking(for_barge_in, epoch);
 }
 
 // ---------------- PLATFORM BACKEND: Windows & Linux (WebView Speech Fallback) ----------------
@@ -643,7 +660,7 @@ fn platform_start_listening(
     _lang: &str,
     _continuous: bool,
     _interrupt_tts: bool,
-) -> Result<(), String> {
+) -> Result<bool, String> {
     Err("Native OS speech capture is macOS-only; frontend Web Speech fallback should be used.".into())
 }
 
@@ -654,12 +671,12 @@ fn platform_stop_listening() {}
 fn platform_cancel_listening() {}
 
 #[cfg(not(target_os = "macos"))]
-fn platform_speak(_text: &str, _lang: &str, _interrupt: bool, _rate: f32) -> bool {
+fn platform_speak(_text: &str, _lang: &str, _interrupt: bool, _rate: f32, _epoch: u64) -> bool {
     false
 }
 
 #[cfg(not(target_os = "macos"))]
-fn platform_stop_speaking(_for_barge_in: bool) {}
+fn platform_stop_speaking(_for_barge_in: bool, _epoch: u64) {}
 
 #[cfg(test)]
 mod tests {

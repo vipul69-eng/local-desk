@@ -44,6 +44,12 @@ pub struct VoiceErrorPayload {
     pub message: String,
 }
 
+#[derive(Serialize, Clone, Debug)]
+#[serde(rename_all = "camelCase")]
+pub struct VoiceBargeInPayload {
+    pub window_label: String,
+}
+
 #[derive(Default)]
 struct VoiceRoutingState {
     stt_window: String,
@@ -301,15 +307,16 @@ pub async fn stop_speaking(for_barge_in: Option<bool>) -> Result<(), String> {
 #[cfg(target_os = "macos")]
 mod macos_impl {
     use super::{
-        active_stt_window, active_tts_window, VoiceErrorPayload, VoiceLevelPayload,
-        VoiceStatus, VoiceTranscriptPayload, VoiceTtsStatePayload, APP_HANDLE_CELL,
+        active_stt_window, active_tts_window, VoiceBargeInPayload, VoiceErrorPayload,
+        VoiceLevelPayload, VoiceStatus, VoiceTranscriptPayload, VoiceTtsStatePayload,
+        APP_HANDLE_CELL,
     };
     use std::ffi::{CStr, CString};
-    use std::os::raw::c_char;
+    use std::os::raw::{c_char, c_int};
     use std::sync::Once;
     use tauri::Emitter;
 
-    type MacVoiceEventCb = extern "C" fn(i32, *const c_char, f32);
+    type MacVoiceEventCb = extern "C" fn(c_int, *const c_char, f32);
 
     extern "C" {
         fn macos_voice_set_callback(cb: MacVoiceEventCb);
@@ -318,8 +325,8 @@ mod macos_impl {
             out_mic_ok: *mut bool,
             out_speech_ok: *mut bool,
             out_on_device_available: *mut bool,
-            out_mic_auth_code: *mut i32,
-            out_speech_auth_code: *mut i32,
+            out_mic_auth_code: *mut c_int,
+            out_speech_auth_code: *mut c_int,
         );
         fn macos_voice_open_settings(kind_utf8: *const c_char) -> bool;
         fn macos_voice_start_listening(
@@ -342,7 +349,7 @@ mod macos_impl {
 
     static REGISTER_CB_ONCE: Once = Once::new();
 
-    fn auth_code_to_str(code: i32) -> &'static str {
+    fn auth_code_to_str(code: c_int) -> &'static str {
         match code {
             3 => "authorized",
             2 => "denied",
@@ -351,7 +358,11 @@ mod macos_impl {
         }
     }
 
-    extern "C" fn handle_macos_voice_event(event_type: i32, text_ptr: *const c_char, level: f32) {
+    extern "C" fn handle_macos_voice_event(
+        event_type: c_int,
+        text_ptr: *const c_char,
+        level: f32,
+    ) {
         let Some(app) = APP_HANDLE_CELL.get() else {
             return;
         };
@@ -425,6 +436,13 @@ mod macos_impl {
                     },
                 );
             }
+            7 => {
+                let win = active_stt_window();
+                let _ = app.emit(
+                    "voice-barge-in",
+                    VoiceBargeInPayload { window_label: win },
+                );
+            }
             _ => {}
         }
     }
@@ -440,8 +458,8 @@ mod macos_impl {
         let mut mic_ok = false;
         let mut speech_ok = false;
         let mut on_device = false;
-        let mut mic_code: i32 = 0;
-        let mut speech_code: i32 = 0;
+        let mut mic_code: c_int = 0;
+        let mut speech_code: c_int = 0;
         unsafe {
             macos_voice_check_status(
                 prompt_if_needed,
@@ -527,10 +545,10 @@ mod macos_impl {
     }
 
     pub fn stop_speaking(for_barge_in: bool) {
-            unsafe {
-                macos_voice_stop_speaking(for_barge_in);
-            }
+        unsafe {
+            macos_voice_stop_speaking(for_barge_in);
         }
+    }
 }
 
 #[cfg(target_os = "macos")]
@@ -576,9 +594,6 @@ fn platform_speak(text: &str, lang: &str, interrupt: bool, rate: f32) -> bool {
 fn platform_stop_speaking(for_barge_in: bool) {
     macos_impl::stop_speaking(for_barge_in);
 }
-
-#[cfg(not(target_os = "macos"))]
-fn platform_stop_speaking(_for_barge_in: bool) {}
 
 // ---------------- PLATFORM BACKEND: Windows & Linux (WebView Speech Fallback) ----------------
 
@@ -644,7 +659,7 @@ fn platform_speak(_text: &str, _lang: &str, _interrupt: bool, _rate: f32) -> boo
 }
 
 #[cfg(not(target_os = "macos"))]
-fn platform_stop_speaking() {}
+fn platform_stop_speaking(_for_barge_in: bool) {}
 
 #[cfg(test)]
 mod tests {

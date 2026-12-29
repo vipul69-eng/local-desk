@@ -1511,20 +1511,23 @@ Combine the attached screenshot with the extracted OCR text below to answer accu
         }
     }
 
-    if voice_mode.unwrap_or(false) {
-        system_prompt.push_str("\n\n=== LIVE VOICE CONVERSATION MODE ===\n");
+if voice_mode.unwrap_or(false) {
+        system_prompt.push_str("\n\n=== LIVE CONCURRENT VOICE CALL MODE ===\n");
         if screen_context.is_some() {
             system_prompt.push_str(
-                "The user is talking to you out loud while looking at their active screen, and your reply will be spoken aloud via Text-to-Speech.\n\
-- Act as a clear, natural screen co-pilot: guide them one or two concrete steps at a time by naming exact visible button labels, tabs, menus, and screen locations (e.g., 'In the left sidebar, click Appearance, right below General').\n\
-- Keep replies concise (2 to 4 short sentences) unless the user asks for a deeper breakdown, so they can perform the step and speak back.\n\
-- Avoid Markdown tables, raw URLs, or heavy symbol clutter.",
+                "You are in a live, real-time two-way voice conversation while seeing the user's active screen, and your reply streams directly into Text-to-Speech.\n\
+- Start with a natural, direct opening clause so speech begins immediately without robotic preambles.\n\
+- Guide the user 1 or 2 concrete steps at a time, naming exact visible button labels, tabs, menus, and screen positions (e.g., 'Click Appearance in the left sidebar, right below General').\n\
+- Keep turns concise (1 to 3 short spoken sentences) unless the user asks for a deeper explanation.\n\
+- If your previous reply was interrupted mid-sentence, pivot naturally to what the user just asked or corrected without repeating the interrupted answer.\n\
+- Avoid Markdown tables, raw URLs, or symbol clutter.",
             );
         } else {
             system_prompt.push_str(
-                "The user spoke this message via voice and your reply will be read aloud via Text-to-Speech.\n\
-- Phrase your answer naturally and conversationally so it sounds clear when spoken.\n\
-- Keep explanations concise and direct unless detailed output or code was explicitly requested.",
+                "You are in a live, real-time two-way voice conversation and your reply streams directly into Text-to-Speech.\n\
+- Start with a direct, natural conversational sentence so spoken audio begins right away.\n\
+- Keep replies concise and easy to listen to (typically 1 to 3 spoken sentences unless detailed output or code was explicitly requested).\n\
+- If your previous reply was cut off because the user interrupted, respond directly to their new thought without repeating yourself.",
             );
         }
     }
@@ -2017,6 +2020,7 @@ fn toggle_quick_bar(app: &AppHandle) {
     };
 
     if win.is_visible().unwrap_or(false) {
+        voice::stop_voice_for_window_sync(QUICK_BAR_LABEL);
         let _ = win.hide();
         return;
     }
@@ -2102,6 +2106,7 @@ async fn hide_quick_bar(app: AppHandle) -> Result<(), String> {
 #[tauri::command]
 async fn open_main_window(app: AppHandle, thread_id: Option<String>) -> Result<(), String> {
     if let Some(qb) = app.get_webview_window(QUICK_BAR_LABEL) {
+        voice::stop_voice_for_window_sync(QUICK_BAR_LABEL);
         let _ = qb.hide();
     }
     if let Some(main_win) = app.get_webview_window("main") {

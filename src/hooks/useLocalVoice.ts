@@ -426,6 +426,24 @@ function analyzeTranscriptAgainstEcho(
   };
 }
 
+/**
+ * Strict check that text is the user talking, not a misheard echo of the assistant's own voice.
+ * Needs at least `minTokens` words, and most of them must NOT line up with what TTS just said.
+ */
+function isConfidentUserSpeech(text: string, spokenReferenceRaw: string, minTokens: number): boolean {
+  const { flatTokens } = tokenizeWithWordMap(text);
+  const n = flatTokens.length;
+  if (n < minTokens) return false;
+  const { flatTokens: refTokens } = tokenizeWithWordMap(spokenReferenceRaw.slice(-1100));
+  if (refTokens.length === 0) return true;
+  const profile = computeSequentialEchoProfile(flatTokens, refTokens, false);
+  // At least 60% of the words must differ from any span of the spoken reply.
+  if (profile[n] < Math.ceil(n * 0.6)) return false;
+  // And individual words should mostly be absent from the reply (echo often gets reordered).
+  const inRef = flatTokens.filter((t) => refTokens.some((r) => tokensRoughlyMatch(t, r))).length;
+  return inRef / n <= 0.5;
+}
+
 export function useLocalVoice({
   windowLabel,
   languageName,
@@ -831,9 +849,13 @@ export function useLocalVoice({
             .slice(echoPrefixWords)
             .join(" ")
             .trim();
-          const recovered = userInterrupted && heardCleanPartial
+          const candidate = userInterrupted && heardCleanPartial
             ? tailAfterEcho || heardCleanPartial
             : "";
+          const recovered =
+            candidate && isConfidentUserSpeech(candidate, spokenTurnHistoryRef.current, 2)
+              ? candidate
+              : "";
           if (!recovered) {
             bargeInUnlockedRef.current = false;
             browserTouchedTtsRef.current = false;
@@ -1227,8 +1249,11 @@ export function useLocalVoice({
             if (analysis.shouldBargeIn) {
               if (isSpeakingRef.current || isStreamingRef.current) {
                 performMidSpeechBargeIn();
-              } else {
-                // TTS just ended and the user is already talking: keep this utterance.
+              } else if (
+                isConfidentUserSpeech(analysis.cleanUserText, spokenTurnHistoryRef.current, 3)
+              ) {
+                // TTS just ended and the user is clearly already talking: keep this utterance.
+                // Weaker evidence is left to the native echo filter, which discards speaker bleed.
                 unlockUserUtterance();
               }
             }

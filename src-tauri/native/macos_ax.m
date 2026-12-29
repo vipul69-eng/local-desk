@@ -805,3 +805,240 @@ char *macos_ax_inspect_active_ui(
 void macos_ax_free_string(char *ptr) {
     if (ptr) free(ptr);
 }
+
+// ---------------------------------------------------------------------------
+// Element activation ("click it").
+//
+// Presses the control at a screen rectangle that an earlier inspection reported. Coordinates are
+// the same global top-left points the inspector returns. The caller is responsible for only
+// invoking this on the user's explicit request.
+//
+// Return codes:
+//    1  pressed through the Accessibility API (no mouse movement)
+//    2  clicked with a synthetic left mouse click
+//    3  press was sent but the app did not confirm in time (usually a dialog opened) — do not retry
+//    0  could not press or click
+//   -1  Accessibility permission is missing (the system prompt has been requested)
+//   -2  a Local Desk window is covering the spot
+//   -3  bad arguments / the spot is not on any display
+//   -4  the control exists but is disabled
+//   -5  another app's window is covering the spot
+// ---------------------------------------------------------------------------
+
+#define LOCAL_DESK_OVERLAY_MIN_LAYER 1000
+
+static NSString *preferred_press_action(AXUIElementRef elem) {
+    if (!elem) return nil;
+    CFArrayRef actionsRef = NULL;
+    if (AXUIElementCopyActionNames(elem, &actionsRef) != kAXErrorSuccess || !actionsRef) {
+        return nil;
+    }
+    NSArray *actions = CFBridgingRelease(actionsRef);
+    // AXConfirm is deliberately excluded: on a text field it means "submit", not "click".
+    for (NSString *wanted in @[@"AXPress", @"AXPick", @"AXOpen"]) {
+        for (id item in actions) {
+            if ([item isKindOfClass:[NSString class]] && [(NSString *)item isEqualToString:wanted]) {
+                return wanted;
+            }
+        }
+    }
+    return nil;
+}
+
+/// A pressable ancestor only counts if it is about the size of what the user was shown, so a
+/// label inside a button resolves to the button but never to a whole toolbar or window.
+static bool press_candidate_is_plausible(CGRect candidate, CGRect target, CGPoint center) {
+    if (candidate.size.width < 1.0 || candidate.size.height < 1.0) return false;
+    if (!CGRectContainsPoint(CGRectInset(candidate, -2.0, -2.0), center)) return false;
+    double maxW = fmax(target.size.width * 6.0, 320.0);
+    double maxH = fmax(target.size.height * 6.0, 120.0);
+    return candidate.size.width <= maxW && candidate.size.height <= maxH;
+}
+
+/// Who owns the frontmost window at `pt`? 0 = the target app (or nothing in the way),
+/// -2 = Local Desk itself, -5 = some other app.
+static int click_point_obstruction(CGPoint pt, pid_t targetPid) {
+    CFArrayRef listRef = CGWindowListCopyWindowInfo(
+        kCGWindowListOptionOnScreenOnly | kCGWindowListExcludeDesktopElements,
+        kCGNullWindowID
+    );
+    if (!listRef) return 0;
+    NSArray *list = CFBridgingRelease(listRef);
+    pid_t selfPid = getpid();
+
+    for (NSDictionary *entry in list) {
+        double alpha = entry[(__bridge NSString *)kCGWindowAlpha]
+            ? [entry[(__bridge NSString *)kCGWindowAlpha] doubleValue]
+            : 1.0;
+        if (alpha <= 0.01) continue;
+
+        CGRect wRect = CGRectZero;
+        CFDictionaryRef boundsDict =
+            (__bridge CFDictionaryRef)entry[(__bridge NSString *)kCGWindowBounds];
+        if (!boundsDict || !CGRectMakeWithDictionaryRepresentation(boundsDict, &wRect)) continue;
+        if (!CGRectContainsPoint(wRect, pt)) continue;
+
+        pid_t ownerPid = [entry[(__bridge NSString *)kCGWindowOwnerPID] intValue];
+        int layer = [entry[(__bridge NSString *)kCGWindowLayer] intValue];
+
+        if (ownerPid == targetPid) return 0;
+        if (ownerPid == selfPid) {
+            // The highlight overlay sits at screen-saver level and ignores the mouse.
+            if (layer >= LOCAL_DESK_OVERLAY_MIN_LAYER) continue;
+            return -2;
+        }
+        // System chrome (menu bar, Dock, cursor layers) lives on non-zero layers; ignore it.
+        if (layer == 0) return -5;
+    }
+    return 0;
+}
+
+static void bring_target_app_forward(pid_t pid, AXUIElementRef appElem, AXUIElementRef hitElem) {
+    NSRunningApplication *running =
+        [NSRunningApplication runningApplicationWithProcessIdentifier:pid];
+    if (running) {
+        [running activateWithOptions:0];
+    }
+    if (appElem) {
+        AXUIElementSetAttributeValue(appElem, kAXFrontmostAttribute, kCFBooleanTrue);
+    }
+    if (hitElem) {
+        CFTypeRef winVal = NULL;
+        if (AXUIElementCopyAttributeValue(hitElem, kAXWindowAttribute, &winVal) == kAXErrorSuccess &&
+            winVal) {
+            if (CFGetTypeID(winVal) == AXUIElementGetTypeID()) {
+                AXUIElementPerformAction((AXUIElementRef)winVal, kAXRaiseAction);
+            }
+            CFRelease(winVal);
+        }
+    }
+}
+
+static bool post_left_click(CGPoint pt) {
+    CGEventSourceRef source = CGEventSourceCreate(kCGEventSourceStateHIDSystemState);
+    CGEventRef move = CGEventCreateMouseEvent(source, kCGEventMouseMoved, pt, kCGMouseButtonLeft);
+    CGEventRef down = CGEventCreateMouseEvent(source, kCGEventLeftMouseDown, pt, kCGMouseButtonLeft);
+    CGEventRef up = CGEventCreateMouseEvent(source, kCGEventLeftMouseUp, pt, kCGMouseButtonLeft);
+
+    bool ok = (move != NULL && down != NULL && up != NULL);
+    if (ok) {
+        CGEventSetIntegerValueField(down, kCGMouseEventClickState, 1);
+        CGEventSetIntegerValueField(up, kCGMouseEventClickState, 1);
+        CGEventPost(kCGHIDEventTap, move);
+        usleep(60 * 1000);
+        CGEventPost(kCGHIDEventTap, down);
+        usleep(45 * 1000);
+        CGEventPost(kCGHIDEventTap, up);
+    }
+
+    if (move) CFRelease(move);
+    if (down) CFRelease(down);
+    if (up) CFRelease(up);
+    if (source) CFRelease(source);
+    return ok;
+}
+
+int macos_ax_activate_element(int pid, double x, double y, double w, double h) {
+    @autoreleasepool {
+        if (pid <= 0 || (pid_t)pid == getpid()) return -3;
+        if (!isfinite(x) || !isfinite(y) || !isfinite(w) || !isfinite(h)) return -3;
+        if (w < 1.0 || h < 1.0) return -3;
+
+        if (!AXIsProcessTrusted()) {
+            NSDictionary *opts = @{(__bridge NSString *)kAXTrustedCheckOptionPrompt: @YES};
+            AXIsProcessTrustedWithOptions((__bridge CFDictionaryRef)opts);
+            return -1;
+        }
+
+        CGRect target = CGRectMake(x, y, w, h);
+        CGPoint center = CGPointMake(CGRectGetMidX(target), CGRectGetMidY(target));
+
+        CGDirectDisplayID display = 0;
+        uint32_t displayCount = 0;
+        if (CGGetDisplaysWithPoint(center, 1, &display, &displayCount) != kCGErrorSuccess ||
+            displayCount == 0) {
+            return -3;
+        }
+
+        AXUIElementRef appElem = AXUIElementCreateApplication((pid_t)pid);
+        if (!appElem) return 0;
+        AXUIElementSetMessagingTimeout(appElem, 1.5f);
+
+        int result = 0;
+        bool needsMouseClick = true;
+
+        // 1. Preferred: press the control through Accessibility. Works without moving the pointer
+        //    and even when another window overlaps the control.
+        AXUIElementRef hit = NULL;
+        AXError hitErr =
+            AXUIElementCopyElementAtPosition(appElem, (float)center.x, (float)center.y, &hit);
+        if (hitErr != kAXErrorSuccess) {
+            hit = NULL;
+        }
+
+        if (hit) {
+            AXUIElementRef cur = (AXUIElementRef)CFRetain(hit);
+            for (int depth = 0; depth < 6 && cur; depth++) {
+                CGRect curRect = CGRectZero;
+                bool hasRect = get_ax_rect(cur, &curRect);
+                if (hasRect && !press_candidate_is_plausible(curRect, target, center)) {
+                    break; // Ancestors only get bigger from here.
+                }
+
+                NSString *action = hasRect ? preferred_press_action(cur) : nil;
+                if (action) {
+                    if (!get_ax_bool(cur, kAXEnabledAttribute, true)) {
+                        result = -4;
+                        needsMouseClick = false;
+                        break;
+                    }
+                    AXUIElementSetMessagingTimeout(cur, 1.5f);
+                    AXError pressErr =
+                        AXUIElementPerformAction(cur, (__bridge CFStringRef)action);
+                    if (pressErr == kAXErrorSuccess) {
+                        result = 1;
+                        needsMouseClick = false;
+                    } else if (pressErr == kAXErrorCannotComplete) {
+                        // The app is busy handling the press (typically a dialog or menu opened).
+                        // Clicking again could trigger the action twice.
+                        result = 3;
+                        needsMouseClick = false;
+                    }
+                    break;
+                }
+
+                CFTypeRef parentVal = NULL;
+                AXError parentErr =
+                    AXUIElementCopyAttributeValue(cur, kAXParentAttribute, &parentVal);
+                CFRelease(cur);
+                cur = NULL;
+                if (parentErr == kAXErrorSuccess && parentVal) {
+                    if (CFGetTypeID(parentVal) == AXUIElementGetTypeID()) {
+                        cur = (AXUIElementRef)parentVal;
+                    } else {
+                        CFRelease(parentVal);
+                    }
+                }
+            }
+            if (cur) CFRelease(cur);
+        }
+
+        // 2. Fallback: a real left click at the centre of the rectangle. Needed for text fields,
+        //    list rows and apps that expose little or nothing through Accessibility.
+        if (needsMouseClick) {
+            bring_target_app_forward((pid_t)pid, appElem, hit);
+            usleep(180 * 1000);
+
+            int obstruction = click_point_obstruction(center, (pid_t)pid);
+            if (obstruction != 0) {
+                result = obstruction;
+            } else {
+                result = post_left_click(center) ? 2 : 0;
+            }
+        }
+
+        if (hit) CFRelease(hit);
+        CFRelease(appElem);
+        return result;
+    }
+}

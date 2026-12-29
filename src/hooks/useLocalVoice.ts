@@ -506,6 +506,9 @@ export function useLocalVoice({
   // words of the raw transcript were TTS echo. Used so the interruption is never lost.
   const lastCleanPartialRef = useRef("");
   const echoPrefixWordsRef = useRef(0);
+  // True while the native microphone runs with system echo cancellation, i.e. the assistant's own
+  // voice is already removed from the mic signal and the text echo filter is only a second layer.
+  const echoCancelledRef = useRef(false);
 
   ttsEnabledRef.current = ttsEnabled;
   isCallActiveRef.current = isCallActive;
@@ -769,9 +772,25 @@ export function useLocalVoice({
             void enqueueSpeechChunk(tail, shouldInterrupt);
           }
           spokenCursorRef.current = fullText.length;
+          if (activeStreamMsgIdRef.current && activeStreamMsgIdRef.current !== "__next__") {
+            // Fully handed to TTS: never read this reply again on a later turn.
+            staleSpeechMsgIdsRef.current.add(activeStreamMsgIdRef.current);
+          }
           activeStreamMsgIdRef.current = null;
         }
         break;
+      }
+
+      // The reply ended exactly on a sentence boundary, so the loop above consumed everything
+      // without reaching the tail branch. Close the turn the same way.
+      if (
+        streamDone &&
+        spokenCursorRef.current >= fullText.length &&
+        activeStreamMsgIdRef.current &&
+        activeStreamMsgIdRef.current !== "__next__"
+      ) {
+        staleSpeechMsgIdsRef.current.add(activeStreamMsgIdRef.current);
+        activeStreamMsgIdRef.current = null;
       }
     },
     [enqueueSpeechChunk]
@@ -950,12 +969,13 @@ export function useLocalVoice({
 
           setLiveTranscript("");
           setMicLevel(0);
-          await invoke("start_voice_listening", {
+          const echoCancelled = await invoke<boolean>("start_voice_listening", {
             windowLabel,
             language: languageRef.current,
             continuous: true,
             interruptTts: interruptCurrentOutput,
           });
+          echoCancelledRef.current = echoCancelled === true;
           setIsListening(true);
           isListeningRef.current = true;
           return true;
@@ -1126,6 +1146,7 @@ export function useLocalVoice({
     setMicLevel(0);
     activeTurnSuppressedRef.current = true;
     bargeInUnlockedRef.current = false;
+    echoCancelledRef.current = false;
 
     if (browserSilenceTimerRef.current) {
       clearTimeout(browserSilenceTimerRef.current);
@@ -1250,10 +1271,15 @@ export function useLocalVoice({
               if (isSpeakingRef.current || isStreamingRef.current) {
                 performMidSpeechBargeIn();
               } else if (
-                isConfidentUserSpeech(analysis.cleanUserText, spokenTurnHistoryRef.current, 3)
+                isConfidentUserSpeech(
+                  analysis.cleanUserText,
+                  spokenTurnHistoryRef.current,
+                  echoCancelledRef.current ? 1 : 3
+                )
               ) {
                 // TTS just ended and the user is clearly already talking: keep this utterance.
-                // Weaker evidence is left to the native echo filter, which discards speaker bleed.
+                // With echo cancellation on, one word the assistant did not say is enough. Without
+                // it we need three, and weaker evidence is discarded natively as speaker bleed.
                 unlockUserUtterance();
               }
             }

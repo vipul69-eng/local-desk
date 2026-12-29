@@ -143,6 +143,17 @@ function stripBase64DataUrls(text: string): string {
   return text.replace(/data:image\/[a-zA-Z0-9.+-]+;base64,[A-Za-z0-9+/=]+/g, "").trim();
 }
 
+function formatScreenDisplayLabel(cap: ScreenCapturePayload, maxTitleChars = 40): string {
+  const app = cap.frontmostApp?.trim() || "Desktop";
+  const title = cap.windowTitle?.trim();
+  if (!title || title.toLowerCase() === app.toLowerCase()) {
+    return app;
+  }
+  const clipped =
+    title.length > maxTitleChars ? `${title.slice(0, maxTitleChars).trimEnd()}…` : title;
+  return `${app} — ${clipped}`;
+}
+
 async function resizeImageToDataUrl(file: File, maxDim = 1280): Promise<string | null> {
   try {
     const bitmap = await createImageBitmap(file);
@@ -174,6 +185,7 @@ export function QuickBarView() {
   const [allowOnline, setAllowOnline] = useState(true);
   const [seeScreen, setSeeScreen] = useState<boolean>(readInitialSeeScreen);
   const [screenCapture, setScreenCapture] = useState<ScreenCapturePayload | null>(null);
+  const [screenDismissed, setScreenDismissed] = useState(false);
   const [isCapturingScreen, setIsCapturingScreen] = useState(false);
   const [permissionMissing, setPermissionMissing] = useState(false);
   const [isStreaming, setIsStreaming] = useState(false);
@@ -192,6 +204,9 @@ export function QuickBarView() {
   const streamingRef = useRef(false);
   const seeScreenRef = useRef(seeScreen);
   const screenCaptureRef = useRef<ScreenCapturePayload | null>(screenCapture);
+  const screenDismissedRef = useRef(screenDismissed);
+  const isCapturingScreenRef = useRef(isCapturingScreen);
+  const lastCaptureAtRef = useRef<number>(0);
   const permissionMissingRef = useRef(permissionMissing);
   const allowOnlineRef = useRef(allowOnline);
   const ttsEnabledLatestRef = useRef(false);
@@ -206,8 +221,18 @@ export function QuickBarView() {
   streamingRef.current = isStreaming;
   seeScreenRef.current = seeScreen;
   screenCaptureRef.current = screenCapture;
+  screenDismissedRef.current = screenDismissed;
+  isCapturingScreenRef.current = isCapturingScreen;
   permissionMissingRef.current = permissionMissing;
   allowOnlineRef.current = allowOnline;
+
+  const applyFreshCapture = useCallback((captured: ScreenCapturePayload) => {
+    screenCaptureRef.current = captured;
+    lastCaptureAtRef.current = captured.capturedAtMs || Date.now();
+    screenDismissedRef.current = false;
+    setScreenDismissed(false);
+    setScreenCapture(captured);
+  }, []);
 
   const interruptActiveStream = useCallback(() => {
     const cancelledId = activeReqRef.current;
@@ -236,23 +261,39 @@ export function QuickBarView() {
         interruptActiveStream();
       }
 
-      let activeScreen =
-        seeScreenRef.current && !permissionMissingRef.current ? screenCaptureRef.current : null;
+      const wantsLiveScreen =
+        seeScreenRef.current &&
+        !permissionMissingRef.current &&
+        (fromVoice || !screenDismissedRef.current);
 
-      // Refresh active monitor snapshot on every spoken turn while See Screen is on
-      if (fromVoice && seeScreenRef.current && !permissionMissingRef.current) {
-        setIsCapturingScreen(true);
-        try {
-          const fresh = await invoke<ScreenCapturePayload>("capture_active_screen", {
-            includeOcr: true,
-          });
-          activeScreen = fresh;
-          screenCaptureRef.current = fresh;
-          setScreenCapture(fresh);
-        } catch {
-          // Keep previous capture if transient refresh failed
-        } finally {
-          setIsCapturingScreen(false);
+      let activeScreen = wantsLiveScreen ? screenCaptureRef.current : null;
+
+      // Always grab a fresh screen + high-res OCR snapshot on spoken turns and any turn >450ms
+      // after initial hotkey capture, so navigating tabs in Safari or switching apps is reflected immediately.
+      if (wantsLiveScreen) {
+        const ageMs = activeScreen ? Date.now() - activeScreen.capturedAtMs : Infinity;
+        if (fromVoice || !activeScreen || ageMs > 450) {
+          setIsCapturingScreen(true);
+          isCapturingScreenRef.current = true;
+          try {
+            const fresh = await invoke<ScreenCapturePayload>("capture_active_screen", {
+              includeOcr: true,
+            });
+            activeScreen = fresh;
+            applyFreshCapture(fresh);
+          } catch (err) {
+            const msg = String(err);
+            if (msg.toLowerCase().includes("permission")) {
+              setPermissionMissing(true);
+              permissionMissingRef.current = true;
+              activeScreen = null;
+              setScreenCapture(null);
+              screenCaptureRef.current = null;
+            }
+          } finally {
+            setIsCapturingScreen(false);
+            isCapturingScreenRef.current = false;
+          }
         }
       }
 
@@ -279,16 +320,21 @@ export function QuickBarView() {
         isScreenTurn && activeScreen
           ? {
               frontmostApp: activeScreen.frontmostApp,
+              windowTitle: activeScreen.windowTitle ?? null,
               ocrText: activeScreen.ocrText ?? null,
+              capturedAtMs: activeScreen.capturedAtMs,
             }
           : null;
+
+      const screenBadgeLabel =
+        isScreenTurn && activeScreen ? formatScreenDisplayLabel(activeScreen, 44) : undefined;
 
       const userMsg: UiChatMessage = {
         id: crypto.randomUUID(),
         role: "user",
         content: promptText,
         images: !isScreenTurn && currentTurnImages.length > 0 ? currentTurnImages : undefined,
-        screenApp: isScreenTurn && activeScreen ? activeScreen.frontmostApp : undefined,
+        screenApp: screenBadgeLabel,
       };
       const assistantId = crypto.randomUUID();
       const assistantPlaceholder: UiChatMessage = {
@@ -305,9 +351,12 @@ export function QuickBarView() {
         .map((m) => (isScreenTurn ? { ...m, images: undefined } : m));
 
       const historyForApi = [
-        ...prior.map(({ role, content, images }) => ({
+        ...prior.map(({ role, content, images, screenApp }) => ({
           role,
-          content,
+          content:
+            isScreenTurn && role === "user" && screenApp
+              ? `[Earlier screen: ${screenApp}] ${content}`
+              : content,
           images: isScreenTurn ? [] : images ?? [],
         })),
         {
@@ -354,7 +403,7 @@ export function QuickBarView() {
         setErrorText(String(err));
       }
     },
-    [interruptActiveStream]
+    [applyFreshCapture, interruptActiveStream]
   );
 
   const lastMsg = messages.length > 0 ? messages[messages.length - 1] : null;
@@ -384,36 +433,47 @@ export function QuickBarView() {
   const voiceActiveRef = useRef(false);
   voiceActiveRef.current = voice.isCallActive || voice.isListening || voice.isSpeaking;
 
-  const refreshScreenCapture = useCallback(async (promptPermission = false) => {
-    setIsCapturingScreen(true);
-    setErrorText(null);
-    try {
-      const perms = await invoke<ScreenPermissions>("check_screen_permissions", {
-        prompt: promptPermission,
-      });
-      if (!perms.screenRecording) {
-        setPermissionMissing(true);
-        setScreenCapture(null);
-        return;
-      }
+  const refreshScreenCapture = useCallback(
+    async (promptPermission = false) => {
+      if (isCapturingScreenRef.current) return;
+      setIsCapturingScreen(true);
+      isCapturingScreenRef.current = true;
+      setErrorText(null);
+      try {
+        const perms = await invoke<ScreenPermissions>("check_screen_permissions", {
+          prompt: promptPermission,
+        });
+        if (!perms.screenRecording) {
+          setPermissionMissing(true);
+          permissionMissingRef.current = true;
+          setScreenCapture(null);
+          screenCaptureRef.current = null;
+          return;
+        }
 
-      setPermissionMissing(false);
-      const captured = await invoke<ScreenCapturePayload>("capture_active_screen", {
-        includeOcr: true,
-      });
-      setScreenCapture(captured);
-    } catch (err) {
-      const msg = String(err);
-      if (msg.toLowerCase().includes("permission")) {
-        setPermissionMissing(true);
-        setScreenCapture(null);
-      } else {
-        setErrorText(msg);
+        setPermissionMissing(false);
+        permissionMissingRef.current = false;
+        const captured = await invoke<ScreenCapturePayload>("capture_active_screen", {
+          includeOcr: true,
+        });
+        applyFreshCapture(captured);
+      } catch (err) {
+        const msg = String(err);
+        if (msg.toLowerCase().includes("permission")) {
+          setPermissionMissing(true);
+          permissionMissingRef.current = true;
+          setScreenCapture(null);
+          screenCaptureRef.current = null;
+        } else {
+          setErrorText(msg);
+        }
+      } finally {
+        setIsCapturingScreen(false);
+        isCapturingScreenRef.current = false;
       }
-    } finally {
-      setIsCapturingScreen(false);
-    }
-  }, []);
+    },
+    [applyFreshCapture]
+  );
 
   useEffect(() => {
     document.documentElement.classList.add("quickbar-transparent");
@@ -467,6 +527,7 @@ export function QuickBarView() {
     seeScreen,
     permissionMissing,
     screenCapture,
+    screenDismissed,
     isCapturingScreen,
     voice.missingPermission,
     voice.phase,
@@ -490,6 +551,7 @@ export function QuickBarView() {
 
   useEffect(() => {
     let disposed = false;
+    let focusRefreshTimer: ReturnType<typeof setTimeout> | null = null;
     const unsubs: Array<() => void> = [];
 
     const onKeyDown = (e: KeyboardEvent) => {
@@ -512,10 +574,13 @@ export function QuickBarView() {
         if (seeScreenRef.current && payload) {
           if (payload.permissionMissing) {
             setPermissionMissing(true);
+            permissionMissingRef.current = true;
             setScreenCapture(null);
+            screenCaptureRef.current = null;
           } else if (payload.capture) {
             setPermissionMissing(false);
-            setScreenCapture(payload.capture);
+            permissionMissingRef.current = false;
+            applyFreshCapture(payload.capture);
             setErrorText(null);
           } else if (payload.error) {
             setErrorText(payload.error);
@@ -534,6 +599,28 @@ export function QuickBarView() {
         if (focused) {
           if (seeScreenRef.current && permissionMissingRef.current) {
             void refreshScreenCapture(false);
+          } else if (
+            seeScreenRef.current &&
+            !permissionMissingRef.current &&
+            !screenDismissedRef.current &&
+            !streamingRef.current
+          ) {
+            // Refresh the preview pill when clicking back into a pinned / voice-active Quick Bar
+            // after navigating to another Safari tab or application.
+            if (focusRefreshTimer) clearTimeout(focusRefreshTimer);
+            focusRefreshTimer = setTimeout(() => {
+              if (
+                !disposed &&
+                seeScreenRef.current &&
+                !permissionMissingRef.current &&
+                !screenDismissedRef.current &&
+                !streamingRef.current &&
+                !isCapturingScreenRef.current &&
+                Date.now() - lastCaptureAtRef.current > 1200
+              ) {
+                void refreshScreenCapture(false);
+              }
+            }, 180);
           }
           void voice.checkPermissions(false);
           return;
@@ -602,16 +689,19 @@ export function QuickBarView() {
     void wireEvents();
     return () => {
       disposed = true;
+      if (focusRefreshTimer) clearTimeout(focusRefreshTimer);
       window.removeEventListener("keydown", onKeyDown);
       unsubs.forEach((fn) => fn());
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [refreshScreenCapture]);
+  }, [applyFreshCapture, refreshScreenCapture]);
 
   async function handleToggleSeeScreen() {
     const next = !seeScreen;
     setSeeScreen(next);
     seeScreenRef.current = next;
+    screenDismissedRef.current = false;
+    setScreenDismissed(false);
 
     try {
       localStorage.setItem(SEE_SCREEN_STORAGE_KEY, next ? "1" : "0");
@@ -622,7 +712,9 @@ export function QuickBarView() {
 
     if (!next) {
       setScreenCapture(null);
+      screenCaptureRef.current = null;
       setPermissionMissing(false);
+      permissionMissingRef.current = false;
       return;
     }
 
@@ -737,7 +829,8 @@ export function QuickBarView() {
     inputRef.current?.focus();
   }
 
-  const activeScreenReady = seeScreen && !permissionMissing && Boolean(screenCapture);
+  const activeScreenReady =
+    seeScreen && !permissionMissing && !screenDismissed && Boolean(screenCapture);
   const canSend =
     !isStreaming &&
     !isCapturingScreen &&
@@ -749,6 +842,13 @@ export function QuickBarView() {
     -1
   );
   const visibleMessages = showFullChat ? messages : messages.slice(Math.max(0, latestUserIndex));
+
+  const pillDisplayLabel = screenCapture ? formatScreenDisplayLabel(screenCapture, 36) : "";
+  const pillTooltip = screenCapture
+    ? screenCapture.windowTitle
+      ? `${screenCapture.frontmostApp} — ${screenCapture.windowTitle}`
+      : screenCapture.frontmostApp
+    : "";
 
   return (
     <div className="quickbar-shell">
@@ -948,23 +1048,23 @@ export function QuickBarView() {
           </div>
         )}
 
-        {/* Compact Removable Screen Preview Pill */}
+        {/* Compact Removable Screen Preview Pill (shows App + Active Safari/Window Tab Title) */}
         {seeScreen && !permissionMissing && (
           <div className="quickbar-screen-row">
             {isCapturingScreen ? (
               <div className="quickbar-screen-pill">
                 <QuickBarIcon name="loading" size={13} className="quickbar-icon-spin" />
-                <span className="quickbar-screen-app">Capturing active screen...</span>
+                <span className="quickbar-screen-app">Refreshing active screen & OCR...</span>
               </div>
-            ) : screenCapture ? (
+            ) : screenCapture && !screenDismissed ? (
               <div className="quickbar-screen-pill">
                 <img
                   src={screenCapture.imageDataUrl}
-                  alt={`Active screen: ${screenCapture.frontmostApp}`}
+                  alt={`Active screen: ${pillTooltip}`}
                   className="quickbar-screen-thumb"
                 />
-                <span className="quickbar-screen-app" title={screenCapture.frontmostApp}>
-                  Screen · <strong>{screenCapture.frontmostApp}</strong>
+                <span className="quickbar-screen-app" title={pillTooltip}>
+                  Screen · <strong>{pillDisplayLabel}</strong>
                 </span>
                 {screenCapture.ocrText && <span className="quickbar-screen-ocr-tag">OCR</span>}
                 <button
@@ -979,8 +1079,13 @@ export function QuickBarView() {
                 <button
                   type="button"
                   className="quickbar-screen-pill-btn"
-                  onClick={() => setScreenCapture(null)}
-                  title="Remove screen capture from this prompt"
+                  onClick={() => {
+                    setScreenCapture(null);
+                    screenCaptureRef.current = null;
+                    setScreenDismissed(true);
+                    screenDismissedRef.current = true;
+                  }}
+                  title="Detach screen from next typed message"
                   aria-label="Remove screen capture"
                 >
                   <QuickBarIcon name="close" size={12} />
@@ -990,7 +1095,11 @@ export function QuickBarView() {
               <button
                 type="button"
                 className="quickbar-screen-recapture"
-                onClick={() => void refreshScreenCapture(false)}
+                onClick={() => {
+                  setScreenDismissed(false);
+                  screenDismissedRef.current = false;
+                  void refreshScreenCapture(false);
+                }}
               >
                 <QuickBarIcon name="refresh" size={12} />
                 <span>Capture active screen</span>
@@ -1044,7 +1153,7 @@ export function QuickBarView() {
             className="quickbar-input"
             placeholder={
               voice.isCallActive
-                ? "Live voice active — talk anytime or type a message..."
+                ? "Live voice active — talk naturally anytime or type..."
                 : activeScreenReady && screenCapture
                 ? `Talk or ask about ${screenCapture.frontmostApp} on your screen...`
                 : "Ask Local Desk, tap the mic for live voice, or paste a screenshot..."

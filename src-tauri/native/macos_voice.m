@@ -20,6 +20,45 @@ typedef void (*macos_voice_event_cb)(int event_type, const char *text_utf8, floa
 
 static macos_voice_event_cb g_voice_cb = NULL;
 
+// ---- Speech-to-text engine ----
+// SYSTEM:  Apple's SFSpeechRecognizer transcribes inside this file (the original behaviour).
+// WHISPER: this file only records. It cuts the microphone signal into utterances and hands the
+//          raw audio to the host, which transcribes it with a local Whisper model.
+#define VOICE_ENGINE_SYSTEM  0
+#define VOICE_ENGINE_WHISPER 1
+
+#define VOICE_AUDIO_PARTIAL 1 // the utterance so far, while the user is still talking
+#define VOICE_AUDIO_FINAL   2 // a finished utterance (sample_count 0 = it was only noise)
+
+#define VOICE_AUDIO_FLAG_TOUCHED_TTS    1 // the assistant was speaking while this was recorded
+#define VOICE_AUDIO_FLAG_UNLOCKED       2 // the user was already known to be interrupting
+#define VOICE_AUDIO_FLAG_ECHO_CANCELLED 4 // recorded through the echo-cancelling microphone path
+
+// `samples` is 16 kHz mono float PCM and is only valid for the duration of the call.
+typedef void (*macos_voice_audio_cb)(
+    int kind,
+    const float *samples,
+    uint32_t sample_count,
+    uint64_t utterance_id,
+    int flags,
+    uint32_t voiced_ms
+);
+
+static macos_voice_audio_cb g_voice_audio_cb = NULL;
+static int g_voice_engine = VOICE_ENGINE_SYSTEM;
+
+static const double kWhisperSampleRate = 16000.0;
+static const double kSegPreRollSec = 0.45;       // audio kept from just before speech starts
+static const double kSegOnsetVoicedSec = 0.08;   // this much continuous sound starts an utterance
+static const double kSegEndSilenceSec = 0.75;    // this much quiet ends it
+static const double kSegMaxUtteranceSec = 28.0;  // Whisper works on 30 s windows
+static const double kSegMinVoicedSec = 0.20;     // less than this is a click or a cough
+static const double kSegFirstSnapshotSec = 0.7;
+static const double kSegSnapshotEverySec = 1.0;
+static const float kSegFloorQuiet = 0.011f;
+static const float kSegFloorDuringTts = 0.028f;
+static const float kSegFloorMax = 0.05f;
+
 static void emit_voice_event(int event_type, NSString *text, float level) {
     macos_voice_event_cb cb = g_voice_cb;
     if (!cb) return;
@@ -152,6 +191,23 @@ static int normalize_speech_status(SFSpeechRecognizerAuthorizationStatus st) {
 // YES while the microphone runs through Apple's voice-processing unit (acoustic echo cancellation),
 // which removes the assistant's own speaker output from the mic signal before recognition.
 @property (nonatomic, assign) BOOL echoCancellationActive;
+
+// ---- Whisper capture (see VOICE_ENGINE_WHISPER). Everything below is guarded by segLock. ----
+@property (nonatomic, assign) BOOL whisperMode;
+@property (nonatomic, strong) NSObject *segLock;
+@property (nonatomic, strong) NSMutableData *segPreRoll;
+@property (nonatomic, strong) NSMutableData *segSpeech;
+@property (nonatomic, assign) uint64_t segEngineGen;
+@property (nonatomic, assign) uint64_t segUtteranceId;
+@property (nonatomic, assign) BOOL segInSpeech;
+@property (nonatomic, assign) BOOL segTouchedTts;
+@property (nonatomic, assign) BOOL segCommitRequested;
+@property (nonatomic, assign) NSInteger segSnapshotCount;
+@property (nonatomic, assign) double segNoiseFloor;
+@property (nonatomic, assign) double segOnsetSec;
+@property (nonatomic, assign) double segVoicedSec;
+@property (nonatomic, assign) double segTrailingSilenceSec;
+@property (nonatomic, assign) double segSinceSnapshotSec;
 @end
 
 @implementation LocalDeskVoiceController
@@ -182,8 +238,177 @@ static int normalize_speech_status(SFSpeechRecognizerAuthorizationStatus st) {
         _bargeInUnlockedCurrentUtterance = NO;
         _ttsTailUntil = 0.0;
         _isSynthesizerSpeaking = NO;
+        _whisperMode = NO;
+        _segLock = [[NSObject alloc] init];
+        _segPreRoll = [NSMutableData data];
+        _segSpeech = [NSMutableData data];
+        _segNoiseFloor = 0.004;
     }
     return self;
+}
+
+// ---------------- Whisper capture: cutting the microphone signal into utterances ----------------
+
+// Forgets any half-recorded utterance. Audio from an engine other than `gen` is ignored from
+// here on, so a tap callback that was already running when the microphone stopped cannot leak in.
+- (void)resetWhisperSegmentForEngineGen:(uint64_t)gen {
+    @synchronized(self.segLock) {
+        self.segEngineGen = gen;
+        self.segInSpeech = NO;
+        self.segTouchedTts = NO;
+        self.segCommitRequested = NO;
+        self.segSnapshotCount = 0;
+        self.segOnsetSec = 0.0;
+        self.segVoicedSec = 0.0;
+        self.segTrailingSilenceSec = 0.0;
+        self.segSinceSnapshotSec = 0.0;
+        [self.segSpeech setLength:0];
+        [self.segPreRoll setLength:0];
+    }
+}
+
+// Called for every microphone buffer (already 16 kHz mono) while Whisper capture is on.
+// An utterance starts when sound rises above the background, and ends after a short silence.
+// The finished audio goes to the host for transcription; while the user is still talking,
+// snapshots of the utterance so far go out about once a second for the live transcript.
+//
+// Nothing is thrown away here because the assistant happened to be speaking: such audio is
+// flagged instead, and the app decides from the transcript whether it was the user or an echo.
+- (void)whisperConsumeSamples:(const float *)samples
+                        count:(NSUInteger)count
+                          rms:(float)rms
+                  inTtsOutput:(BOOL)inTtsOutput
+                     unlocked:(BOOL)unlocked
+                    engineGen:(uint64_t)gen {
+    macos_voice_audio_cb cb = g_voice_audio_cb;
+    if (!cb || !samples || count == 0) return;
+
+    NSData *outData = nil;
+    int outKind = 0;
+    int outFlags = 0;
+    uint64_t outUtteranceId = 0;
+    uint32_t outVoicedMs = 0;
+
+    @synchronized(self.segLock) {
+        if (self.segEngineGen != gen) return;
+
+        const double dur = (double)count / kWhisperSampleRate;
+        const NSUInteger byteCount = count * sizeof(float);
+
+        // Background level: follows quiet moments quickly and creeps up slowly, so a fan that
+        // switches on stops counting as speech after a few seconds. Not updated while the
+        // assistant talks, or its own voice would be learned as background.
+        if (!inTtsOutput) {
+            double noise = self.segNoiseFloor;
+            if ((double)rms < noise) {
+                noise = noise * 0.7 + (double)rms * 0.3;
+            } else {
+                noise += ((double)rms - noise) * fmin(1.0, 0.15 * dur);
+            }
+            self.segNoiseFloor = fmax(0.0005, noise);
+        }
+
+        float quietFloor = (float)(self.segNoiseFloor * 3.0);
+        if (quietFloor < kSegFloorQuiet) quietFloor = kSegFloorQuiet;
+        if (quietFloor > kSegFloorMax) quietFloor = kSegFloorMax;
+        float floorNow = quietFloor;
+        if (inTtsOutput && !unlocked && floorNow < kSegFloorDuringTts) {
+            floorNow = kSegFloorDuringTts;
+        }
+        BOOL voiced = rms > floorNow;
+
+        if (!self.segInSpeech) {
+            self.segCommitRequested = NO;
+
+            [self.segPreRoll appendBytes:samples length:byteCount];
+            const NSUInteger maxPreRollBytes =
+                (NSUInteger)(kSegPreRollSec * kWhisperSampleRate) * sizeof(float);
+            if (self.segPreRoll.length > maxPreRollBytes) {
+                NSUInteger drop = self.segPreRoll.length - maxPreRollBytes;
+                drop -= drop % sizeof(float);
+                [self.segPreRoll replaceBytesInRange:NSMakeRange(0, drop) withBytes:NULL length:0];
+            }
+
+            self.segOnsetSec = voiced ? (self.segOnsetSec + dur) : 0.0;
+            if (self.segOnsetSec >= kSegOnsetVoicedSec) {
+                self.segInSpeech = YES;
+                self.segUtteranceId += 1;
+                [self.segSpeech setLength:0];
+                [self.segSpeech appendData:self.segPreRoll];
+                [self.segPreRoll setLength:0];
+                self.segVoicedSec = self.segOnsetSec;
+                self.segOnsetSec = 0.0;
+                self.segTrailingSilenceSec = 0.0;
+                self.segSinceSnapshotSec = 0.0;
+                self.segSnapshotCount = 0;
+                self.segTouchedTts = inTtsOutput;
+            }
+            return;
+        }
+
+        [self.segSpeech appendBytes:samples length:byteCount];
+        if (inTtsOutput) self.segTouchedTts = YES;
+        if (voiced) {
+            self.segVoicedSec += dur;
+            self.segTrailingSilenceSec = 0.0;
+        } else {
+            self.segTrailingSilenceSec += dur;
+        }
+        self.segSinceSnapshotSec += dur;
+
+        const double totalSec =
+            (double)(self.segSpeech.length / sizeof(float)) / kWhisperSampleRate;
+        BOOL finished = self.segTrailingSilenceSec >= kSegEndSilenceSec ||
+                        totalSec >= kSegMaxUtteranceSec ||
+                        self.segCommitRequested;
+
+        if (finished) {
+            BOOL keep = self.segVoicedSec >= kSegMinVoicedSec;
+            outKind = VOICE_AUDIO_FINAL;
+            outData = keep ? [self.segSpeech copy] : [NSData data];
+        } else {
+            double due = (self.segSnapshotCount == 0) ? kSegFirstSnapshotSec : kSegSnapshotEverySec;
+            if (self.segSinceSnapshotSec >= due &&
+                self.segTrailingSilenceSec < 0.3 &&
+                self.segVoicedSec >= 0.3) {
+                outKind = VOICE_AUDIO_PARTIAL;
+                outData = [self.segSpeech copy];
+                self.segSinceSnapshotSec = 0.0;
+                self.segSnapshotCount += 1;
+            }
+        }
+
+        if (outKind != 0) {
+            outUtteranceId = self.segUtteranceId;
+            outVoicedMs = (uint32_t)llround(fmin(self.segVoicedSec, 600.0) * 1000.0);
+            if (self.segTouchedTts) outFlags |= VOICE_AUDIO_FLAG_TOUCHED_TTS;
+            if (unlocked) outFlags |= VOICE_AUDIO_FLAG_UNLOCKED;
+            if (self.echoCancellationActive) outFlags |= VOICE_AUDIO_FLAG_ECHO_CANCELLED;
+        }
+
+        if (outKind == VOICE_AUDIO_FINAL) {
+            self.segInSpeech = NO;
+            self.segTouchedTts = NO;
+            self.segCommitRequested = NO;
+            self.segSnapshotCount = 0;
+            self.segOnsetSec = 0.0;
+            self.segVoicedSec = 0.0;
+            self.segTrailingSilenceSec = 0.0;
+            self.segSinceSnapshotSec = 0.0;
+            [self.segSpeech setLength:0];
+        }
+    }
+
+    if (outKind != 0 && outData) {
+        cb(
+            outKind,
+            (const float *)outData.bytes,
+            (uint32_t)(outData.length / sizeof(float)),
+            outUtteranceId,
+            outFlags,
+            outVoicedMs
+        );
+    }
 }
 
 - (void)ensureSynthesizerOnMain {
@@ -226,6 +451,7 @@ static int normalize_speech_status(SFSpeechRecognizerAuthorizationStatus st) {
     self.utteranceFinalized = YES;
     self.utteranceTouchedTts = NO;
     self.bargeInUnlockedCurrentUtterance = NO;
+    [self resetWhisperSegmentForEngineGen:self.engineGen];
     [self detachCurrentUtteranceOnMain];
 
     if (self.audioEngine) {
@@ -318,6 +544,28 @@ static int normalize_speech_status(SFSpeechRecognizerAuthorizationStatus st) {
         return NO;
     }
 
+    // Whisper wants 16 kHz mono. The microphone usually runs at 44.1 or 48 kHz, so resample
+    // with the system converter (it low-pass filters; plain decimation would alias).
+    BOOL whisperCapture = self.whisperMode;
+    BOOL needsResample = fabs(recordingFormat.sampleRate - kWhisperSampleRate) > 0.5;
+    AVAudioFormat *whisperFormat = nil;
+    AVAudioConverter *whisperConverter = nil;
+    if (whisperCapture && needsResample) {
+        whisperFormat = [[AVAudioFormat alloc] initWithCommonFormat:AVAudioPCMFormatFloat32
+                                                         sampleRate:kWhisperSampleRate
+                                                           channels:1
+                                                        interleaved:NO];
+        if (whisperFormat) {
+            whisperConverter = [[AVAudioConverter alloc] initFromFormat:monoFormat
+                                                               toFormat:whisperFormat];
+        }
+        if (!whisperFormat || !whisperConverter) {
+            if (outError) *outError = @"Could not prepare microphone audio for speech recognition.";
+            return NO;
+        }
+    }
+    const double inputSampleRate = recordingFormat.sampleRate;
+
     __weak typeof(self) weakSelf = self;
 
     @try {
@@ -360,19 +608,69 @@ static int normalize_speech_status(SFSpeechRecognizerAuthorizationStatus st) {
                 return;
             }
 
-            SFSpeechAudioBufferRecognitionRequest *activeReq = nil;
-            @synchronized(strongSelf.tapLock) {
-                activeReq = strongSelf.recognitionRequest;
-            }
-            if (activeReq) {
-                [activeReq appendAudioPCMBuffer:monoBuf];
-            }
-
             float rms = (float)sqrt(sumSq / (double)frames);
             CFAbsoluteTime tapNow = CFAbsoluteTimeGetCurrent();
             BOOL inTtsOutput =
                 strongSelf.isSynthesizerSpeaking || (tapNow < strongSelf.ttsTailUntil);
             BOOL unlockedNow = strongSelf.bargeInUnlockedCurrentUtterance;
+
+            if (whisperCapture) {
+                if (!whisperConverter) {
+                    // The microphone already delivers 16 kHz.
+                    [strongSelf whisperConsumeSamples:dst
+                                                count:(NSUInteger)frames
+                                                  rms:rms
+                                          inTtsOutput:inTtsOutput
+                                             unlocked:unlockedNow
+                                            engineGen:myEngineGen];
+                } else {
+                    AVAudioFrameCount outCapacity = (AVAudioFrameCount)ceil(
+                        (double)frames * kWhisperSampleRate / inputSampleRate) + 64;
+                    AVAudioPCMBuffer *outBuf = [[AVAudioPCMBuffer alloc]
+                        initWithPCMFormat:whisperFormat
+                            frameCapacity:outCapacity];
+                    if (outBuf) {
+                        __block BOOL supplied = NO;
+                        NSError *convErr = nil;
+                        AVAudioConverterOutputStatus convStatus = [whisperConverter
+                            convertToBuffer:outBuf
+                                      error:&convErr
+                         withInputFromBlock:^AVAudioBuffer * _Nullable(
+                             AVAudioPacketCount inNumberOfPackets,
+                             AVAudioConverterInputStatus * _Nonnull outStatus
+                         ) {
+                            (void)inNumberOfPackets;
+                            if (supplied) {
+                                // Nothing more right now; the converter keeps its filter state
+                                // for the next microphone buffer.
+                                *outStatus = AVAudioConverterInputStatus_NoDataNow;
+                                return nil;
+                            }
+                            supplied = YES;
+                            *outStatus = AVAudioConverterInputStatus_HaveData;
+                            return monoBuf;
+                        }];
+                        if (convStatus != AVAudioConverterOutputStatus_Error &&
+                            outBuf.frameLength > 0 &&
+                            outBuf.floatChannelData != NULL) {
+                            [strongSelf whisperConsumeSamples:outBuf.floatChannelData[0]
+                                                        count:(NSUInteger)outBuf.frameLength
+                                                          rms:rms
+                                                  inTtsOutput:inTtsOutput
+                                                     unlocked:unlockedNow
+                                                    engineGen:myEngineGen];
+                        }
+                    }
+                }
+            } else {
+                SFSpeechAudioBufferRecognitionRequest *activeReq = nil;
+                @synchronized(strongSelf.tapLock) {
+                    activeReq = strongSelf.recognitionRequest;
+                }
+                if (activeReq) {
+                    [activeReq appendAudioPCMBuffer:monoBuf];
+                }
+            }
 
             float speechFloor = (inTtsOutput && !unlockedNow) ? 0.028f : 0.011f;
             if (rms > speechFloor) {
@@ -706,12 +1004,17 @@ static int normalize_speech_status(SFSpeechRecognizerAuthorizationStatus st) {
             [self stopSpeakingForBargeIn:NO epoch:0];
         }
 
+        BOOL wantWhisper = (g_voice_engine == VOICE_ENGINE_WHISPER);
+
         if (self.isListening &&
             self.audioEngine &&
             self.audioEngine.isRunning &&
+            self.whisperMode == wantWhisper &&
             [self.currentLocaleId isEqualToString:bcp47]) {
             self.continuousMode = continuous;
-            if (!self.recognitionTask || self.utteranceFinalized) {
+            if (wantWhisper) {
+                ok = YES;
+            } else if (!self.recognitionTask || self.utteranceFinalized) {
                 ok = [self startNewRecognitionUtteranceOnMainWithError:&errMsg];
             } else {
                 ok = YES;
@@ -722,6 +1025,33 @@ static int normalize_speech_status(SFSpeechRecognizerAuthorizationStatus st) {
 
         [self teardownAudioOnMain];
 
+        if (wantWhisper) {
+            // Record only: the host transcribes with Whisper, so Apple's recognizer (and its
+            // Speech Recognition permission) is not involved at all.
+            self.whisperMode = YES;
+            self.speechRecognizer = nil;
+            self.currentLocaleId = bcp47;
+            self.continuousMode = continuous;
+            self.consecutiveFailures = 0;
+            self.engineGen += 1;
+            uint64_t whisperEngineGen = self.engineGen;
+            self.lastLevelEmitTime = 0.0;
+            [self resetWhisperSegmentForEngineGen:whisperEngineGen];
+
+            NSString *whisperEngineErr = nil;
+            if (![self startAudioEngineOnMainForGen:whisperEngineGen outError:&whisperEngineErr]) {
+                errMsg = whisperEngineErr ?: @"Could not start microphone audio engine.";
+                [self teardownAudioOnMain];
+                return;
+            }
+
+            self.isListening = YES;
+            aecActive = self.echoCancellationActive;
+            ok = YES;
+            return;
+        }
+
+        self.whisperMode = NO;
         SFSpeechRecognizer *recognizer = create_best_recognizer(bcp47);
         if (!recognizer || !recognizer.isAvailable) {
             errMsg = @"Speech recognition is unavailable. Turn ON Dictation in System Settings > Keyboard > Dictation.";
@@ -764,6 +1094,16 @@ static int normalize_speech_status(SFSpeechRecognizerAuthorizationStatus st) {
 
 - (void)commitCurrentUtteranceNow {
     dispatch_async(dispatch_get_main_queue(), ^{
+        if (self.isListening && self.whisperMode) {
+            // "Send now": close the utterance at the next microphone buffer.
+            self.bargeInUnlockedCurrentUtterance = YES;
+            @synchronized(self.segLock) {
+                if (self.segInSpeech) {
+                    self.segCommitRequested = YES;
+                }
+            }
+            return;
+        }
         if (!self.isListening || self.utteranceFinalized) {
             return;
         }
@@ -817,6 +1157,10 @@ static int normalize_speech_status(SFSpeechRecognizerAuthorizationStatus st) {
         if (!strongSelf) return;
         strongSelf.pendingPostTtsFlushBlock = nil;
         strongSelf.ttsTailUntil = 0.0;
+
+        // Whisper capture has no recognizer to restart: audio recorded while the assistant
+        // spoke is flagged, and the app judges it from the transcript.
+        if (strongSelf.whisperMode) return;
 
         if (!strongSelf.isSynthesizerSpeaking &&
             !strongSelf.bargeInUnlockedCurrentUtterance &&
@@ -975,7 +1319,8 @@ static int normalize_speech_status(SFSpeechRecognizerAuthorizationStatus st) {
         self.isSynthesizerSpeaking = NO;
         [self schedulePostTtsEchoFlushOnMain];
         emit_voice_event(VOICE_EVENT_TTS_FINISHED, nil, 0.0f);
-    } else if (!self.bargeInUnlockedCurrentUtterance &&
+    } else if (!self.whisperMode &&
+               !self.bargeInUnlockedCurrentUtterance &&
                self.isListening &&
                self.continuousMode &&
                self.audioEngine &&
@@ -1013,6 +1358,16 @@ void macos_voice_set_callback(macos_voice_event_cb cb) {
     g_voice_cb = cb;
 }
 
+void macos_voice_set_audio_callback(macos_voice_audio_cb cb) {
+    g_voice_audio_cb = cb;
+}
+
+// Chooses who transcribes: VOICE_ENGINE_SYSTEM (0) or VOICE_ENGINE_WHISPER (1).
+// Takes effect the next time listening starts.
+void macos_voice_set_engine(int engine) {
+    g_voice_engine = (engine == VOICE_ENGINE_WHISPER) ? VOICE_ENGINE_WHISPER : VOICE_ENGINE_SYSTEM;
+}
+
 void macos_voice_check_status(
     bool prompt_if_needed,
     bool *out_mic_ok,
@@ -1042,9 +1397,14 @@ void macos_voice_check_status(
             micStatus = [AVCaptureDevice authorizationStatusForMediaType:AVMediaTypeAudio];
         }
 
+        // With Whisper nothing is sent to Apple's recognizer, so its permission is neither
+        // requested nor required. Only the microphone is.
+        BOOL needsSystemSpeech = (g_voice_engine != VOICE_ENGINE_WHISPER);
+
         SFSpeechRecognizerAuthorizationStatus speechStatus =
             [SFSpeechRecognizer authorizationStatus];
-        if (speechStatus == SFSpeechRecognizerAuthorizationStatusNotDetermined &&
+        if (needsSystemSpeech &&
+            speechStatus == SFSpeechRecognizerAuthorizationStatusNotDetermined &&
             prompt_if_needed &&
             !onMain) {
             dispatch_semaphore_t sem = dispatch_semaphore_create(0);
@@ -1061,15 +1421,23 @@ void macos_voice_check_status(
             speechStatus = [SFSpeechRecognizer authorizationStatus];
         }
 
-        SFSpeechRecognizer *probe = create_best_recognizer(@"en-US");
-
         if (out_mic_ok) *out_mic_ok = (micStatus == AVAuthorizationStatusAuthorized);
-        if (out_speech_ok) *out_speech_ok = (speechStatus == SFSpeechRecognizerAuthorizationStatusAuthorized);
-        if (out_on_device_available) {
-            *out_on_device_available = (probe != nil && probe.supportsOnDeviceRecognition);
-        }
         if (out_mic_auth_code) *out_mic_auth_code = normalize_mic_status(micStatus);
-        if (out_speech_auth_code) *out_speech_auth_code = normalize_speech_status(speechStatus);
+
+        if (!needsSystemSpeech) {
+            if (out_speech_ok) *out_speech_ok = true;
+            if (out_on_device_available) *out_on_device_available = true;
+            if (out_speech_auth_code) *out_speech_auth_code = 3;
+        } else {
+            SFSpeechRecognizer *probe = create_best_recognizer(@"en-US");
+            if (out_speech_ok) {
+                *out_speech_ok = (speechStatus == SFSpeechRecognizerAuthorizationStatusAuthorized);
+            }
+            if (out_on_device_available) {
+                *out_on_device_available = (probe != nil && probe.supportsOnDeviceRecognition);
+            }
+            if (out_speech_auth_code) *out_speech_auth_code = normalize_speech_status(speechStatus);
+        }
     }
 }
 

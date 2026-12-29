@@ -6,6 +6,7 @@ import { openPath } from "@tauri-apps/plugin-opener";
 import { LANGUAGE_OPTIONS } from "../hooks/useLocalAi";
 import { AttachmentIcon } from "./AttachmentIcon";
 import { useLocalVoice } from "../hooks/useLocalVoice";
+import { VoiceLiveBar } from "./VoiceLiveBar";
 import type {
   AssistantModeId,
   ArchivedAttachment,
@@ -233,14 +234,24 @@ export function ChatView({
   const pendingImagesRef = useRef<PendingImage[]>([]);
   pendingImagesRef.current = pendingImages;
 
+const lastMessage = messages.length > 0 ? messages[messages.length - 1] : null;
+  const hasStreamingText = Boolean(
+    isStreaming && lastMessage?.role === "assistant" && lastMessage.content.length > 0
+  );
+  const activeToolLabel =
+    isStreaming && lastMessage?.role === "assistant"
+      ? lastMessage.toolSteps?.find((s) => s.status === "running")?.label ?? null
+      : null;
+
   const voice = useLocalVoice({
     windowLabel: "main",
     languageName: language.name,
     isStreaming,
+    hasStreamingText,
     onFinalTranscript: (transcript) => {
       if (isPreparingAttachments) return;
       const imgs = pendingImagesRef.current.map((img) => img.dataUrl);
-      voice.resetSpeechTurn();
+      voice.prepareTurnForSpeech();
       onSend(transcript, undefined, imgs.length > 0 ? imgs : undefined, true);
       setInput("");
       setPendingImages([]);
@@ -249,12 +260,18 @@ export function ChatView({
   });
 
   useEffect(() => {
-    if (!voice.ttsEnabled || messages.length === 0) return;
+    if ((!voice.ttsEnabled && !voice.isCallActive) || messages.length === 0) return;
     const last = messages[messages.length - 1];
     if (last.role === "assistant" && last.content) {
-      voice.feedAssistantStream(last.content, !isStreaming);
+      voice.feedAssistantStream(last.content, !isStreaming, last.id);
     }
-  }, [messages, isStreaming, voice.ttsEnabled, voice.feedAssistantStream]);
+  }, [
+    messages,
+    isStreaming,
+    voice.ttsEnabled,
+    voice.isCallActive,
+    voice.feedAssistantStream,
+  ]);
 
   const isHome = messages.length === 0;
   const activeModeObj =
@@ -673,24 +690,53 @@ function handleSubmit() {
         </div>
       )}
 
-      {(voice.isListening || voice.liveTranscript) && (
-        <div className="voice-listening-strip">
-          <span
-            className="voice-level-dot"
-            style={{ transform: `scale(${1 + voice.micLevel * 0.65})` }}
-          />
-          <span className="voice-listening-text">
-            {voice.liveTranscript || "Listening... speak naturally (pauses auto-send)"}
-          </span>
-          <button
-            type="button"
-            className="btn-copy-subtle"
-            onClick={() => void voice.cancelListening()}
-          >
-            Cancel
-          </button>
+{voice.missingPermission && (
+        <div className="quickbar-permission-banner" style={{ margin: "8px 14px 0" }}>
+          <div className="quickbar-permission-copy">
+            <strong>
+              {voice.missingPermission === "microphone"
+                ? "Microphone access needed"
+                : "Speech Recognition access needed"}
+            </strong>
+            <span>
+              {voice.permissionDeniedHint && voice.missingPermission === "speech"
+                ? "Enable Speech Recognition in System Settings (in dev mode, run tauri dev from macOS Terminal.app rather than VS Code's terminal)."
+                : "Allow Local Desk in System Settings to use live two-way voice chat."}
+            </span>
+          </div>
+          <div className="quickbar-permission-actions">
+            <button
+              type="button"
+              className="quickbar-perm-primary"
+              onClick={() => void voice.openPermissionSettings()}
+            >
+              Open System Settings
+            </button>
+            <button
+              type="button"
+              className="top-pill-btn"
+              onClick={() => void voice.checkPermissions(true)}
+            >
+              Retry
+            </button>
+          </div>
         </div>
       )}
+
+      <VoiceLiveBar
+        phase={voice.phase}
+        micLevel={voice.micLevel}
+        liveTranscript={voice.liveTranscript}
+        justInterrupted={voice.justInterrupted}
+        activeToolLabel={activeToolLabel}
+        onSendNow={() => void voice.commitUtteranceNow()}
+        onQuietSpeech={() => {
+          void voice.stopSpeaking();
+          if (isStreaming) onStop();
+        }}
+        onToggleMute={() => void voice.toggleMute()}
+        onEndCall={() => void voice.endCall()}
+      />
       
       <textarea
         ref={textareaRef}
@@ -878,23 +924,29 @@ function handleSubmit() {
             </svg>
           </button>
 
-          {/* Voice Input (STT) Microphone Button */}
+          {/* Live Two-Way Voice Chat Button */}
           <button
             type="button"
             className={`circle-soft-btn voice-mic-btn ${
-              voice.isListening ? "is-listening" : ""
+              voice.isCallActive ? "is-listening" : ""
             }`}
             disabled={isPreparingAttachments}
             onClick={() => void voice.toggleListening()}
             style={
-              voice.isListening
+              voice.isCallActive && voice.phase === "listening"
                 ? {
                     boxShadow: `0 0 0 ${Math.round(3 + voice.micLevel * 7)}px rgba(239, 68, 68, 0.22)`,
                   }
                 : undefined
             }
-            title={voice.isListening ? "Stop & send voice message" : "Speak to Local Desk"}
-            aria-pressed={voice.isListening}
+            title={
+              voice.isCallActive
+                ? voice.liveTranscript
+                  ? "Send spoken sentence now"
+                  : "End live voice chat"
+                : "Start live two-way voice chat"
+            }
+            aria-pressed={voice.isCallActive}
           >
             <svg
               width="15"

@@ -3509,3 +3509,322 @@ html.screen-overlay-transparent #root {
     transform: scale(1.18);
   }
 }
+
+/* --- Conversation polish: bubbles, activity steps, thinking dots, reply actions --- */
+/* Shared by the main chat and the quick bar. Kept last so it wins over the earlier rules. */
+
+:root {
+  --accent: #7c65e1;
+  --accent-strong: #5f50a8;
+  --accent-soft: rgba(124, 101, 225, 0.11);
+  --accent-border: rgba(124, 101, 225, 0.24);
+}
+
+:root[data-theme="dark"] {
+  --accent: #a78bfa;
+  --accent-strong: #c4b5fd;
+  --accent-soft: rgba(167, 139, 250, 0.16);
+  --accent-border: rgba(167, 139, 250, 0.32);
+}
+
+/* Messages ease in once, when they are added. */
+@keyframes message-in {
+  from {
+    opacity: 0;
+    transform: translateY(6px);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+
+.msg-row,
+.quickbar-msg {
+  animation: message-in 200ms ease-out backwards;
+}
+
+/* Main chat */
+
+.messages-column {
+  gap: 26px;
+}
+
+.msg-content-wrap {
+  gap: 8px;
+}
+
+.msg-body-assistant {
+  line-height: 1.65;
+}
+
+.msg-body-user,
+:root[data-theme="dark"] .msg-body-user {
+  background: var(--accent-soft);
+  border: 1px solid var(--accent-border);
+  padding: 9px 14px;
+  border-radius: 18px;
+  border-bottom-right-radius: 6px;
+  line-height: 1.5;
+}
+
+.msg-avatar {
+  border-radius: 9px;
+  box-shadow: 0 0 0 3px var(--accent-soft);
+}
+
+/* Reply actions stay out of the way until the reply is pointed at; the newest reply
+   always shows them, and keyboard focus reveals them too. */
+.msg-footer-bar {
+  gap: 4px;
+  margin-left: -7px;
+  opacity: 0;
+  transition: opacity 140ms ease;
+}
+
+.msg-row:hover .msg-footer-bar,
+.msg-row:focus-within .msg-footer-bar,
+.msg-row.is-latest .msg-footer-bar {
+  opacity: 1;
+}
+
+@media (hover: none) {
+  .msg-footer-bar {
+    opacity: 1;
+  }
+}
+
+.btn-copy-subtle {
+  padding: 4px 9px;
+  border-radius: 999px;
+  font-weight: 500;
+  color: var(--text-muted);
+}
+
+.btn-copy-subtle:hover {
+  color: var(--accent-strong);
+  background: var(--accent-soft);
+}
+
+.btn-copy-subtle:focus-visible,
+.activity-steps-toggle:focus-visible {
+  outline: 2px solid var(--accent-border);
+  outline-offset: 2px;
+}
+
+/* Quick bar conversation */
+
+.quickbar-body {
+  gap: 14px;
+  padding: 12px 16px 14px;
+  scroll-padding-bottom: 14px;
+}
+
+.quickbar-msg {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+}
+
+.quickbar-msg-user {
+  align-items: flex-end;
+}
+
+.quickbar-user-bubble,
+:root[data-theme="dark"] .quickbar-user-bubble {
+  background: var(--accent-soft);
+  border: 1px solid var(--accent-border);
+  padding: 7px 12px;
+  border-radius: 16px;
+  border-bottom-right-radius: 5px;
+  line-height: 1.45;
+}
+
+.quickbar-assistant-body {
+  line-height: 1.58;
+  min-width: 0;
+}
+
+.quickbar-msg-screen-tag {
+  margin-bottom: 0;
+  color: var(--accent-strong);
+  background: var(--accent-soft);
+  opacity: 1;
+}
+
+.quickbar-thinking {
+  font-style: normal;
+}
+
+.quickbar-error {
+  border: 1px solid rgba(220, 38, 38, 0.18);
+  border-radius: 12px;
+  line-height: 1.45;
+}
+
+/* What the assistant is doing: one line per step */
+
+.activity-steps {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 5px;
+  max-width: 100%;
+}
+
+.activity-steps-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  max-width: 100%;
+}
+
+.activity-step {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  font-size: 0.78rem;
+  line-height: 1.4;
+  color: var(--text-muted);
+}
+
+.activity-step.is-running {
+  color: var(--text-main);
+  font-weight: 500;
+}
+
+.activity-step-mark {
+  flex-shrink: 0;
+  width: 16px;
+  height: 16px;
+  margin-top: 1px;
+  border-radius: 50%;
+  display: inline-grid;
+  place-items: center;
+}
+
+.activity-step.is-done .activity-step-mark {
+  background: var(--accent-soft);
+  color: var(--accent-strong);
+}
+
+.activity-step-spinner {
+  width: 12px;
+  height: 12px;
+  border-radius: 50%;
+  border: 1.6px solid var(--accent-border);
+  border-top-color: var(--accent);
+  animation: activity-spin 800ms linear infinite;
+}
+
+.activity-step-label {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.activity-steps-toggle {
+  font-size: 0.72rem;
+  font-weight: 500;
+  line-height: 1;
+  padding: 4px 9px;
+  border-radius: 999px;
+  color: var(--accent-strong);
+  background: var(--accent-soft);
+}
+
+.activity-steps-toggle:hover {
+  background: var(--accent-border);
+}
+
+@keyframes activity-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+/* Thinking: three quiet dots instead of a line of text */
+
+.typing-dots {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 1.5em;
+  vertical-align: middle;
+}
+
+.typing-dots span {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--accent);
+  opacity: 0.35;
+  animation: typing-dot 1.2s ease-in-out infinite;
+}
+
+.typing-dots span:nth-child(2) {
+  animation-delay: 150ms;
+}
+
+.typing-dots span:nth-child(3) {
+  animation-delay: 300ms;
+}
+
+@keyframes typing-dot {
+  0%,
+  60%,
+  100% {
+    opacity: 0.3;
+    transform: translateY(0);
+  }
+  30% {
+    opacity: 1;
+    transform: translateY(-3px);
+  }
+}
+
+/* A caret at the end of the reply while it is still being written */
+
+.is-streaming .markdown-body > p:last-child::after,
+.is-streaming .markdown-body > :is(ul, ol):last-child > li:last-child::after {
+  content: "";
+  display: inline-block;
+  width: 2px;
+  height: 1em;
+  margin-left: 3px;
+  vertical-align: -0.14em;
+  border-radius: 1px;
+  background: var(--accent);
+  animation: reply-caret 1s steps(2, jump-none) infinite;
+}
+
+@keyframes reply-caret {
+  from {
+    opacity: 1;
+  }
+  to {
+    opacity: 0;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .msg-row,
+  .quickbar-msg,
+  .activity-step-spinner,
+  .typing-dots span,
+  .is-streaming .markdown-body > p:last-child::after,
+  .is-streaming .markdown-body > :is(ul, ol):last-child > li:last-child::after {
+    animation: none;
+  }
+
+  .typing-dots span {
+    opacity: 0.6;
+  }
+
+  .msg-footer-bar {
+    transition: none;
+  }
+}

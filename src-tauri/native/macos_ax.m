@@ -19,6 +19,10 @@ typedef struct {
     int depth;
     CGRect clip;
     bool in_tab_group;
+    // Inside web content, or inside a row that was already searched for a file: AXURL is not
+    // read here. In web pages an image's URL is only where the picture came from, and skipping
+    // the read keeps large trees cheap to inspect.
+    bool skip_file_urls;
 } AxQueueNode;
 
 static inline double safe_json_num(double v) {
@@ -262,6 +266,310 @@ static NSString *collect_descendant_text_label(AXUIElementRef elem) {
     return [snippets componentsJoinedByString:@" · "];
 }
 
+// ---------------------------------------------------------------------------
+// Files and folders.
+//
+// Finder windows, the desktop and open/save panels show items that carry their location in
+// AXURL. Those are listed as "file" or "folder" under the name the user sees, whatever role the
+// app gave them (Finder's icon view uses AXImage, which is otherwise not a control). How Finder
+// exposes items differs between views and macOS versions, so every attribute may be missing.
+// ---------------------------------------------------------------------------
+
+/// An attribute whose value is a list of elements (children, selected rows and the like), or
+/// nil when the element does not have it.
+static NSArray *copy_ax_array(AXUIElementRef elem, CFStringRef attr) {
+    if (!elem || !attr) return nil;
+    CFTypeRef val = NULL;
+    if (AXUIElementCopyAttributeValue(elem, attr, &val) != kAXErrorSuccess || !val) {
+        return nil;
+    }
+    if (CFGetTypeID(val) != CFArrayGetTypeID()) {
+        CFRelease(val);
+        return nil;
+    }
+    return CFBridgingRelease(val);
+}
+
+static NSArray *copy_ax_child_list(AXUIElementRef elem) {
+    return copy_ax_array(elem, kAXChildrenAttribute);
+}
+
+/// AXURL may arrive as a URL or as a string. Only local file locations count; web links and
+/// other schemes are not files the user can open from here.
+static NSURL *file_url_from_ax_value(CFTypeRef val) {
+    if (!val) return nil;
+    NSURL *url = nil;
+    CFTypeID tid = CFGetTypeID(val);
+    if (tid == CFURLGetTypeID()) {
+        url = (__bridge NSURL *)val;
+    } else if (tid == CFStringGetTypeID()) {
+        NSString *text = (__bridge NSString *)val;
+        if (text.length > 0 && text.length < 4096) {
+            url = [NSURL URLWithString:text];
+        }
+    }
+    if (!url || !url.isFileURL) return nil;
+    if (url.isFileReferenceURL) {
+        url = url.filePathURL;
+    }
+    if (url.path.length == 0) return nil;
+    return url;
+}
+
+static NSURL *copy_ax_file_url(AXUIElementRef elem) {
+    if (!elem) return nil;
+    CFTypeRef val = NULL;
+    if (AXUIElementCopyAttributeValue(elem, kAXURLAttribute, &val) != kAXErrorSuccess || !val) {
+        return nil;
+    }
+    NSURL *url = file_url_from_ax_value(val);
+    CFRelease(val);
+    return url;
+}
+
+static bool role_is_row(NSString *role) {
+    return [role isEqualToString:@"AXRow"] || [role isEqualToString:@"AXOutlineRow"];
+}
+
+/// The roles file items show up as. AXURL is read only for these, to keep each node cheap.
+static bool role_may_be_file_item(NSString *role) {
+    return role_is_row(role) ||
+           [role isEqualToString:@"AXCell"] ||
+           [role isEqualToString:@"AXImage"] ||
+           [role isEqualToString:@"AXGroup"];
+}
+
+/// Elements that hold many items (lists, scroll areas, windows) are never one item, even if
+/// they carry the URL of the folder they show.
+static bool role_is_item_container(NSString *role) {
+    static NSSet<NSString *> *containers = nil;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        containers = [NSSet setWithArray:@[
+            @"AXApplication", @"AXWindow", @"AXSheet", @"AXDrawer", @"AXScrollArea",
+            @"AXOutline", @"AXTable", @"AXList", @"AXBrowser", @"AXSplitGroup",
+            @"AXWebArea", @"AXTabGroup", @"AXToolbar", @"AXMenuBar",
+        ]];
+    });
+    return [containers containsObject:role];
+}
+
+/// A file item is about icon-sized; a group that fills the window is the view itself.
+/// Rows span the window's width, so only their height is checked.
+static bool element_is_item_sized(NSString *role, CGSize size) {
+    if (role_is_row(role)) return size.height <= 240.0;
+    return (size.width <= 640.0 && size.height <= 640.0) || size.height <= 120.0;
+}
+
+/// The parts a file item is drawn with: its icon and its name.
+static bool role_is_item_part(NSString *role) {
+    return [role isEqualToString:@"AXImage"] ||
+           [role isEqualToString:@"AXStaticText"] ||
+           [role isEqualToString:@"AXTextField"];
+}
+
+/// A group or cell that carries a folder's URL may be the view showing that folder (in a small
+/// window it is item-sized too) rather than one item in it. It counts as a container when it
+/// has more than a few children, a child that is not an icon or a name (a button, a scroll or
+/// text area, another group: a preview pane or a document view that exposes its document's
+/// URL), or a child with a file URL of its own; its children are then listed instead, so no
+/// control is hidden behind one "file" entry. An item's icon carrying the same URL only means
+/// the icon is listed instead.
+static bool element_holds_file_items(AXUIElementRef elem) {
+    if (!elem) return false;
+    CFIndex count = 0;
+    if (AXUIElementGetAttributeValueCount(elem, kAXChildrenAttribute, &count) != kAXErrorSuccess) {
+        return false;
+    }
+    if (count > 3) return true;
+    if (count <= 0) return false;
+    for (id child in copy_ax_child_list(elem)) {
+        AXUIElementRef childElem = (__bridge AXUIElementRef)child;
+        NSString *childRole = copy_ax_string(childElem, kAXRoleAttribute) ?: @"";
+        if (!role_is_item_part(childRole)) return true;
+        if (copy_ax_file_url(childElem)) return true;
+    }
+    return false;
+}
+
+/// Looks at one cell (or a part of one) of a row: remembers the first name shown (a name
+/// field's value or a static text) and, if asked, a file URL. Password fields are never read.
+static void note_row_part(AXUIElementRef elem, bool wantURL, NSString **name, NSURL **url) {
+    if (!elem || !name || !url) return;
+    if (wantURL && !*url) {
+        *url = copy_ax_file_url(elem);
+    }
+    if (*name) return;
+    NSString *role = copy_ax_string(elem, kAXRoleAttribute) ?: @"";
+    bool isStatic = [role isEqualToString:@"AXStaticText"];
+    bool isField = [role isEqualToString:@"AXTextField"];
+    if (!isStatic && !isField) return;
+    if (isField) {
+        NSString *subrole = copy_ax_string(elem, kAXSubroleAttribute) ?: @"";
+        if ([subrole isEqualToString:@"AXSecureTextField"]) return;
+    }
+    NSString *text = clean_short_text(copy_ax_string(elem, kAXValueAttribute), 76);
+    if (text.length > 0) {
+        *name = text;
+    }
+}
+
+/// What a table or outline row stands for: the first name shown in it (in Finder's list view,
+/// the Name column's field) and, when asked, a file URL carried by the row or by the cell that
+/// shows that name. Only the first few cells are read, and the search stops after the cell
+/// where the name was found, so long lists stay cheap to inspect.
+static void scan_row_item(AXUIElementRef row, bool wantURL, NSString **outName, NSURL **outURL) {
+    NSString *name = nil;
+    NSURL *url = (wantURL && row) ? copy_ax_file_url(row) : nil;
+    NSArray *children = copy_ax_child_list(row);
+    NSUInteger limit = MIN((NSUInteger)4, children.count);
+    for (NSUInteger i = 0; i < limit && !name; i++) {
+        AXUIElementRef child = (__bridge AXUIElementRef)children[i];
+        note_row_part(child, wantURL, &name, &url);
+        if (name && (!wantURL || url)) break;
+        NSArray *grandChildren = copy_ax_child_list(child);
+        NSUInteger gLimit = MIN((NSUInteger)4, grandChildren.count);
+        for (NSUInteger g = 0; g < gLimit && (!name || (wantURL && !url)); g++) {
+            note_row_part((__bridge AXUIElementRef)grandChildren[g], wantURL, &name, &url);
+        }
+    }
+    if (outName) *outName = name;
+    if (outURL) *outURL = url;
+}
+
+/// The name the user sees for a file item, and whether it is a folder. Folders are directories
+/// that are not packages; packages (apps, .rtfd documents and the like) are listed as files.
+///
+/// This runs for every item on screen during a passive look, so it avoids the file system:
+/// reading an item's details in Desktop, Documents or Downloads can make macOS ask the user
+/// whether Local Desk may access that folder, and a slow or network volume would stall the
+/// inspection. The URL's shape answers most cases (a folder's URL ends in "/", and a plain
+/// folder has no extension); only folder URLs with an extension, which may be packages, are
+/// looked up. The name comes from what the app shows, then from the URL.
+static NSString *describe_file_item(
+    NSURL *url,
+    NSString *shownName,
+    AXUIElementRef elem,
+    bool *outIsFolder
+) {
+    bool isFolder = false;
+    NSString *localized = nil;
+    if (url.hasDirectoryPath) {
+        if (url.pathExtension.length == 0) {
+            isFolder = true;
+        } else {
+            NSDictionary *values = [url resourceValuesForKeys:@[
+                NSURLIsDirectoryKey,
+                NSURLIsPackageKey,
+                NSURLLocalizedNameKey,
+            ] error:nil];
+            if (values) {
+                isFolder = [values[NSURLIsDirectoryKey] boolValue] &&
+                           ![values[NSURLIsPackageKey] boolValue];
+                id value = values[NSURLLocalizedNameKey];
+                if ([value isKindOfClass:[NSString class]]) localized = (NSString *)value;
+            }
+            // Not looked up (removed, or on a volume that is gone): a folder URL with an
+            // extension is more likely a package, which is listed as a file.
+        }
+    }
+    if (outIsFolder) *outIsFolder = isFolder;
+
+    NSString *name = clean_short_text(shownName, 76);
+    if (name.length == 0 && elem) {
+        name = clean_short_text(copy_ax_string(elem, kAXTitleAttribute), 76);
+    }
+    if (name.length == 0 && elem) {
+        name = clean_short_text(copy_ax_string(elem, kAXFilenameAttribute), 76);
+    }
+    if (name.length == 0) {
+        // The localized name follows Finder's "hide extension" setting, so it matches the screen.
+        name = clean_short_text(localized, 76);
+    }
+    if (name.length == 0) {
+        name = clean_short_text(url.lastPathComponent, 76);
+    }
+    return name;
+}
+
+/// True when opening `url` would run code or install something: applications and other
+/// packages, installers, disk images, scripts and executable files. A plain folder is never
+/// risky. Aliases and symbolic links are judged by what they point to. Anything that cannot be
+/// looked up counts as risky, except a folder URL without an extension.
+static bool file_url_is_risky(NSURL *url, int depth) {
+    if (!url || depth > 3) return true;
+    static NSSet<NSString *> *riskyExtensions = nil;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        riskyExtensions = [NSSet setWithArray:@[
+            @"pkg", @"mpkg", @"dmg", @"app", @"command", @"sh", @"zsh", @"bash", @"csh",
+            @"ksh", @"tool", @"workflow", @"action", @"terminal", @"scpt", @"scptd",
+            @"applescript", @"jar", @"py", @"mobileconfig", @"prefpane", @"fileloc",
+        ]];
+    });
+    NSString *ext = [[url pathExtension] lowercaseString] ?: @"";
+
+    NSDictionary *values = [url resourceValuesForKeys:@[
+        NSURLIsDirectoryKey,
+        NSURLIsPackageKey,
+        NSURLIsApplicationKey,
+        NSURLIsExecutableKey,
+        NSURLIsAliasFileKey,
+        NSURLIsSymbolicLinkKey,
+    ] error:nil];
+    if (!values) {
+        return !(url.hasDirectoryPath && ext.length == 0);
+    }
+
+    bool isSymlink = [values[NSURLIsSymbolicLinkKey] boolValue];
+    bool isAlias = [values[NSURLIsAliasFileKey] boolValue];
+    if (isSymlink || isAlias) {
+        NSURL *destination = nil;
+        if (isSymlink) {
+            destination = [url URLByResolvingSymlinksInPath];
+        } else {
+            destination = [NSURL
+                URLByResolvingAliasFileAtURL:url
+                                     options:(NSURLBookmarkResolutionWithoutUI |
+                                              NSURLBookmarkResolutionWithoutMounting)
+                                       error:nil];
+        }
+        if (!destination || [destination isEqual:url]) return true;
+        return file_url_is_risky(destination, depth + 1);
+    }
+
+    bool isDirectory = [values[NSURLIsDirectoryKey] boolValue];
+    bool isPackage = [values[NSURLIsPackageKey] boolValue];
+    bool isApplication = [values[NSURLIsApplicationKey] boolValue];
+    if (isDirectory && !isPackage && !isApplication) return false;
+    if (isApplication || isPackage) return true;
+    if ([riskyExtensions containsObject:ext]) return true;
+    return !isDirectory && [values[NSURLIsExecutableKey] boolValue];
+}
+
+/// Finder is where apps, installers and scripts are opened from. When the file behind a spot
+/// in Finder cannot be found, it is treated as if it could be one of those.
+static bool pid_is_finder(pid_t pid) {
+    NSRunningApplication *app = [NSRunningApplication runningApplicationWithProcessIdentifier:pid];
+    return [app.bundleIdentifier isEqualToString:@"com.apple.finder"];
+}
+
+/// Puts a row's item name first, so "report.pdf · Today at 10:22 · 245 KB" keeps the name when
+/// the label is shortened, and reads the way the row looks.
+static NSString *label_with_name_first(NSString *name, NSString *label) {
+    if (name.length == 0) return label ?: @"";
+    if (label.length == 0) return name;
+    NSRange lead = [label rangeOfString:name options:(NSCaseInsensitiveSearch | NSAnchoredSearch)];
+    if (lead.location != NSNotFound) return label;
+    NSMutableArray<NSString *> *parts = [NSMutableArray arrayWithObject:name];
+    for (NSString *piece in [label componentsSeparatedByString:@" · "]) {
+        if (piece.length > 0 && [piece caseInsensitiveCompare:name] != NSOrderedSame) {
+            [parts addObject:piece];
+        }
+    }
+    return clean_short_text([parts componentsJoinedByString:@" · "], 80);
+}
+
 static NSString *normalize_macos_role(
     AXUIElementRef elem,
     NSString *axRole,
@@ -426,7 +734,8 @@ static void enqueue_ax_node(
     AXUIElementRef elem,
     int depth,
     CGRect clip,
-    bool inTabGroup
+    bool inTabGroup,
+    bool skipFileURLs
 ) {
     if (!elem || !queue || !tail || !visited) return;
     if (*tail >= MAX_AX_QUEUE_CAP || depth > MAX_AX_DEPTH) return;
@@ -440,6 +749,7 @@ static void enqueue_ax_node(
     queue[*tail].depth = depth;
     queue[*tail].clip = clip;
     queue[*tail].in_tab_group = inTabGroup;
+    queue[*tail].skip_file_urls = skipFileURLs;
     (*tail)++;
 }
 
@@ -642,7 +952,9 @@ char *macos_ax_inspect_active_ui(
                                 winClip = inter;
                             }
                         }
-                        enqueue_ax_node(queue, &tail, visited, chosenWindow, 0, winClip, false);
+                        enqueue_ax_node(
+                            queue, &tail, visited, chosenWindow, 0, winClip, false, false
+                        );
                         CFRelease(chosenWindow);
                     }
 
@@ -660,7 +972,9 @@ char *macos_ax_inspect_active_ui(
                             (AXUIElementRef)menuBarRef,
                             0,
                             monitorRect,
-                            false
+                            false,
+                            // Menus hold commands, not files.
+                            true
                         );
                         CFRelease(menuBarRef);
                     }
@@ -697,15 +1011,55 @@ char *macos_ax_inspect_active_ui(
 
                         bool isSecure = false;
                         bool isAtomicLeaf = false;
-                        NSString *normRole = normalize_macos_role(
-                            cur.elem,
-                            role,
-                            subrole,
-                            cur.in_tab_group,
-                            hasRect ? elemRect.size : CGSizeZero,
-                            &isSecure,
-                            &isAtomicLeaf
-                        );
+                        NSString *normRole = nil;
+                        NSString *fileLabel = nil;
+                        NSString *rowName = nil;
+                        bool childSkipFileURLs =
+                            cur.skip_file_urls || [role isEqualToString:@"AXWebArea"];
+
+                        // Files and folders first: an item with a file URL is listed under the
+                        // name the user sees, as one entry (its icon and name field are not
+                        // listed separately). Rows are searched through their first cells,
+                        // and also give their item name for the label of ordinary rows.
+                        if (hasRect && role_may_be_file_item(role)) {
+                            CGRect shown = CGRectIntersection(cur.clip, elemRect);
+                            bool visible = !CGRectIsNull(shown) && !CGRectIsEmpty(shown) &&
+                                           shown.size.width >= 6.0 && shown.size.height >= 6.0;
+                            bool wantURL = visible && !cur.skip_file_urls &&
+                                           element_is_item_sized(role, elemRect.size);
+                            NSURL *fileURL = nil;
+                            if (visible && role_is_row(role)) {
+                                scan_row_item(cur.elem, wantURL, &rowName, &fileURL);
+                                if (wantURL && !fileURL && elemRect.size.height <= 80.0) {
+                                    // A one-line row stands for one thing, and its first cells
+                                    // were just searched; do not read its cells again.
+                                    childSkipFileURLs = true;
+                                }
+                            } else if (wantURL) {
+                                fileURL = copy_ax_file_url(cur.elem);
+                                if (fileURL && element_holds_file_items(cur.elem)) {
+                                    fileURL = nil;
+                                }
+                            }
+                            if (fileURL) {
+                                bool isFolder = false;
+                                fileLabel = describe_file_item(fileURL, rowName, cur.elem, &isFolder);
+                                normRole = isFolder ? @"folder" : @"file";
+                                isAtomicLeaf = true;
+                            }
+                        }
+
+                        if (!normRole) {
+                            normRole = normalize_macos_role(
+                                cur.elem,
+                                role,
+                                subrole,
+                                cur.in_tab_group,
+                                hasRect ? elemRect.size : CGSizeZero,
+                                &isSecure,
+                                &isAtomicLeaf
+                            );
+                        }
 
                         if (normRole && hasRect) {
                             bool enabled = get_ax_bool(cur.elem, kAXEnabledAttribute, true);
@@ -716,12 +1070,18 @@ char *macos_ax_inspect_active_ui(
                                 !CGRectIsEmpty(visibleRect) &&
                                 visibleRect.size.width >= 6.0 &&
                                 visibleRect.size.height >= 6.0) {
-                                NSString *label = extract_element_label(
-                                    cur.elem,
-                                    normRole,
-                                    subrole,
-                                    isSecure
-                                );
+                                NSString *label = fileLabel;
+                                if (!label) {
+                                    label = extract_element_label(
+                                        cur.elem,
+                                        normRole,
+                                        subrole,
+                                        isSecure
+                                    );
+                                    if ([normRole isEqualToString:@"list_row"]) {
+                                        label = label_with_name_first(rowName, label);
+                                    }
+                                }
                                 bool focused =
                                     get_ax_bool(cur.elem, kAXFocusedAttribute, false);
 
@@ -759,7 +1119,8 @@ char *macos_ax_inspect_active_ui(
                                     child,
                                     cur.depth + 1,
                                     nextClip,
-                                    childInTabGroup
+                                    childInTabGroup,
+                                    childSkipFileURLs
                                 );
                             }
                         }
@@ -938,6 +1299,8 @@ static bool post_left_click(CGPoint pt) {
     return ok;
 }
 
+static NSURL *find_hit_file_url(AXUIElementRef hit, AXUIElementRef *outItem);
+
 int macos_ax_activate_element(int pid, double x, double y, double w, double h) {
     @autoreleasepool {
         if (pid <= 0 || (pid_t)pid == getpid()) return -3;
@@ -986,6 +1349,25 @@ int macos_ax_activate_element(int pid, double x, double y, double w, double h) {
                 }
 
                 NSString *action = hasRect ? preferred_press_action(cur) : nil;
+                if ([action isEqualToString:@"AXOpen"]) {
+                    // On a file item AXOpen opens it. Apps, installers and scripts are opened
+                    // only through macos_ax_open_element, which needs the user's yes; a click
+                    // on one here is a plain click (it selects the item). The item's URL may
+                    // sit on the row, a cell or the icon rather than on the element with the
+                    // action, so those are searched too. A Finder item whose file cannot be
+                    // found is not opened this way either.
+                    NSURL *fileURL = copy_ax_file_url(cur);
+                    if (!fileURL) {
+                        NSString *curRole = copy_ax_string(cur, kAXRoleAttribute) ?: @"";
+                        if (role_is_row(curRole)) scan_row_item(cur, true, NULL, &fileURL);
+                    }
+                    if (!fileURL) fileURL = find_hit_file_url(hit, NULL);
+                    bool risky = fileURL ? file_url_is_risky(fileURL, 0)
+                                         : pid_is_finder((pid_t)pid);
+                    if (risky) {
+                        break;
+                    }
+                }
                 if (action) {
                     if (!get_ax_bool(cur, kAXEnabledAttribute, true)) {
                         result = -4;
@@ -1060,6 +1442,7 @@ int macos_ax_activate_element(int pid, double x, double y, double w, double h) {
 //   -6  the target app could not be brought to the front, so nothing was sent
 //   -7  the focused field is a password field; nothing was typed
 //   -8  (open application only) several applications match the name
+// Opening a file or folder on screen (macos_ax_open_element) has its own codes; see there.
 // ---------------------------------------------------------------------------
 
 #define LD_MOD_COMMAND 1
@@ -1455,6 +1838,407 @@ int macos_ax_mouse_click(
     }
 }
 
+// ---------------------------------------------------------------------------
+// Opening an item ("open report.pdf", "open the Projects folder").
+//
+// A single click only selects a file, so opening uses the item's own AXOpen action when it has
+// one, and otherwise a double click at the centre of the rectangle. Before anything is opened,
+// the file the spot stands for is checked: applications, installers, disk images, scripts and
+// other executables are refused unless the caller passes allow_risky (the user confirmed).
+// Unless the user confirmed, a spot that cannot be inspected at all is not opened, and in
+// Finder a spot whose file cannot be found is refused like a risky one. In other apps that do
+// not expose AXURL nothing more is refused here; the caller's own checks apply.
+//
+// Opening one item of a multi-item selection opens every selected item (a double click on a
+// selected item in Finder does), so the selection is first narrowed to the item. If the app
+// does not allow that, the other selected items are checked too, and a single click selects
+// only the item before the double click.
+//
+// Return codes:
+//    3  opened with the AXOpen action (or the app is still handling it; do not retry)
+//    2  a double click was sent
+//    0  could not open (including: the spot no longer shows the item that was checked)
+//   -1  Accessibility permission is missing (the system prompt has been requested)
+//   -2  a Local Desk window is covering the spot
+//   -3  bad arguments / the spot is not on any display
+//   -5  another app's window is covering the spot
+//   -6  the target app could not be brought to the front, so nothing was clicked
+//   -9  not opened: the item is an app, installer, disk image, script or other executable,
+//       or a Finder item whose file could not be checked, or another selected item that would
+//       open with it is one of those
+// ---------------------------------------------------------------------------
+
+static bool element_has_action(AXUIElementRef elem, NSString *wanted) {
+    if (!elem || !wanted) return false;
+    CFArrayRef actionsRef = NULL;
+    if (AXUIElementCopyActionNames(elem, &actionsRef) != kAXErrorSuccess || !actionsRef) {
+        return false;
+    }
+    NSArray *actions = CFBridgingRelease(actionsRef);
+    for (id item in actions) {
+        if ([item isKindOfClass:[NSString class]] && [(NSString *)item isEqualToString:wanted]) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/// The file or folder the element at the hit point stands for, walking up at most four
+/// parents. Rows are also searched through their cells, because Finder's list view may keep
+/// the item's URL with the name cell, not with the date or size column that was hit. The walk
+/// stops at lists, scroll areas and windows, which hold many items. `*outItem` is the element
+/// the URL belongs to (or the row); release it with CFRelease.
+static NSURL *find_hit_file_url(AXUIElementRef hit, AXUIElementRef *outItem) {
+    if (outItem) *outItem = NULL;
+    if (!hit) return nil;
+
+    NSURL *found = nil;
+    AXUIElementRef cur = (AXUIElementRef)CFRetain(hit);
+    for (int level = 0; level <= 4 && cur; level++) {
+        // A busy app must not stall the open for the system's long default timeout.
+        AXUIElementSetMessagingTimeout(cur, 1.5f);
+        NSString *role = copy_ax_string(cur, kAXRoleAttribute) ?: @"";
+        if (role_is_item_container(role)) break;
+
+        CGRect rect = CGRectZero;
+        if (get_ax_rect(cur, &rect) && !element_is_item_sized(role, rect.size)) {
+            break; // Ancestors only get bigger from here.
+        }
+        found = copy_ax_file_url(cur);
+        if (found) {
+            // A group whose children carry their own URLs may be the view of a folder rather
+            // than one item. Its URL still goes through the safety check, but the group is not
+            // treated as the item to open.
+            bool isItem = role_is_row(role) || !element_holds_file_items(cur);
+            if (outItem && isItem) *outItem = (AXUIElementRef)CFRetain(cur);
+            break;
+        }
+        if (role_is_row(role)) {
+            scan_row_item(cur, true, NULL, &found);
+            if (found) {
+                if (outItem) *outItem = (AXUIElementRef)CFRetain(cur);
+                break;
+            }
+        }
+
+        CFTypeRef parentVal = NULL;
+        AXError parentErr = AXUIElementCopyAttributeValue(cur, kAXParentAttribute, &parentVal);
+        CFRelease(cur);
+        cur = NULL;
+        if (parentErr == kAXErrorSuccess && parentVal) {
+            if (CFGetTypeID(parentVal) == AXUIElementGetTypeID()) {
+                cur = (AXUIElementRef)parentVal;
+            } else {
+                CFRelease(parentVal);
+            }
+        }
+    }
+    if (cur) CFRelease(cur);
+    return found;
+}
+
+static AXUIElementRef copy_ax_parent(AXUIElementRef elem) {
+    if (!elem) return NULL;
+    CFTypeRef val = NULL;
+    if (AXUIElementCopyAttributeValue(elem, kAXParentAttribute, &val) != kAXErrorSuccess || !val) {
+        return NULL;
+    }
+    if (CFGetTypeID(val) != AXUIElementGetTypeID()) {
+        CFRelease(val);
+        return NULL;
+    }
+    return (AXUIElementRef)val;
+}
+
+static bool elements_include(NSArray *elements, AXUIElementRef elem) {
+    if (!elem) return false;
+    for (id candidate in elements) {
+        CFTypeRef ref = (__bridge CFTypeRef)candidate;
+        if (CFGetTypeID(ref) == AXUIElementGetTypeID() && CFEqual(ref, elem)) return true;
+    }
+    return false;
+}
+
+/// The selection the item at the spot is part of. Walks up from `elem` (at most five parents,
+/// never past the window) to the list, outline or icon view whose selection lists the element
+/// on the way: selected rows for lists and outlines, selected children for icon views. Only a
+/// selection that holds the item matters, because a click on an item that is not selected
+/// selects just that item. On true, `*outContainer` and `*outMember` are retained (release
+/// them with CFRelease) and `*outAttr` names the attribute that holds the selection.
+static bool copy_item_selection(
+    AXUIElementRef elem,
+    AXUIElementRef *outContainer,
+    AXUIElementRef *outMember,
+    CFStringRef *outAttr
+) {
+    *outContainer = NULL;
+    *outMember = NULL;
+    *outAttr = NULL;
+    if (!elem) return false;
+    AXUIElementRef member = (AXUIElementRef)CFRetain(elem);
+    for (int level = 0; level < 5; level++) {
+        AXUIElementRef parent = copy_ax_parent(member);
+        if (!parent) break;
+        AXUIElementSetMessagingTimeout(parent, 1.5f);
+        NSString *parentRole = copy_ax_string(parent, kAXRoleAttribute) ?: @"";
+        if ([parentRole isEqualToString:@"AXWindow"] ||
+            [parentRole isEqualToString:@"AXSheet"] ||
+            [parentRole isEqualToString:@"AXApplication"]) {
+            CFRelease(parent);
+            break;
+        }
+        NSString *memberRole = copy_ax_string(member, kAXRoleAttribute) ?: @"";
+        CFStringRef attr =
+            role_is_row(memberRole) ? kAXSelectedRowsAttribute : kAXSelectedChildrenAttribute;
+        if (elements_include(copy_ax_array(parent, attr), member)) {
+            *outContainer = parent;
+            *outMember = member;
+            *outAttr = attr;
+            return true;
+        }
+        CFRelease(member);
+        member = parent;
+    }
+    CFRelease(member);
+    return false;
+}
+
+/// True when nothing but the item is selected, so opening it opens only it.
+static bool selection_is_only(AXUIElementRef container, CFStringRef attr, AXUIElementRef member) {
+    NSArray *selected = copy_ax_array(container, attr);
+    if (!selected) return false;
+    return selected.count == 0 || (selected.count == 1 && elements_include(selected, member));
+}
+
+/// Makes the item the only selected one, as a click on it would, and checks that the app did.
+/// Apps that do not allow the selection to be set this way leave it as it was.
+static bool narrow_selection_to(AXUIElementRef container, CFStringRef attr, AXUIElementRef member) {
+    NSArray *only = @[(__bridge id)member];
+    AXUIElementSetAttributeValue(container, attr, (__bridge CFTypeRef)only);
+    return selection_is_only(container, attr, member);
+}
+
+/// The file a selected element stands for: a row's URL is searched through its cells, and an
+/// icon-view item's URL may sit on its icon or name.
+static NSURL *selected_item_file_url(AXUIElementRef elem) {
+    AXUIElementSetMessagingTimeout(elem, 1.5f);
+    NSString *role = copy_ax_string(elem, kAXRoleAttribute) ?: @"";
+    NSURL *url = nil;
+    if (role_is_row(role)) {
+        scan_row_item(elem, true, NULL, &url);
+        return url;
+    }
+    url = copy_ax_file_url(elem);
+    if (url) return url;
+    NSArray *children = copy_ax_child_list(elem);
+    NSUInteger limit = MIN((NSUInteger)3, children.count);
+    for (NSUInteger i = 0; i < limit && !url; i++) {
+        url = copy_ax_file_url((__bridge AXUIElementRef)children[i]);
+    }
+    return url;
+}
+
+/// For a selection that could not be narrowed to the item: true when another selected item
+/// would run something if opened along with it, or, when `unknownIsRisky` (Finder), cannot be
+/// checked. Very large selections are not checked one by one and count as risky.
+static bool selection_has_risky_item(NSArray *selected, bool unknownIsRisky) {
+    if (selected.count > 24) return true;
+    for (id obj in selected) {
+        CFTypeRef ref = (__bridge CFTypeRef)obj;
+        if (CFGetTypeID(ref) != AXUIElementGetTypeID()) {
+            if (unknownIsRisky) return true;
+            continue;
+        }
+        NSURL *url = selected_item_file_url((AXUIElementRef)ref);
+        if (url ? file_url_is_risky(url, 0) : unknownIsRisky) return true;
+    }
+    return false;
+}
+
+/// Right before the pointer is used: nothing may cover the spot, and the spot must still show
+/// what was checked. A list can change while the app comes to the front (a download lands in
+/// Downloads, a sync reorders it), and the click would then open an item that was never
+/// checked. Returns 1 when the click may go ahead, otherwise the code to return.
+static int spot_ready_for_click(
+    AXUIElementRef appElem,
+    pid_t pid,
+    CGPoint center,
+    NSURL *checkedURL,
+    int allow_risky
+) {
+    int obstruction = click_point_obstruction(center, pid);
+    if (obstruction != 0) return obstruction;
+
+    AXUIElementRef again = NULL;
+    if (AXUIElementCopyElementAtPosition(appElem, (float)center.x, (float)center.y, &again) !=
+        kAXErrorSuccess) {
+        again = NULL;
+    }
+    if (again) {
+        pid_t againPid = 0;
+        if (AXUIElementGetPid(again, &againPid) != kAXErrorSuccess || againPid != pid) {
+            CFRelease(again);
+            again = NULL;
+        }
+    }
+    if (!again && allow_risky == 0) return 0;
+    NSURL *nowURL = again ? find_hit_file_url(again, NULL) : nil;
+    if (again) CFRelease(again);
+
+    if (checkedURL) {
+        return (nowURL && [nowURL.path isEqualToString:checkedURL.path]) ? 1 : 0;
+    }
+    // No file was found at first. A risky file found now is not what was checked, nor what the
+    // user confirmed, even with allow_risky.
+    return (!nowURL || !file_url_is_risky(nowURL, 0)) ? 1 : 0;
+}
+
+int macos_ax_open_element(int pid, double x, double y, double w, double h, int allow_risky) {
+    @autoreleasepool {
+        if (pid <= 0 || (pid_t)pid == getpid()) return -3;
+        if (!isfinite(x) || !isfinite(y) || !isfinite(w) || !isfinite(h)) return -3;
+        if (w < 1.0 || h < 1.0) return -3;
+        if (!ensure_ax_trusted_or_prompt()) return -1;
+
+        CGRect target = CGRectMake(x, y, w, h);
+        CGPoint center = CGPointMake(CGRectGetMidX(target), CGRectGetMidY(target));
+        uint32_t displayCount = 0;
+        CGDirectDisplayID display = 0;
+        if (CGGetDisplaysWithPoint(center, 1, &display, &displayCount) != kCGErrorSuccess ||
+            displayCount == 0) {
+            return -3;
+        }
+
+        AXUIElementRef appElem = AXUIElementCreateApplication((pid_t)pid);
+        if (!appElem) return 0;
+        AXUIElementSetMessagingTimeout(appElem, 1.5f);
+
+        // What is at the spot, in the target app only. An element owned by another process
+        // (for example a sandboxed app's open panel, drawn by a system service) is not trusted.
+        AXUIElementRef hit = NULL;
+        if (AXUIElementCopyElementAtPosition(appElem, (float)center.x, (float)center.y, &hit) !=
+            kAXErrorSuccess) {
+            hit = NULL;
+        }
+        if (hit) {
+            pid_t hitPid = 0;
+            if (AXUIElementGetPid(hit, &hitPid) != kAXErrorSuccess || hitPid != (pid_t)pid) {
+                CFRelease(hit);
+                hit = NULL;
+            }
+        }
+
+        // A spot that cannot be inspected is not opened without the user's yes: whatever is
+        // there could not be checked.
+        if (!hit && allow_risky == 0) {
+            CFRelease(appElem);
+            return 0;
+        }
+
+        bool unknownIsRisky = pid_is_finder((pid_t)pid);
+        AXUIElementRef item = NULL;
+        NSURL *itemURL = hit ? find_hit_file_url(hit, &item) : nil;
+        if (allow_risky == 0 && (itemURL ? file_url_is_risky(itemURL, 0) : unknownIsRisky)) {
+            if (item) CFRelease(item);
+            if (hit) CFRelease(hit);
+            CFRelease(appElem);
+            return -9;
+        }
+
+        // Opening one item of a multi-item selection opens them all. The selection is narrowed
+        // to the item first. If the app does not allow that, the other selected items are
+        // checked too, AXOpen is not used (it may act on the whole selection), and a single
+        // click selects only the item before the double click.
+        AXUIElementRef selContainer = NULL;
+        AXUIElementRef selMember = NULL;
+        CFStringRef selAttr = NULL;
+        bool selectFirst = false;
+        if (copy_item_selection(item ? item : hit, &selContainer, &selMember, &selAttr) &&
+            !selection_is_only(selContainer, selAttr, selMember) &&
+            !narrow_selection_to(selContainer, selAttr, selMember)) {
+            if (allow_risky == 0) {
+                NSArray *selected = copy_ax_array(selContainer, selAttr);
+                bool risky = selected ? selection_has_risky_item(selected, unknownIsRisky)
+                                      : unknownIsRisky;
+                if (risky) {
+                    CFRelease(selContainer);
+                    CFRelease(selMember);
+                    if (item) CFRelease(item);
+                    if (hit) CFRelease(hit);
+                    CFRelease(appElem);
+                    return -9;
+                }
+            }
+            selectFirst = true;
+        }
+
+        // 1. Preferred: the item's own Open action. Needs no pointer, so a window in front
+        //    (including the Local Desk bar) does not get in the way.
+        int result = 0;
+        bool opened = false;
+        AXUIElementRef candidates[2] = {item, hit};
+        for (int i = 0; i < 2 && !opened && !selectFirst; i++) {
+            AXUIElementRef candidate = candidates[i];
+            if (!candidate) continue;
+            if (i == 1 && item && CFEqual(item, hit)) continue;
+            if (!element_has_action(candidate, @"AXOpen")) continue;
+            AXUIElementSetMessagingTimeout(candidate, 1.5f);
+            AXError openErr = AXUIElementPerformAction(candidate, CFSTR("AXOpen"));
+            if (openErr == kAXErrorSuccess || openErr == kAXErrorCannotComplete) {
+                // CannotComplete means the app is busy handling it (an app is starting, say).
+                // A double click now could open the item twice.
+                result = 3;
+                opened = true;
+            }
+        }
+
+        // 2. Fallback: a double click at the centre, the way a person opens an item. The app
+        //    must really be in front, nothing may cover the spot, and the spot must still show
+        //    the item that was checked.
+        if (!opened) {
+            bring_target_app_forward((pid_t)pid, appElem, hit);
+            usleep(180 * 1000);
+            if (!make_target_frontmost((pid_t)pid, appElem)) {
+                result = -6;
+            } else {
+                int ready =
+                    spot_ready_for_click(appElem, (pid_t)pid, center, itemURL, allow_risky);
+                if (ready == 1 && selectFirst) {
+                    // A single click leaves only this item selected. The pause lets the app
+                    // finish that click, so the double click is not read as part of it, and
+                    // the selection is checked again before anything is opened.
+                    if (!post_mouse_click(center, false, 1)) {
+                        ready = 0;
+                    } else {
+                        NSTimeInterval pause =
+                            fmin(fmax([NSEvent doubleClickInterval], 0.2), 2.0) + 0.1;
+                        [NSThread sleepForTimeInterval:pause];
+                        if (!selection_is_only(selContainer, selAttr, selMember)) {
+                            ready = 0;
+                        } else {
+                            ready = spot_ready_for_click(
+                                appElem, (pid_t)pid, center, itemURL, allow_risky
+                            );
+                        }
+                    }
+                }
+                if (ready == 1) {
+                    result = post_mouse_click(center, false, 2) ? 2 : 0;
+                } else {
+                    result = ready;
+                }
+            }
+        }
+
+        if (selContainer) CFRelease(selContainer);
+        if (selMember) CFRelease(selMember);
+        if (item) CFRelease(item);
+        if (hit) CFRelease(hit);
+        CFRelease(appElem);
+        return result;
+    }
+}
+
 static char *copy_c_string(NSString *value) {
     const char *utf8 = value ? [value UTF8String] : NULL;
     return utf8 ? strdup(utf8) : NULL;
@@ -1465,14 +2249,92 @@ static NSString *app_display_name(NSURL *url) {
     return file ?: @"";
 }
 
+/// The words of a name for matching: case and accents folded, split at anything that is not a
+/// letter or digit ("Visual Studio Code" -> visual, studio, code).
+static NSArray<NSString *> *name_words(NSString *text) {
+    if (text.length == 0) return @[];
+    NSString *folded = [text
+        stringByFoldingWithOptions:(NSCaseInsensitiveSearch | NSDiacriticInsensitiveSearch)
+                            locale:nil];
+    NSCharacterSet *separators = [[NSCharacterSet alphanumericCharacterSet] invertedSet];
+    NSMutableArray<NSString *> *words = [NSMutableArray array];
+    for (NSString *part in [folded componentsSeparatedByCharactersInSet:separators]) {
+        if (part.length > 0) [words addObject:part];
+    }
+    return words;
+}
+
+/// A word of the request matches a word of the app's name when it is the same word, or the same
+/// with or without a plural "s" ("note" finds Notes, "messages" Messages): speech-to-text often
+/// drops or adds that "s". Short words are not folded this way.
+static bool name_word_matches(NSString *wantedWord, NSString *nameWord) {
+    if ([wantedWord isEqualToString:nameWord]) return true;
+    if (wantedWord.length < 3 || nameWord.length < 3) return false;
+    return [[wantedWord stringByAppendingString:@"s"] isEqualToString:nameWord] ||
+           [wantedWord isEqualToString:[nameWord stringByAppendingString:@"s"]];
+}
+
+/// A partial match must contain every word of the request as a whole word, in any order, so
+/// "code" finds "Visual Studio Code" but "text" no longer finds "TextEdit".
+static bool app_name_has_words(NSString *name, NSArray<NSString *> *wanted) {
+    if (wanted.count == 0 || name.length == 0) return false;
+    NSArray<NSString *> *have = name_words(name);
+    for (NSString *word in wanted) {
+        bool found = false;
+        for (NSString *candidate in have) {
+            if (name_word_matches(word, candidate)) {
+                found = true;
+                break;
+            }
+        }
+        if (!found) return false;
+    }
+    return true;
+}
+
+/// An exact match: the same name ignoring case, or the same words run together, so "text edit"
+/// finds TextEdit and "face time" FaceTime. `wantedJoined` is the request's words run together.
+static bool app_name_is_exact(NSString *name, NSString *wanted, NSString *wantedJoined) {
+    if (name.length == 0) return false;
+    if ([name caseInsensitiveCompare:wanted] == NSOrderedSame) return true;
+    if (wantedJoined.length == 0) return false;
+    return [[name_words(name) componentsJoinedByString:@""] isEqualToString:wantedJoined];
+}
+
+/// "Desktop", "my Downloads", "the Documents folder" name folders, not apps. They may still
+/// open an app with exactly that name, but never one whose name only contains the word
+/// ("Desktop" must not open GitHub Desktop).
+static bool request_names_standard_folder(NSArray<NSString *> *words) {
+    static NSSet<NSString *> *folders = nil;
+    static NSSet<NSString *> *filler = nil;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        folders = [NSSet setWithArray:@[
+            @"desktop", @"downloads", @"download", @"documents", @"document", @"home",
+            @"pictures", @"picture", @"movies", @"movie", @"music", @"applications",
+            @"library", @"public", @"trash",
+        ]];
+        filler = [NSSet setWithArray:@[@"the", @"my", @"folder"]];
+    });
+    NSString *core = nil;
+    for (NSString *word in words) {
+        if ([filler containsObject:word]) continue;
+        if (core) return false;
+        core = word;
+    }
+    return core != nil && [folders containsObject:core];
+}
+
 /// Opens an installed application by name, or switches to it if it is already running. Only
 /// application bundles in the standard application folders are considered; a path is never
-/// accepted. On success `*out_name` is the application's name and `*out_pid` its process id.
+/// accepted. On success `*out_name` is the application's name, `*out_pid` its process id and
+/// `*out_partial` 1 when the name was not an exact match (the caller says so to the user).
 /// On -8, `*out_name` lists the names that matched. Free `*out_name` with macos_ax_free_string.
-int macos_open_application(const char *name_utf8, char **out_name, int *out_pid) {
+int macos_open_application(const char *name_utf8, char **out_name, int *out_pid, int *out_partial) {
     @autoreleasepool {
         if (out_name) *out_name = NULL;
         if (out_pid) *out_pid = 0;
+        if (out_partial) *out_partial = 0;
         if (!name_utf8) return -3;
 
         NSString *wanted = [[NSString stringWithUTF8String:name_utf8]
@@ -1487,6 +2349,11 @@ int macos_open_application(const char *name_utf8, char **out_name, int *out_pid)
             return -3;
         }
 
+        // Partial matches are by whole words, and never for a standard folder's name.
+        NSArray<NSString *> *wantedWords = name_words(wanted);
+        NSString *wantedJoined = [wantedWords componentsJoinedByString:@""];
+        bool allowPartial = wantedWords.count > 0 && !request_names_standard_folder(wantedWords);
+
         pid_t selfPid = getpid();
         NSRunningApplication *runningExact = nil;
         NSMutableArray<NSRunningApplication *> *runningPartial = [NSMutableArray array];
@@ -1495,11 +2362,11 @@ int macos_open_application(const char *name_utf8, char **out_name, int *out_pid)
             if (app.activationPolicy != NSApplicationActivationPolicyRegular) continue;
             NSString *name = app.localizedName;
             if (name.length == 0) continue;
-            if ([name caseInsensitiveCompare:wanted] == NSOrderedSame) {
+            if (app_name_is_exact(name, wanted, wantedJoined)) {
                 runningExact = app;
                 break;
             }
-            if ([name rangeOfString:wanted options:NSCaseInsensitiveSearch].location != NSNotFound) {
+            if (allowPartial && app_name_has_words(name, wantedWords)) {
                 [runningPartial addObject:app];
             }
         }
@@ -1521,12 +2388,11 @@ int macos_open_application(const char *name_utf8, char **out_name, int *out_pid)
                     if (![[entry pathExtension] isEqualToString:@"app"]) continue;
                     NSURL *url = [NSURL fileURLWithPath:[folder stringByAppendingPathComponent:entry]];
                     NSString *name = app_display_name(url);
-                    if ([name caseInsensitiveCompare:wanted] == NSOrderedSame) {
+                    if (app_name_is_exact(name, wanted, wantedJoined)) {
                         installedExact = url;
                         break;
                     }
-                    if ([name rangeOfString:wanted options:NSCaseInsensitiveSearch].location !=
-                        NSNotFound) {
+                    if (allowPartial && app_name_has_words(name, wantedWords)) {
                         [installedPartial addObject:url];
                     }
                 }
@@ -1536,6 +2402,7 @@ int macos_open_application(const char *name_utf8, char **out_name, int *out_pid)
 
         NSRunningApplication *toActivate = runningExact;
         NSURL *toLaunch = installedExact;
+        bool partial = false;
         if (!toActivate && !toLaunch) {
             // No exact name. Accept a partial match only if it points at one application.
             NSMutableOrderedSet<NSString *> *names = [NSMutableOrderedSet orderedSet];
@@ -1553,6 +2420,7 @@ int macos_open_application(const char *name_utf8, char **out_name, int *out_pid)
             } else {
                 toLaunch = installedPartial.firstObject;
             }
+            partial = true;
         }
 
         if (toActivate) {
@@ -1560,8 +2428,10 @@ int macos_open_application(const char *name_utf8, char **out_name, int *out_pid)
             [toActivate activateWithOptions:0];
             if (out_name) *out_name = copy_c_string(toActivate.localizedName);
             if (out_pid) *out_pid = (int)toActivate.processIdentifier;
+            if (out_partial) *out_partial = partial ? 1 : 0;
             return 1;
         }
+        if (!toLaunch) return 0;
 
         __block NSRunningApplication *launched = nil;
         if (@available(macOS 10.15, *)) {
@@ -1581,6 +2451,7 @@ int macos_open_application(const char *name_utf8, char **out_name, int *out_pid)
 
         if (out_name) *out_name = copy_c_string(app_display_name(toLaunch));
         if (out_pid) *out_pid = (int)launched.processIdentifier;
+        if (out_partial) *out_partial = partial ? 1 : 0;
         return 1;
     }
 }

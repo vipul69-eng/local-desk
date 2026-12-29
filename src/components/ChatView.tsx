@@ -6,6 +6,7 @@ import { openPath } from "@tauri-apps/plugin-opener";
 import { LANGUAGE_OPTIONS } from "../hooks/useLocalAi";
 import { AttachmentIcon } from "./AttachmentIcon";
 import { useLocalVoice } from "../hooks/useLocalVoice";
+import { ActivitySteps, TypingDots } from "./ActivitySteps";
 import { SpeechSetupBanner } from "./SpeechSetupBanner";
 import { VoiceLiveBar } from "./VoiceLiveBar";
 import type {
@@ -1337,7 +1338,12 @@ function handleSubmit() {
                 const isStreamingHere = isStreaming && m.role === "assistant" && isLast;
 
                 return (
-                  <div key={m.id} className={`msg-row msg-${m.role}`}>
+                  <div
+                    key={m.id}
+                    className={`msg-row msg-${m.role}${isLast ? " is-latest" : ""}${
+                      isStreamingHere ? " is-streaming" : ""
+                    }`}
+                  >
                     {m.role === "assistant" && (
                       <span className="msg-avatar" aria-hidden="true">
                         <svg width="14" height="14" viewBox="0 0 24 24" fill="none">
@@ -1390,16 +1396,7 @@ function handleSubmit() {
                       )}
 
                       {m.role === "assistant" && m.toolSteps && m.toolSteps.length > 0 && (
-                        <div className="tool-steps">
-                          {m.toolSteps.map((step) => (
-                            <span
-                              key={step.stepId}
-                              className={`tool-badge tool-badge-${step.status}`}
-                            >
-                              {step.status === "done" ? "✓" : "⋯"} {step.label}
-                            </span>
-                          ))}
-                        </div>
+                        <ActivitySteps steps={m.toolSteps} active={isStreamingHere} />
                       )}
 
                       <div className={`msg-body msg-body-${m.role}`}>
@@ -1407,8 +1404,9 @@ function handleSubmit() {
                           m.content
                         ) : m.content ? (
                           <MarkdownMessage content={m.content} />
-                        ) : isStreamingHere ? (
-                          <span className="thinking-text">Thinking...</span>
+                        ) : isStreamingHere &&
+                          !m.toolSteps?.some((step) => step.status !== "done") ? (
+                          <TypingDots />
                         ) : null}
                       </div>
 

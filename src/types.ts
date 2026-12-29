@@ -254,3 +254,23 @@ export interface VoiceErrorPayload {
   windowLabel: string;
   message: string;
 }
+
+export type VoicePhase =
+  | "idle"
+  | "listening"
+  | "capturing"
+  | "thinking"
+  | "creating"
+  | "speaking"
+  | "muted";
+
+export interface VoiceStatus {
+  nativeSttSupported: boolean;
+  nativeTtsSupported: boolean;
+  micPermission: boolean;
+  speechPermission: boolean;
+  micStatus?: string;
+  speechStatus?: string;
+  onDeviceSttAvailable: boolean;
+  platform: string;
+}

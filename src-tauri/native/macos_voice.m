@@ -149,6 +149,9 @@ static int normalize_speech_status(SFSpeechRecognizerAuthorizationStatus st) {
 // Monotonic TTS turn counter. A stop raises it; any speak request carrying an older epoch
 // (e.g. a chunk that was already in flight when the user barged in) is dropped.
 @property (nonatomic, assign) uint64_t ttsEpoch;
+// YES while the microphone runs through Apple's voice-processing unit (acoustic echo cancellation),
+// which removes the assistant's own speaker output from the mic signal before recognition.
+@property (nonatomic, assign) BOOL echoCancellationActive;
 @end
 
 @implementation LocalDeskVoiceController
@@ -238,14 +241,67 @@ static int normalize_speech_status(SFSpeechRecognizerAuthorizationStatus st) {
     }
     self.isListening = NO;
     self.continuousMode = NO;
+    self.echoCancellationActive = NO;
 }
 
+// Starts the microphone engine. First tries Apple's voice-processing I/O (echo cancellation +
+// noise suppression) so the recognizer never hears the assistant's own TTS coming out of the
+// speakers; if the current audio devices refuse it, falls back to the raw microphone and the
+// text-level echo filter in the frontend remains the only defence.
 - (BOOL)startAudioEngineOnMainForGen:(uint64_t)myEngineGen outError:(NSString **)outError {
+    NSString *vpErr = nil;
+    if ([self startAudioEngineOnMainForGen:myEngineGen voiceProcessing:YES outError:&vpErr]) {
+        self.echoCancellationActive = YES;
+        return YES;
+    }
+    fprintf(
+        stderr,
+        "[macos_voice] echo cancellation unavailable (%s); using raw microphone\n",
+        vpErr ? [vpErr UTF8String] : "unknown reason"
+    );
+    self.echoCancellationActive = NO;
+    return [self startAudioEngineOnMainForGen:myEngineGen voiceProcessing:NO outError:outError];
+}
+
+- (BOOL)startAudioEngineOnMainForGen:(uint64_t)myEngineGen
+                     voiceProcessing:(BOOL)useVoiceProcessing
+                            outError:(NSString **)outError {
     AVAudioEngine *engine = [[AVAudioEngine alloc] init];
     AVAudioInputNode *inputNode = engine.inputNode;
     if (!inputNode) {
         if (outError) *outError = @"No microphone input device was found.";
         return NO;
+    }
+
+    if (useVoiceProcessing) {
+        BOOL vpEnabled = NO;
+        NSError *vpError = nil;
+        if (@available(macOS 10.15, *)) {
+            @try {
+                // Must be switched on while the engine is stopped and before reading formats:
+                // the voice-processing unit changes the input node's stream format.
+                vpEnabled = [inputNode setVoiceProcessingEnabled:YES error:&vpError];
+            } @catch (NSException *exception) {
+                (void)exception;
+                vpEnabled = NO;
+            }
+        }
+        if (!vpEnabled || vpError) {
+            if (outError) {
+                *outError = vpError.localizedDescription ?: @"Voice processing could not be enabled.";
+            }
+            return NO;
+        }
+#if defined(__MAC_14_0)
+        if (@available(macOS 14.0, *)) {
+            // Voice processing lowers ("ducks") every other sound on the output device, which
+            // includes our own TTS voice. Keep that ducking at the minimum the system allows.
+            AVAudioVoiceProcessingOtherAudioDuckingConfiguration ducking;
+            ducking.enableAdvancedDucking = NO;
+            ducking.duckingLevel = AVAudioVoiceProcessingOtherAudioDuckingLevelMin;
+            inputNode.voiceProcessingOtherAudioDuckingConfiguration = ducking;
+        }
+#endif
     }
 
     AVAudioFormat *recordingFormat = [inputNode outputFormatForBus:0];
@@ -639,8 +695,10 @@ static int normalize_speech_status(SFSpeechRecognizerAuthorizationStatus st) {
 - (BOOL)startListeningWithLocale:(NSString *)bcp47
                   continuousMode:(BOOL)continuous
                     interruptTts:(BOOL)interruptTts
+              outEchoCancelling:(BOOL *)outEchoCancelling
                         outError:(NSString **)outError {
     __block BOOL ok = NO;
+    __block BOOL aecActive = NO;
     __block NSString *errMsg = nil;
 
     run_on_main_sync(^{
@@ -658,6 +716,7 @@ static int normalize_speech_status(SFSpeechRecognizerAuthorizationStatus st) {
             } else {
                 ok = YES;
             }
+            aecActive = self.echoCancellationActive;
             return;
         }
 
@@ -690,9 +749,13 @@ static int normalize_speech_status(SFSpeechRecognizerAuthorizationStatus st) {
             return;
         }
 
+        aecActive = self.echoCancellationActive;
         ok = YES;
     });
 
+    if (outEchoCancelling) {
+        *outEchoCancelling = ok ? aecActive : NO;
+    }
     if (!ok && outError) {
         *outError = errMsg ?: @"Could not start voice capture.";
     }
@@ -829,9 +892,10 @@ static int normalize_speech_status(SFSpeechRecognizerAuthorizationStatus st) {
         }
         utterance.rate = mappedRate;
         utterance.pitchMultiplier = 1.0f;
-        // Slightly below 1.0 digital peak reduces speaker-to-mic saturation so SFSpeechRecognizer
-        // picks up normal conversational human speech overlaid on TTS cleanly.
-        utterance.volume = 0.82f;
+        // Without echo cancellation, stay slightly below peak so speaker bleed does not saturate the
+        // mic. With it, the system ducks our output a little, so play at full level instead.
+        BOOL aecLive = self.echoCancellationActive && self.isListening;
+        utterance.volume = aecLive ? 1.0f : 0.82f;
         utterance.postUtteranceDelay = 0.02;
 
         [self.activeUtteranceSet addObject:utterance];
@@ -1035,16 +1099,21 @@ bool macos_voice_start_listening(
     const char *lang_utf8,
     bool continuous_mode,
     bool interrupt_tts,
+    bool *out_echo_cancelling,
     char **out_error
 ) {
     if (out_error) *out_error = NULL;
+    if (out_echo_cancelling) *out_echo_cancelling = false;
     @autoreleasepool {
         NSString *bcp47 = map_language_to_bcp47(lang_utf8);
         NSString *errStr = nil;
+        BOOL aecActive = NO;
         BOOL ok = [[LocalDeskVoiceController shared] startListeningWithLocale:bcp47
                                                                continuousMode:continuous_mode ? YES : NO
                                                                  interruptTts:interrupt_tts ? YES : NO
+                                                            outEchoCancelling:&aecActive
                                                                      outError:&errStr];
+        if (out_echo_cancelling) *out_echo_cancelling = (ok && aecActive) ? true : false;
         if (!ok && out_error && errStr) {
             const char *u = [errStr UTF8String];
             if (u) *out_error = strdup(u);

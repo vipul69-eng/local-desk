@@ -51,8 +51,6 @@ static SFSpeechRecognizer *create_best_recognizer(NSString *requestedBcp47) {
     NSString *reqPrefix =
         [[[requestedBcp47 componentsSeparatedByString:@"-"] firstObject] lowercaseString] ?: @"en";
 
-    // 1. Prefer macOS's active Dictation recognizer when it matches the requested language family
-    //    (e.g., uses en-IN or en-GB automatically if that is what macOS has enabled).
     SFSpeechRecognizer *systemDefault = [[SFSpeechRecognizer alloc] init];
     if (systemDefault && systemDefault.isAvailable) {
         NSString *sysLang = [systemDefault.locale.languageCode lowercaseString] ?: @"";
@@ -61,7 +59,6 @@ static SFSpeechRecognizer *create_best_recognizer(NSString *requestedBcp47) {
         }
     }
 
-    // 2. Try current macOS user locale if same language family (e.g., en_IN)
     NSLocale *currentLocale = [NSLocale currentLocale];
     if (currentLocale &&
         [[currentLocale.languageCode lowercaseString] isEqualToString:reqPrefix]) {
@@ -71,7 +68,6 @@ static SFSpeechRecognizer *create_best_recognizer(NSString *requestedBcp47) {
         }
     }
 
-    // 3. Explicit BCP-47 locale
     SFSpeechRecognizer *explicitRec = [[SFSpeechRecognizer alloc]
         initWithLocale:[NSLocale localeWithLocaleIdentifier:requestedBcp47]];
     if (explicitRec && explicitRec.isAvailable) {
@@ -131,6 +127,7 @@ static int normalize_speech_status(SFSpeechRecognizerAuthorizationStatus st) {
 @property (nonatomic, strong) SFSpeechAudioBufferRecognitionRequest *recognitionRequest;
 @property (nonatomic, strong) SFSpeechRecognitionTask *recognitionTask;
 @property (nonatomic, strong) dispatch_source_t silenceTimer;
+@property (nonatomic, copy) dispatch_block_t pendingPostTtsFlushBlock;
 @property (nonatomic, copy) NSString *latestTranscript;
 @property (nonatomic, assign) uint64_t engineGen;
 @property (nonatomic, assign) uint64_t utteranceGen;
@@ -138,6 +135,9 @@ static int normalize_speech_status(SFSpeechRecognizerAuthorizationStatus st) {
 @property (nonatomic, assign) BOOL isListening;
 @property (nonatomic, assign) BOOL continuousMode;
 @property (nonatomic, assign) BOOL utteranceFinalized;
+@property (nonatomic, assign) BOOL utteranceTouchedTts;
+@property (nonatomic, assign) BOOL bargeInUnlockedCurrentUtterance;
+@property (nonatomic, assign) CFAbsoluteTime ttsTailUntil;
 @property (nonatomic, assign) CFAbsoluteTime utteranceStartTime;
 @property (nonatomic, assign) CFAbsoluteTime lastSpeechChangeTime;
 @property (nonatomic, assign) CFAbsoluteTime lastAudioVoiceTime;
@@ -172,6 +172,9 @@ static int normalize_speech_status(SFSpeechRecognizerAuthorizationStatus st) {
         _isListening = NO;
         _continuousMode = NO;
         _utteranceFinalized = NO;
+        _utteranceTouchedTts = NO;
+        _bargeInUnlockedCurrentUtterance = NO;
+        _ttsTailUntil = 0.0;
         _isSynthesizerSpeaking = NO;
     }
     return self;
@@ -181,6 +184,13 @@ static int normalize_speech_status(SFSpeechRecognizerAuthorizationStatus st) {
     if (!self.synthesizer) {
         self.synthesizer = [[AVSpeechSynthesizer alloc] init];
         self.synthesizer.delegate = self;
+    }
+}
+
+- (void)cancelPendingPostTtsFlushOnMain {
+    if (self.pendingPostTtsFlushBlock) {
+        dispatch_block_cancel(self.pendingPostTtsFlushBlock);
+        self.pendingPostTtsFlushBlock = nil;
     }
 }
 
@@ -204,9 +214,12 @@ static int normalize_speech_status(SFSpeechRecognizerAuthorizationStatus st) {
 }
 
 - (void)teardownAudioOnMain {
+    [self cancelPendingPostTtsFlushOnMain];
     self.engineGen += 1;
     self.utteranceGen += 1;
     self.utteranceFinalized = YES;
+    self.utteranceTouchedTts = NO;
+    self.bargeInUnlockedCurrentUtterance = NO;
     [self detachCurrentUtteranceOnMain];
 
     if (self.audioEngine) {
@@ -272,8 +285,6 @@ static int normalize_speech_status(SFSpeechRecognizerAuthorizationStatus st) {
                 }
             }
 
-            // Normalize multi-channel or int16 hardware buffers into clean 1-channel Float32 PCM
-            // so SFSpeechAudioBufferRecognitionRequest never silently drops frames.
             AVAudioPCMBuffer *speechBuffer = buffer;
             if ((buffer.format.channelCount > 1 || buffer.floatChannelData == NULL) && monoFormat) {
                 AVAudioPCMBuffer *monoBuf = [[AVAudioPCMBuffer alloc]
@@ -304,10 +315,11 @@ static int normalize_speech_status(SFSpeechRecognizerAuthorizationStatus st) {
             }
 
             float rms = (float)sqrt(sumSq / (double)frames);
-            float normLevel = fminf(1.0f, rms * 8.5f);
             CFAbsoluteTime tapNow = CFAbsoluteTimeGetCurrent();
+            BOOL inTtsOutput =
+                strongSelf.isSynthesizerSpeaking || (tapNow < strongSelf.ttsTailUntil);
 
-            float speechFloor = strongSelf.isSynthesizerSpeaking ? 0.030f : 0.014f;
+            float speechFloor = inTtsOutput ? 0.032f : 0.014f;
             if (rms > speechFloor) {
                 dispatch_async(dispatch_get_main_queue(), ^{
                     if (strongSelf.engineGen == myEngineGen) {
@@ -318,7 +330,12 @@ static int normalize_speech_status(SFSpeechRecognizerAuthorizationStatus st) {
 
             if (tapNow - strongSelf.lastLevelEmitTime >= 0.055) {
                 strongSelf.lastLevelEmitTime = tapNow;
-                emit_voice_event(VOICE_EVENT_AUDIO_LEVEL, nil, normLevel);
+                // Avoid bouncing the user mic meter on TTS speaker bleed unless barge-in is unlocked
+                float reportedLevel =
+                    (inTtsOutput && !strongSelf.bargeInUnlockedCurrentUtterance)
+                        ? 0.0f
+                        : fminf(1.0f, rms * 8.5f);
+                emit_voice_event(VOICE_EVENT_AUDIO_LEVEL, nil, reportedLevel);
             }
         }];
 
@@ -357,13 +374,15 @@ static int normalize_speech_status(SFSpeechRecognizerAuthorizationStatus st) {
         return NO;
     }
 
+    CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
     self.utteranceGen += 1;
     uint64_t myEngineGen = self.engineGen;
     uint64_t myUtteranceGen = self.utteranceGen;
     self.latestTranscript = @"";
     self.utteranceFinalized = NO;
+    self.utteranceTouchedTts = self.isSynthesizerSpeaking || (now < self.ttsTailUntil);
+    self.bargeInUnlockedCurrentUtterance = NO;
 
-    CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
     self.utteranceStartTime = now;
     self.lastSpeechChangeTime = now;
     self.lastAudioVoiceTime = now;
@@ -371,8 +390,6 @@ static int normalize_speech_status(SFSpeechRecognizerAuthorizationStatus st) {
     SFSpeechAudioBufferRecognitionRequest *request =
         [[SFSpeechAudioBufferRecognitionRequest alloc] init];
     request.shouldReportPartialResults = YES;
-    // Keep requiresOnDeviceRecognition = NO (Apple default) so macOS uses local on-device
-    // models when cached, without throwing hard Error 203 when regional assets aren't cached yet.
     request.requiresOnDeviceRecognition = NO;
     if (@available(macOS 13.0, *)) {
         request.addsPunctuation = YES;
@@ -431,7 +448,6 @@ static int normalize_speech_status(SFSpeechRecognizerAuthorizationStatus st) {
                 }
 
                 NSInteger code = error.code;
-                // 1110 = No speech detected during idle window; 216/301 = explicit cancel
                 if (code == 1110 || code == 216 || code == 301) {
                     if (strongSelf.continuousMode &&
                         strongSelf.audioEngine &&
@@ -458,7 +474,6 @@ static int normalize_speech_status(SFSpeechRecognizerAuthorizationStatus st) {
                     return;
                 }
 
-                // Real recognition error (e.g., code 203 when Dictation is disabled)
                 strongSelf.consecutiveFailures += 1;
                 fprintf(
                     stderr,
@@ -532,8 +547,20 @@ static int normalize_speech_status(SFSpeechRecognizerAuthorizationStatus st) {
         }
 
         CFAbsoluteTime tNow = CFAbsoluteTimeGetCurrent();
-        BOOL hasText = strongSelf.latestTranscript.length > 0;
 
+        // Never auto-commit speaker echo while TTS is playing (or during its 480ms reverb tail)
+        // unless the frontend explicitly unlocked this utterance for a real human barge-in.
+        BOOL gatedByTts =
+            (strongSelf.isSynthesizerSpeaking ||
+             tNow < strongSelf.ttsTailUntil ||
+             strongSelf.utteranceTouchedTts) &&
+            !strongSelf.bargeInUnlockedCurrentUtterance;
+
+        if (gatedByTts) {
+            return;
+        }
+
+        BOOL hasText = strongSelf.latestTranscript.length > 0;
         if (hasText) {
             CFAbsoluteTime sinceWord = tNow - strongSelf.lastSpeechChangeTime;
             CFAbsoluteTime sinceVoice = tNow - strongSelf.lastAudioVoiceTime;
@@ -571,8 +598,18 @@ static int normalize_speech_status(SFSpeechRecognizerAuthorizationStatus st) {
         return;
     }
     self.utteranceFinalized = YES;
-    NSString *cleanText = [finalText stringByTrimmingCharactersInSet:
-        [NSCharacterSet whitespaceAndNewlineCharacterSet]] ?: @"";
+
+    CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
+    BOOL suppressTtsEcho =
+        (self.utteranceTouchedTts ||
+         self.isSynthesizerSpeaking ||
+         now < self.ttsTailUntil) &&
+        !self.bargeInUnlockedCurrentUtterance;
+
+    NSString *cleanText = suppressTtsEcho
+        ? @""
+        : ([finalText stringByTrimmingCharactersInSet:
+              [NSCharacterSet whitespaceAndNewlineCharacterSet]] ?: @"");
 
     if (self.continuousMode && self.audioEngine && self.audioEngine.isRunning) {
         uint64_t myEngineGen = self.engineGen;
@@ -580,7 +617,6 @@ static int normalize_speech_status(SFSpeechRecognizerAuthorizationStatus st) {
         if (cleanText.length > 0) {
             emit_voice_event(VOICE_EVENT_FINAL_TRANSCRIPT, cleanText, 0.0f);
         }
-        // Short 90ms handoff so SFSpeechRecognizer cleanly closes the prior XPC task before starting the next
         __weak typeof(self) weakSelf = self;
         dispatch_after(
             dispatch_time(DISPATCH_TIME_NOW, (int64_t)(90 * NSEC_PER_MSEC)),
@@ -598,7 +634,9 @@ static int normalize_speech_status(SFSpeechRecognizerAuthorizationStatus st) {
     } else {
         [self teardownAudioOnMain];
         emit_voice_event(VOICE_EVENT_AUDIO_LEVEL, nil, 0.0f);
-        emit_voice_event(VOICE_EVENT_FINAL_TRANSCRIPT, cleanText, 0.0f);
+        if (!suppressTtsEcho) {
+            emit_voice_event(VOICE_EVENT_FINAL_TRANSCRIPT, cleanText, 0.0f);
+        }
     }
 }
 
@@ -611,7 +649,7 @@ static int normalize_speech_status(SFSpeechRecognizerAuthorizationStatus st) {
 
     run_on_main_sync(^{
         if (interruptTts) {
-            [self stopSpeaking];
+            [self stopSpeakingForBargeIn:NO];
         }
 
         if (self.isListening &&
@@ -634,13 +672,6 @@ static int normalize_speech_status(SFSpeechRecognizerAuthorizationStatus st) {
             errMsg = @"Speech recognition is unavailable. Turn ON Dictation in System Settings > Keyboard > Dictation.";
             return;
         }
-
-        fprintf(
-            stderr,
-            "[macos_voice] Using SFSpeechRecognizer locale=%s (onDeviceSupported=%d)\n",
-            [[recognizer.locale localeIdentifier] UTF8String],
-            recognizer.supportsOnDeviceRecognition ? 1 : 0
-        );
 
         self.speechRecognizer = recognizer;
         self.currentLocaleId = bcp47;
@@ -677,6 +708,8 @@ static int normalize_speech_status(SFSpeechRecognizerAuthorizationStatus st) {
         if (!self.isListening || self.utteranceFinalized) {
             return;
         }
+        // User explicitly tapped Send: allow committing this utterance
+        self.bargeInUnlockedCurrentUtterance = YES;
         uint64_t uGen = self.utteranceGen;
         if (self.silenceTimer) {
             dispatch_source_cancel(self.silenceTimer);
@@ -716,6 +749,38 @@ static int normalize_speech_status(SFSpeechRecognizerAuthorizationStatus st) {
     });
 }
 
+- (void)schedulePostTtsEchoFlushOnMain {
+    [self cancelPendingPostTtsFlushOnMain];
+    self.ttsTailUntil = CFAbsoluteTimeGetCurrent() + 0.48;
+
+    __weak typeof(self) weakSelf = self;
+    dispatch_block_t flushBlock = dispatch_block_create(0, ^{
+        __strong typeof(weakSelf) strongSelf = weakSelf;
+        if (!strongSelf) return;
+        strongSelf.pendingPostTtsFlushBlock = nil;
+        strongSelf.ttsTailUntil = 0.0;
+
+        // Discard any speaker echo captured during TTS and spin up a clean recognition request
+        if (!strongSelf.isSynthesizerSpeaking &&
+            !strongSelf.bargeInUnlockedCurrentUtterance &&
+            strongSelf.isListening &&
+            strongSelf.continuousMode &&
+            strongSelf.audioEngine &&
+            strongSelf.audioEngine.isRunning) {
+            strongSelf.utteranceFinalized = YES;
+            strongSelf.latestTranscript = @"";
+            [strongSelf startNewRecognitionUtteranceOnMainWithError:nil];
+        }
+    });
+
+    self.pendingPostTtsFlushBlock = flushBlock;
+    dispatch_after(
+        dispatch_time(DISPATCH_TIME_NOW, (int64_t)(480 * NSEC_PER_MSEC)),
+        dispatch_get_main_queue(),
+        flushBlock
+    );
+}
+
 - (void)speakText:(NSString *)text
            locale:(NSString *)bcp47
         interrupt:(BOOL)interrupt
@@ -725,13 +790,24 @@ static int normalize_speech_status(SFSpeechRecognizerAuthorizationStatus st) {
     if (trimmed.length == 0) return;
 
     dispatch_block_t block = ^{
+        [self cancelPendingPostTtsFlushOnMain];
         [self ensureSynthesizerOnMain];
+
         if (interrupt) {
             [self.activeUtteranceSet removeAllObjects];
             if (self.synthesizer.isSpeaking) {
                 [self.synthesizer stopSpeakingAtBoundary:AVSpeechBoundaryImmediate];
             }
         }
+
+        if (!self.isSynthesizerSpeaking) {
+            // Starting a fresh assistant speech turn: mark active recognition utterance as TTS-overlapped
+            self.latestTranscript = @"";
+            self.bargeInUnlockedCurrentUtterance = NO;
+        }
+        self.utteranceTouchedTts = YES;
+        self.isSynthesizerSpeaking = YES;
+        self.ttsTailUntil = CFAbsoluteTimeGetCurrent() + 30.0;
 
         AVSpeechUtterance *utterance = [AVSpeechUtterance speechUtteranceWithString:trimmed];
         AVSpeechSynthesisVoice *voice = pick_best_tts_voice(bcp47);
@@ -753,7 +829,6 @@ static int normalize_speech_status(SFSpeechRecognizerAuthorizationStatus st) {
         utterance.postUtteranceDelay = 0.02;
 
         [self.activeUtteranceSet addObject:utterance];
-        self.isSynthesizerSpeaking = YES;
         [self.synthesizer speakUtterance:utterance];
     };
 
@@ -764,16 +839,32 @@ static int normalize_speech_status(SFSpeechRecognizerAuthorizationStatus st) {
     }
 }
 
-- (void)stopSpeaking {
+- (void)stopSpeakingForBargeIn:(BOOL)forBargeIn {
     dispatch_block_t block = ^{
+        [self cancelPendingPostTtsFlushOnMain];
+
         BOOL hadActive = (self.activeUtteranceSet.count > 0) ||
                          (self.synthesizer && self.synthesizer.isSpeaking) ||
                          self.isSynthesizerSpeaking;
         [self.activeUtteranceSet removeAllObjects];
         self.isSynthesizerSpeaking = NO;
+
         if (self.synthesizer && self.synthesizer.isSpeaking) {
             [self.synthesizer stopSpeakingAtBoundary:AVSpeechBoundaryImmediate];
         }
+
+        if (forBargeIn) {
+            // Human interrupted mid-reply: keep the current recognition request alive and unlocked
+            self.bargeInUnlockedCurrentUtterance = YES;
+            self.ttsTailUntil = 0.0;
+        } else if (hadActive && self.isListening && self.continuousMode) {
+            // User clicked Pause/Stop manually: flush any buffered TTS echo after brief reverb tail
+            self.bargeInUnlockedCurrentUtterance = NO;
+            [self schedulePostTtsEchoFlushOnMain];
+        } else {
+            self.ttsTailUntil = 0.0;
+        }
+
         if (hadActive) {
             emit_voice_event(VOICE_EVENT_TTS_FINISHED, nil, 0.0f);
         }
@@ -794,7 +885,10 @@ static int normalize_speech_status(SFSpeechRecognizerAuthorizationStatus st) {
     if (![self.activeUtteranceSet containsObject:utterance]) {
         return;
     }
+    [self cancelPendingPostTtsFlushOnMain];
     self.isSynthesizerSpeaking = YES;
+    self.utteranceTouchedTts = YES;
+    self.ttsTailUntil = CFAbsoluteTimeGetCurrent() + 30.0;
     emit_voice_event(VOICE_EVENT_TTS_STARTED, nil, 0.0f);
 }
 
@@ -807,6 +901,7 @@ static int normalize_speech_status(SFSpeechRecognizerAuthorizationStatus st) {
     [self.activeUtteranceSet removeObject:utterance];
     if (self.activeUtteranceSet.count == 0) {
         self.isSynthesizerSpeaking = NO;
+        [self schedulePostTtsEchoFlushOnMain];
         emit_voice_event(VOICE_EVENT_TTS_FINISHED, nil, 0.0f);
     }
 }
@@ -820,6 +915,9 @@ static int normalize_speech_status(SFSpeechRecognizerAuthorizationStatus st) {
     [self.activeUtteranceSet removeObject:utterance];
     if (self.activeUtteranceSet.count == 0) {
         self.isSynthesizerSpeaking = NO;
+        if (!self.bargeInUnlockedCurrentUtterance) {
+            [self schedulePostTtsEchoFlushOnMain];
+        }
         emit_voice_event(VOICE_EVENT_TTS_FINISHED, nil, 0.0f);
     }
 }
@@ -966,9 +1064,9 @@ void macos_voice_speak(
     }
 }
 
-void macos_voice_stop_speaking(void) {
+void macos_voice_stop_speaking(bool for_barge_in) {
     @autoreleasepool {
-        [[LocalDeskVoiceController shared] stopSpeaking];
+        [[LocalDeskVoiceController shared] stopSpeakingForBargeIn:for_barge_in ? YES : NO];
     }
 }
 

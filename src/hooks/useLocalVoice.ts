@@ -1,7 +1,10 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
+import { normalizeWhisperTranscript } from "../lib/whisperText";
 import type {
+  SpeechModelProgress,
+  SpeechSetupNeed,
   VoiceErrorPayload,
   VoiceLevelPayload,
   VoicePhase,
@@ -472,6 +475,11 @@ export function useLocalVoice({
   const [missingPermission, setMissingPermission] = useState<"microphone" | "speech" | null>(null);
   const [permissionDeniedHint, setPermissionDeniedHint] = useState(false);
   const [voiceError, setVoiceError] = useState<string | null>(null);
+  // Speech is transcribed by a local Whisper model. These say what is still missing for that
+  // (shown only once the user actually tries to talk) and how its one-time download is going.
+  const [speechSetup, setSpeechSetup] = useState<SpeechSetupNeed | null>(null);
+  const [speechModelProgress, setSpeechModelProgress] = useState<SpeechModelProgress | null>(null);
+  const [speechModelBytes, setSpeechModelBytes] = useState(0);
 
   const statusRef = useRef<VoiceStatus | null>(null);
   const ttsEnabledRef = useRef(ttsEnabled);
@@ -810,13 +818,25 @@ export function useLocalVoice({
   const checkPermissions = useCallback(
     async (prompt = false): Promise<VoiceStatus | null> => {
       try {
-        const st = await invoke<VoiceStatus>("check_voice_status", { prompt });
+        const st = await invoke<VoiceStatus>("check_voice_status", {
+          prompt,
+          language: languageRef.current,
+        });
         statusRef.current = st;
+        const usesWhisper = st.sttEngine === "whisper";
+        if (usesWhisper) {
+          setSpeechModelBytes(st.whisperModelBytes ?? 0);
+          if (st.whisperEngineAvailable && st.whisperModelReady) {
+            setSpeechSetup(null);
+          }
+        }
         if (st.nativeSttSupported) {
           if (!st.micPermission) {
             setMissingPermission("microphone");
             setPermissionDeniedHint(st.micStatus === "denied");
-          } else if (!st.speechPermission) {
+          } else if (!usesWhisper && !st.speechPermission) {
+            // Whisper runs locally and never uses the system's Speech Recognition service,
+            // so that permission is only needed for the system recognizer.
             setMissingPermission("speech");
             setPermissionDeniedHint(st.speechStatus === "denied");
           } else {
@@ -837,7 +857,7 @@ export function useLocalVoice({
   );
 
   const dispatchUserUtterance = useCallback(
-    (rawTranscript: string) => {
+    (rawTranscript: string, recordedDuringTts = false) => {
       const transcript = rawTranscript.trim();
       if (!transcript) return;
 
@@ -850,6 +870,7 @@ export function useLocalVoice({
 
       const overlappedTts =
         userInterrupted ||
+        recordedDuringTts ||
         browserTouchedTtsRef.current ||
         isWithinTtsEchoWindow(1650);
 
@@ -884,6 +905,27 @@ export function useLocalVoice({
         } else {
           finalUserText = analysis.cleanUserText;
         }
+      }
+
+      // Whisper hands over everything it recorded, including audio from while the assistant
+      // was speaking. Unless the user was already known to be interrupting, such audio only
+      // counts when it is clearly not the assistant's own words coming back: a stop/end
+      // command, or words the assistant did not say (one is enough with echo cancellation on,
+      // three without it).
+      if (
+        recordedDuringTts &&
+        !userInterrupted &&
+        !isEndVoiceCallCommand(finalUserText) &&
+        !isPauseOnlyInterjection(finalUserText) &&
+        !isConfidentUserSpeech(
+          finalUserText,
+          spokenTurnHistoryRef.current,
+          echoCancelledRef.current ? 1 : 3
+        )
+      ) {
+        bargeInUnlockedRef.current = false;
+        browserTouchedTtsRef.current = false;
+        return;
       }
 
       if (isEndVoiceCallCommand(finalUserText)) {
@@ -962,7 +1004,18 @@ export function useLocalVoice({
             setMissingPermission("microphone");
             return false;
           }
-          if (!st.speechPermission) {
+          if (st.sttEngine === "whisper") {
+            // No fallback to the system recognizer: say what is missing instead.
+            if (!st.whisperEngineAvailable) {
+              setSpeechSetup("engine-missing");
+              return false;
+            }
+            if (!st.whisperModelReady) {
+              setSpeechSetup("model-missing");
+              return false;
+            }
+            setSpeechSetup(null);
+          } else if (!st.speechPermission) {
             setMissingPermission("speech");
             return false;
           }
@@ -1245,6 +1298,41 @@ export function useLocalVoice({
     await invoke("open_voice_permission_settings", { permission: kind }).catch(() => {});
   }, [missingPermission]);
 
+  /**
+   * Downloads the Whisper speech model (once, about 190 MB). The backend checks the file
+   * against a pinned checksum before it is used. Resolves to `true` when voice is ready.
+   */
+  const downloadSpeechModel = useCallback(async (): Promise<boolean> => {
+    setVoiceError(null);
+    setSpeechModelProgress({
+      downloaded: 0,
+      total: statusRef.current?.whisperModelBytes ?? 0,
+      status: "downloading",
+    });
+    try {
+      await invoke("download_speech_model", { language: languageRef.current });
+      setSpeechModelProgress(null);
+      setSpeechSetup(null);
+      await checkPermissions(false);
+      return true;
+    } catch (err) {
+      setSpeechModelProgress(null);
+      const message = String(err);
+      if (!/cancel/i.test(message)) {
+        setVoiceError(message);
+      }
+      return false;
+    }
+  }, [checkPermissions]);
+
+  const cancelSpeechModelDownload = useCallback(async () => {
+    await invoke("cancel_speech_model_download").catch(() => {});
+  }, []);
+
+  const dismissSpeechSetup = useCallback(() => {
+    setSpeechSetup(null);
+  }, []);
+
   useEffect(() => {
     let disposed = false;
     const unsubs: Array<() => void> = [];
@@ -1254,10 +1342,24 @@ export function useLocalVoice({
     async function setupListeners() {
       const unTranscript = await listen<VoiceTranscriptPayload>("voice-transcript", (e) => {
         if (disposed || e.payload.windowLabel !== windowLabel) return;
-        const { text, isFinal } = e.payload;
+        const { isFinal } = e.payload;
+        let text = e.payload.text;
+        // Whisper only: this audio was recorded while the assistant was speaking and the user
+        // had not yet been recognised as interrupting, so it may be the assistant's own voice.
+        let recordedDuringTts = false;
+
+        if (e.payload.engine === "whisper") {
+          // Drop what Whisper invents on silence or noise ("[BLANK_AUDIO]", "Thanks for watching").
+          text = normalizeWhisperTranscript(text, e.payload.voicedMs ?? 0);
+          recordedDuringTts = e.payload.duringTts === true && e.payload.userUnlocked !== true;
+          if (!text) {
+            if (isFinal) setLiveTranscript("");
+            return;
+          }
+        }
 
         if (!isFinal) {
-          if (isWithinTtsEchoWindow(1600) || bargeInUnlockedRef.current) {
+          if (isWithinTtsEchoWindow(1600) || bargeInUnlockedRef.current || recordedDuringTts) {
             const analysis = analyzeTranscriptAgainstEcho(
               text,
               spokenTurnHistoryRef.current,
@@ -1306,11 +1408,19 @@ export function useLocalVoice({
         setLiveTranscript("");
         const trimmed = text.trim();
         if (trimmed.length > 0) {
-          dispatchUserUtterance(trimmed);
+          dispatchUserUtterance(trimmed, recordedDuringTts);
         }
       });
       if (disposed) return unTranscript();
       unsubs.push(unTranscript);
+
+      const unModel = await listen<SpeechModelProgress>("speech-model-progress", (e) => {
+        if (disposed) return;
+        // Only a window that is showing the download follows it.
+        setSpeechModelProgress((prev) => (prev ? e.payload : prev));
+      });
+      if (disposed) return unModel();
+      unsubs.push(unModel);
 
       const unLevel = await listen<VoiceLevelPayload>("voice-level", (e) => {
         if (disposed || e.payload.windowLabel !== windowLabel) return;
@@ -1398,6 +1508,12 @@ export function useLocalVoice({
     permissionDeniedHint,
     voiceError,
     setVoiceError,
+    speechSetup,
+    speechModelProgress,
+    speechModelBytes,
+    downloadSpeechModel,
+    cancelSpeechModelDownload,
+    dismissSpeechSetup,
     checkPermissions,
     openPermissionSettings,
     startCall,

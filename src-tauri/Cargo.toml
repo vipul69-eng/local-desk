@@ -32,6 +32,12 @@ quick-xml = "0.42"
 tauri-plugin-global-shortcut = "2"
 image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
 
+# Speech recognition (Whisper), compiled into the app on macOS. Pinned to an exact version; the
+# build compiles whisper.cpp from source, which needs CMake on the build machine (not on users'
+# machines). Keep the version in step with the "Speech recognition" section of the README.
+[target.'cfg(target_os = "macos")'.dependencies]
+whisper-rs = { version = "=0.16.0", features = ["metal"] }
+
 [target.'cfg(windows)'.dependencies]
 windows = { version = "0.58", features = [
     "Foundation",

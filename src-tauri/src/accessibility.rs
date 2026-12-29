@@ -811,7 +811,7 @@ mod macos_ax {
         PlatformAxSnapshot, RawUiCandidate, ResolvedMonitor,
     };
     use serde::Deserialize;
-    use std::ffi::CStr;
+    use std::ffi::{CStr, CString};
     use std::os::raw::{c_char, c_int};
 
     extern "C" {
@@ -823,6 +823,146 @@ mod macos_ax {
         ) -> *mut c_char;
         fn macos_ax_free_string(ptr: *mut c_char);
         fn macos_ax_activate_element(pid: c_int, x: f64, y: f64, w: f64, h: f64) -> c_int;
+        fn macos_ax_type_text(pid: c_int, utf8_text: *const c_char) -> c_int;
+        fn macos_ax_press_key(pid: c_int, keycode: c_int, modifiers: c_int, repeat: c_int)
+            -> c_int;
+        fn macos_ax_scroll(
+            pid: c_int,
+            x: f64,
+            y: f64,
+            has_point: c_int,
+            pages_down: f64,
+            pages_right: f64,
+        ) -> c_int;
+        fn macos_ax_mouse_click(
+            pid: c_int,
+            x: f64,
+            y: f64,
+            w: f64,
+            h: f64,
+            right_button: c_int,
+            click_count: c_int,
+        ) -> c_int;
+        fn macos_open_application(
+            name_utf8: *const c_char,
+            out_name: *mut *mut c_char,
+            out_pid: *mut c_int,
+        ) -> c_int;
+    }
+
+    fn input_result(code: c_int) -> Result<(), &'static str> {
+        match code {
+            1 | 2 => Ok(()),
+            -1 => Err("accessibility_permission"),
+            -2 => Err("covered_by_local_desk"),
+            -3 => Err("invalid_target"),
+            -5 => Err("covered_by_other_window"),
+            -6 => Err("not_frontmost"),
+            -7 => Err("secure_field"),
+            _ => Err("failed"),
+        }
+    }
+
+    pub fn type_text(pid: u32, text: &str) -> Result<(), &'static str> {
+        let Ok(pid) = c_int::try_from(pid) else {
+            return Err("invalid_target");
+        };
+        let Ok(c_text) = CString::new(text) else {
+            return Err("invalid_target");
+        };
+        input_result(unsafe { macos_ax_type_text(pid, c_text.as_ptr()) })
+    }
+
+    pub fn press_key(pid: u32, keycode: u16, modifiers: u8, repeat: u8) -> Result<(), &'static str> {
+        let Ok(pid) = c_int::try_from(pid) else {
+            return Err("invalid_target");
+        };
+        input_result(unsafe {
+            macos_ax_press_key(
+                pid,
+                c_int::from(keycode),
+                c_int::from(modifiers),
+                c_int::from(repeat),
+            )
+        })
+    }
+
+    pub fn scroll(
+        pid: u32,
+        at: Option<(f64, f64)>,
+        pages_down: f64,
+        pages_right: f64,
+    ) -> Result<(), &'static str> {
+        let Ok(pid) = c_int::try_from(pid) else {
+            return Err("invalid_target");
+        };
+        let (x, y) = at.unwrap_or((0.0, 0.0));
+        input_result(unsafe {
+            macos_ax_scroll(
+                pid,
+                x,
+                y,
+                c_int::from(at.is_some()),
+                pages_down,
+                pages_right,
+            )
+        })
+    }
+
+    pub fn mouse_click(
+        pid: u32,
+        rect: LogicalRect,
+        right_button: bool,
+        click_count: u8,
+    ) -> ElementActivationResult {
+        let Ok(pid) = c_int::try_from(pid) else {
+            return ElementActivationResult::failed("invalid_target");
+        };
+        let code = unsafe {
+            macos_ax_mouse_click(
+                pid,
+                rect.x,
+                rect.y,
+                rect.width,
+                rect.height,
+                c_int::from(right_button),
+                c_int::from(click_count),
+            )
+        };
+        match input_result(code) {
+            Ok(()) => ElementActivationResult::done("mouse_click"),
+            Err(reason) => ElementActivationResult::failed(reason),
+        }
+    }
+
+    pub fn open_application(name: &str) -> Result<super::OpenedApp, super::OpenAppError> {
+        let Ok(c_name) = CString::new(name) else {
+            return Err(super::OpenAppError::NotFound);
+        };
+        let mut out_name: *mut c_char = std::ptr::null_mut();
+        let mut out_pid: c_int = 0;
+        let code = unsafe { macos_open_application(c_name.as_ptr(), &mut out_name, &mut out_pid) };
+        let reported = if out_name.is_null() {
+            String::new()
+        } else {
+            unsafe {
+                let s = CStr::from_ptr(out_name).to_string_lossy().into_owned();
+                macos_ax_free_string(out_name);
+                s
+            }
+        };
+        match code {
+            1 => Ok(super::OpenedApp {
+                name: if reported.is_empty() {
+                    name.to_string()
+                } else {
+                    reported
+                },
+                pid: u32::try_from(out_pid).unwrap_or(0),
+            }),
+            -8 => Err(super::OpenAppError::Ambiguous(reported)),
+            _ => Err(super::OpenAppError::NotFound),
+        }
     }
 
     pub fn activate(pid: u32, rect: LogicalRect) -> ElementActivationResult {
@@ -955,6 +1095,104 @@ fn platform_activate_element(pid: u32, rect: LogicalRect) -> ElementActivationRe
 #[cfg(not(target_os = "macos"))]
 fn platform_activate_element(_pid: u32, _rect: LogicalRect) -> ElementActivationResult {
     ElementActivationResult::failed("unsupported_platform")
+}
+
+// ---------------- KEYBOARD, SCROLLING, APP SWITCHING (assistant's screen tools) ----------------
+//
+// All blocking, macOS only for now. The caller (`screen_tools`) decides whether an action is
+// allowed; these only carry it out. An `Err` is a short reason code, never screen content.
+
+/// An application that was opened or brought to the front.
+pub(crate) struct OpenedApp {
+    pub name: String,
+    pub pid: u32,
+}
+
+pub(crate) enum OpenAppError {
+    NotFound,
+    /// Several applications match; the string lists their names.
+    Ambiguous(String),
+}
+
+/// Types text into whatever `pid` has focused. Refuses password fields ("secure_field").
+pub(crate) fn type_text_blocking(pid: u32, text: &str) -> Result<(), &'static str> {
+    #[cfg(target_os = "macos")]
+    {
+        macos_ax::type_text(pid, text)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (pid, text);
+        Err("unsupported_platform")
+    }
+}
+
+/// Presses a key (macOS virtual key code) with modifiers (1 command, 2 shift, 4 option, 8 control).
+pub(crate) fn press_key_blocking(
+    pid: u32,
+    keycode: u16,
+    modifiers: u8,
+    repeat: u8,
+) -> Result<(), &'static str> {
+    #[cfg(target_os = "macos")]
+    {
+        macos_ax::press_key(pid, keycode, modifiers, repeat)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (pid, keycode, modifiers, repeat);
+        Err("unsupported_platform")
+    }
+}
+
+/// Scrolls the window of `pid`, by fractions of its height / width. `at` places the pointer at a
+/// point (global logical points) first; without it a free spot in the window is used.
+pub(crate) fn scroll_blocking(
+    pid: u32,
+    at: Option<(f64, f64)>,
+    pages_down: f64,
+    pages_right: f64,
+) -> Result<(), &'static str> {
+    #[cfg(target_os = "macos")]
+    {
+        macos_ax::scroll(pid, at, pages_down, pages_right)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (pid, at, pages_down, pages_right);
+        Err("unsupported_platform")
+    }
+}
+
+/// A double click or a right click at the centre of `rect`, always with the pointer.
+pub(crate) fn mouse_click_blocking(
+    pid: u32,
+    rect: LogicalRect,
+    right_button: bool,
+    click_count: u8,
+) -> ElementActivationResult {
+    #[cfg(target_os = "macos")]
+    {
+        macos_ax::mouse_click(pid, rect, right_button, click_count)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (pid, rect, right_button, click_count);
+        ElementActivationResult::failed("unsupported_platform")
+    }
+}
+
+/// Opens an installed application by name, or switches to it if it is running.
+pub(crate) fn open_application_blocking(name: &str) -> Result<OpenedApp, OpenAppError> {
+    #[cfg(target_os = "macos")]
+    {
+        macos_ax::open_application(name)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = name;
+        Err(OpenAppError::NotFound)
+    }
 }
 
 // ---------------- PLATFORM BACKEND: Windows (`UI Automation`) ----------------

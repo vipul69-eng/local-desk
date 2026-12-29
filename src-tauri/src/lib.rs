@@ -2,9 +2,11 @@ mod accessibility;
 mod ocr;
 mod rag;
 mod screen;
+mod screen_tools;
 mod threads;
 mod tools;
 mod voice;
+mod whisper;
 
 use base64::Engine as _;
 use futures_util::StreamExt;
@@ -1445,6 +1447,7 @@ async fn clear_chat_memory(_thread_id: Option<String>) -> Result<(), String> {
 #[tauri::command]
 async fn send_chat_stream(
     app: AppHandle,
+    window: WebviewWindow,
     state: State<'_, AppState>,
     request_id: String,
     thread_id: String,
@@ -1455,8 +1458,11 @@ async fn send_chat_stream(
     user_name: Option<String>,
     screen_context: Option<ScreenTurnContext>,
     voice_mode: Option<bool>,
+    allow_screen_actions: Option<bool>,
 ) -> Result<(), String> {
     state.chat_cancel.store(false, Ordering::SeqCst);
+    // From here on an older request that is still winding down may no longer click anything.
+    let request_serial = screen_tools::begin_request();
     let clean_history = normalize_chat_history(&messages);
     if clean_history.is_empty() {
         return Err("Message cannot be empty.".into());
@@ -1464,6 +1470,31 @@ async fn send_chat_stream(
 
     let profile = resolve_profile(&app, &state.http).await?;
     let port = start_sidecar_and_wait(&app, &state, &profile).await?;
+
+    // The assistant may point at and press things on screen only in a quick-bar turn about the
+    // screen, and only while the user has "See screen" switched on. Checked here, not just in
+    // the UI.
+    let screen_actions_allowed = allow_screen_actions.unwrap_or(false)
+        && screen_context.is_some()
+        && window.label() == QUICK_BAR_LABEL
+        && state.quick_bar_see_screen.load(Ordering::SeqCst);
+    let mut screen_session: Option<screen_tools::ScreenSession> = if screen_actions_allowed {
+        let latest_user_text = clean_history
+            .iter()
+            .rev()
+            .find(|m| m.role == "user")
+            .map(|m| m.content.clone())
+            .unwrap_or_default();
+        let controls = screen_tools::inspect_screen(&app, false).await.ok();
+        Some(screen_tools::ScreenSession::new(
+            &request_id,
+            request_serial,
+            &latest_user_text,
+            controls,
+        ))
+    } else {
+        None
+    };
 
     state.active_streams.fetch_add(1, Ordering::SeqCst);
     let _stream_guard = StreamCountGuard {
@@ -1537,8 +1568,21 @@ async fn send_chat_stream(
             "The user is sharing live snapshots of their active monitor as they navigate across tabs, pages, and applications.\n\
 - The latest user message includes `[LIVE SCREEN SNAPSHOT — CAPTURED JUST NOW]` along with the current screenshot and freshly extracted OCR text.\n\
 - Whenever the current screenshot, window/tab title, or OCR differs from what was discussed in earlier turns, ALWAYS trust the latest snapshot and never repeat stale screen content from previous messages.\n\
-- When you tell the user which control to use, write its label exactly as it appears on screen inside double quotes, for example: Click \"Export\". The app highlights the first quoted label it can find on screen.\n\
-- You cannot click, type or scroll yourself. The app clicks a control only when the user says so (for example \"click it\" or \"click Export\"); never claim that you clicked or opened something.\n",
+- When you tell the user which control to use, write its label exactly as it appears on screen inside double quotes, for example: Click \"Export\". The app highlights the first quoted label it can find on screen.\n",
+        );
+        if screen_session.is_some() {
+            system_prompt.push_str(screen_tools::SYSTEM_RULES);
+        } else {
+            system_prompt.push_str(
+                "- You cannot click, type or scroll in this conversation; never claim that you clicked or opened something. Tell the user which control to use instead.\n",
+            );
+        }
+    } else if window.label() == QUICK_BAR_LABEL {
+        // The quick bar can act on the screen, just not in this turn: say how to enable it
+        // instead of leaving the model to answer that it is unable to click.
+        system_prompt.push_str(
+            "\n\n=== SCREEN ===\n\
+- You cannot see the user's screen in this turn. If they ask you to click, open, go to or point at something on their screen, tell them to switch on \"See screen\" in the quick bar and ask again; with it on you can do that for them. Never claim that you clicked or opened something.\n",
         );
     }
 
@@ -1576,7 +1620,15 @@ async fn send_chat_stream(
     };
 
     let is_screen_qa = screen_context.is_some();
-    let screen_turn_grounding = screen_context.as_ref().map(format_live_screen_grounding);
+    let screen_turn_grounding = screen_context.as_ref().map(|sc| {
+        let mut block = format_live_screen_grounding(sc);
+        if let Some(controls) = screen_session.as_ref().and_then(|s| s.controls_block()) {
+            block.push('\n');
+            block.push_str(&controls);
+            block.push('\n');
+        }
+        block
+    });
     let last_user_idx = clean_history.iter().rposition(|m| m.role == "user");
     let msg_count = clean_history.len();
 
@@ -1652,7 +1704,10 @@ async fn send_chat_stream(
             return Ok(());
         }
 
-        let tool_defs = tools::tool_definitions(allow_online_tools, has_indexed_docs);
+        let mut tool_defs = tools::tool_definitions(allow_online_tools, has_indexed_docs);
+        if screen_session.is_some() {
+            tool_defs.extend(screen_tools::tool_definitions());
+        }
         let allow_tools_this_round = round < MAX_TOOL_ROUNDS;
         let body = if allow_tools_this_round {
             serde_json::json!({
@@ -1837,6 +1892,42 @@ async fn send_chat_stream(
         let mut pending_visual_pages: Vec<String> = Vec::new();
 
         for (call_id, fn_name, args_val) in resolved_calls {
+            if screen_tools::is_screen_tool(&fn_name) {
+                let _ = app.emit(
+                    "chat-tool-activity",
+                    ToolActivityPayload {
+                        request_id: request_id.clone(),
+                        step_id: call_id.clone(),
+                        label: screen_tools::running_label(&fn_name, &args_val),
+                        status: "running".into(),
+                    },
+                );
+
+                let outcome = match screen_session.as_mut() {
+                    Some(session) => {
+                        screen_tools::execute(&app, &state, session, &fn_name, &args_val).await
+                    }
+                    None => screen_tools::unavailable_outcome(),
+                };
+
+                let _ = app.emit(
+                    "chat-tool-activity",
+                    ToolActivityPayload {
+                        request_id: request_id.clone(),
+                        step_id: call_id.clone(),
+                        label: outcome.label,
+                        status: "done".into(),
+                    },
+                );
+                api_messages.push(serde_json::json!({
+                    "role": "tool",
+                    "tool_call_id": call_id,
+                    "name": fn_name,
+                    "content": outcome.output
+                }));
+                continue;
+            }
+
             let _ = app.emit(
                 "chat-tool-activity",
                 ToolActivityPayload {
@@ -1915,6 +2006,7 @@ pub fn kill_sidecar_sync(app: &AppHandle) {
     if let Some(state) = app.try_state::<AppState>() {
         state.shutting_down.store(true, Ordering::SeqCst);
         voice::stop_all_voice_sync();
+        whisper::stop_engine();
         state.download_cancel.store(true, Ordering::SeqCst);
         state.chat_cancel.store(true, Ordering::SeqCst);
         if let Ok(mut slot) = state.process.lock() {
@@ -2535,6 +2627,8 @@ pub fn build_app() -> tauri::App {
             voice::cancel_voice_listening,
             voice::speak_text,
             voice::stop_speaking,
+            whisper::download_speech_model,
+            whisper::cancel_speech_model_download,
         ])
         .build(tauri::generate_context!())
         .expect("error while building tauri application")

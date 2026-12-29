@@ -3,7 +3,7 @@ import { convertFileSrc, invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { openPath } from "@tauri-apps/plugin-opener";
-import { LANGUAGE_OPTIONS } from "../hooks/useLocalAi";
+import { LANGUAGE_OPTIONS, type SendMessageOptions } from "../hooks/useLocalAi";
 import { AttachmentIcon } from "./AttachmentIcon";
 import { useLocalVoice } from "../hooks/useLocalVoice";
 import { ActivitySteps, TypingDots } from "./ActivitySteps";
@@ -49,7 +49,13 @@ interface Props {
   isStreaming: boolean;
   error: FriendlyError | null;
   timers: TimerUpdatePayload[];
-  onSend: (text: string, attachments?: AttachedFile[], images?: string[], voiceMode?: boolean) => void;
+  onSend: (
+    text: string,
+    attachments?: AttachedFile[],
+    images?: string[],
+    voiceMode?: boolean,
+    opts?: SendMessageOptions
+  ) => void;
   onStop: () => void;
   onNewChat: () => void;
   onSelectThread: (threadId: string) => void;
@@ -253,8 +259,14 @@ const lastMessage = messages.length > 0 ? messages[messages.length - 1] : null;
     onFinalTranscript: (transcript) => {
       if (isPreparingAttachments) return;
       const imgs = pendingImagesRef.current.map((img) => img.dataUrl);
-      voice.prepareTurnForSpeech();
-      onSend(transcript, undefined, imgs.length > 0 ? imgs : undefined, true);
+      // Speech is bound to this exact reply before it starts, so text still arriving for an
+      // earlier reply can never be read out as the answer to this question.
+      const assistantId = crypto.randomUUID();
+      voice.prepareTurnForSpeech(assistantId);
+      onSend(transcript, undefined, imgs.length > 0 ? imgs : undefined, true, {
+        assistantId,
+        fromVoice: true,
+      });
       setInput("");
       setPendingImages([]);
     },
@@ -264,7 +276,9 @@ const lastMessage = messages.length > 0 ? messages[messages.length - 1] : null;
   useEffect(() => {
     if ((!voice.ttsEnabled && !voice.isCallActive) || messages.length === 0) return;
     const last = messages[messages.length - 1];
-    if (last.role === "assistant" && last.content) {
+    // A reply that was cut off (Stop, an error, leaving the conversation) is never read on to
+    // its end: the rest of it would play after the user moved on.
+    if (last.role === "assistant" && last.content && !last.interrupted) {
       voice.feedAssistantStream(last.content, !isStreaming, last.id);
     }
   }, [
@@ -274,6 +288,24 @@ const lastMessage = messages.length > 0 ? messages[messages.length - 1] : null;
     voice.isCallActive,
     voice.feedAssistantStream,
   ]);
+
+  // The quick bar can open a conversation here. The reply in flight is stopped by useLocalAi;
+  // its speech is silenced at the same moment, so it does not carry on into the new one.
+  const abandonSpeechTurn = voice.abandonTurn;
+  useEffect(() => {
+    let disposed = false;
+    let unlisten: (() => void) | null = null;
+    listen<string>("open-thread-in-main", () => {
+      if (!disposed) abandonSpeechTurn();
+    }).then((fn) => {
+      if (disposed) fn();
+      else unlisten = fn;
+    });
+    return () => {
+      disposed = true;
+      if (unlisten) unlisten();
+    };
+  }, [abandonSpeechTurn]);
 
   const isHome = messages.length === 0;
   const activeModeObj =
@@ -576,17 +608,55 @@ const lastMessage = messages.length > 0 ? messages[messages.length - 1] : null;
     }
   }
 
-function handleSubmit() {
+  // Every action below comes straight from the user and means "stop talking now". abandonTurn is
+  // called without an id: with one, it leaves audio playing whenever that id is not the reply the
+  // current speech turn belongs to (another conversation's reply, or a message read aloud on its
+  // own). Without one it unbinds the reply being read, marks it never to be read again, and
+  // always stops the audio.
+
+  /**
+   * Sends a prompt the user typed or picked. The previous reply stops being read aloud (it would
+   * otherwise sound like the answer to the new question), and speech is bound to the new reply.
+   */
+  function sendTypedPrompt(promptText: string, images: string[] | undefined, voiceMode: boolean) {
+    if (isStreaming) return;
+    voice.abandonTurn();
+    const assistantId = crypto.randomUUID();
+    voice.prepareTurnForSpeech(assistantId);
+    onSend(promptText, undefined, images, voiceMode, { assistantId });
+  }
+
+  /** Stop button: ends the reply and never reads the rest of it aloud afterwards. */
+  function stopReply() {
+    voice.abandonTurn();
+    onStop();
+  }
+
+  // Leaving a conversation silences it, so the old reply is not heard over the next one.
+  function startNewChat() {
+    voice.abandonTurn();
+    onNewChat();
+  }
+
+  function openThread(threadId: string) {
+    if (threadId !== activeThreadId) voice.abandonTurn();
+    onSelectThread(threadId);
+  }
+
+  function deleteThread(threadId: string) {
+    if (threadId === activeThreadId) voice.abandonTurn();
+    onDeleteThread(threadId);
+  }
+
+  function handleSubmit() {
     const trimmed = input.trim();
     if ((!trimmed && pendingImages.length === 0) || isStreaming || isPreparingAttachments) return;
 
     const imagesToSend = pendingImages.map((img) => img.dataUrl);
     const promptText = trimmed || "Analyze the attached image(s).";
 
-    voice.resetSpeechTurn();
-    onSend(
+    sendTypedPrompt(
       promptText,
-      undefined,
       imagesToSend.length > 0 ? imagesToSend : undefined,
       voice.ttsEnabled
     );
@@ -749,7 +819,7 @@ function handleSubmit() {
         activeToolLabel={activeToolLabel}
         onSendNow={() => void voice.commitUtteranceNow()}
         onQuietSpeech={() => {
-          void voice.stopSpeaking();
+          voice.abandonTurn();
           if (isStreaming) onStop();
         }}
         onToggleMute={() => void voice.toggleMute()}
@@ -931,7 +1001,10 @@ function handleSubmit() {
             className={`circle-soft-btn ${voice.ttsEnabled ? "voice-tts-active" : ""}`}
             onClick={() => {
               if (voice.isSpeaking) {
-                void voice.stopSpeaking();
+                // While the reply is still being written, a plain stop would pick up again at
+                // its next sentence; abandoning the turn keeps the rest of it silent.
+                if (isStreaming) voice.abandonTurn();
+                else void voice.stopSpeaking();
               } else {
                 voice.toggleTts();
               }
@@ -1031,7 +1104,7 @@ function handleSubmit() {
             <button
               type="button"
               className="circle-send-btn"
-              onClick={onStop}
+              onClick={stopReply}
               title="Stop generating"
             >
               <span className="stop-square" />
@@ -1083,10 +1156,10 @@ function handleSubmit() {
           setDraftName(userName);
           setProfileModalOpen(true);
         }}
-        onNewChat={onNewChat}
-        onSelectThread={onSelectThread}
+        onNewChat={startNewChat}
+        onSelectThread={openThread}
         onRenameThread={onRenameThread}
-        onDeleteThread={onDeleteThread}
+        onDeleteThread={deleteThread}
         onOpenAttachment={(attachment) => void openArchivedAttachment(attachment)}
       />
 
@@ -1210,7 +1283,7 @@ function handleSubmit() {
           <button
             type="button"
             className="brand-button"
-            onClick={onNewChat}
+            onClick={startNewChat}
             title="Start a new chat"
           >
             <span className="craft-logo-box" aria-hidden="true">
@@ -1319,7 +1392,7 @@ function handleSubmit() {
                     type="button"
                     className="dashed-query-pill"
                     disabled={isPreparingAttachments}
-                    onClick={() => onSend(q)}
+                    onClick={() => sendTypedPrompt(q, undefined, false)}
                   >
                     <span>{q}</span>
                     <span className="pill-chevron">›</span>
@@ -1410,6 +1483,10 @@ function handleSubmit() {
                         ) : null}
                       </div>
 
+                      {m.role === "assistant" && m.interrupted && !isStreamingHere && (
+                        <div className="reply-stopped-note">Stopped</div>
+                      )}
+
                       {m.role === "assistant" && m.content && !isStreamingHere && (
                         <div className="msg-footer-bar">
                           <button
@@ -1446,7 +1523,7 @@ function handleSubmit() {
                                 type="button"
                                 className="dashed-query-pill"
                                 disabled={isPreparingAttachments}
-                                onClick={() => onSend(item.prompt)}
+                                onClick={() => sendTypedPrompt(item.prompt, undefined, false)}
                               >
                                 <span>{item.label}</span>
                                 <span className="pill-chevron">›</span>

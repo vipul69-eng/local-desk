@@ -21,9 +21,9 @@ function megabytes(bytes: number): number {
 }
 
 /**
- * Shown when the user starts voice chat and the local speech recognition (Whisper) is not
- * set up yet: either its model still has to be downloaded once, or this build of the app was
- * made without the speech engine.
+ * Voice chat's one-time setup for local speech recognition (Whisper): download progress the
+ * first time voice is used, a retry if that download failed, or a note on platforms where it
+ * is not available.
  */
 export function SpeechSetupBanner({
   need,
@@ -77,11 +77,8 @@ export function SpeechSetupBanner({
         style={style}
       >
         <div className="quickbar-permission-copy">
-          <strong>Speech recognition is not installed</strong>
-          <span>
-            This copy of Local Desk was built without the Whisper speech engine. See “Speech
-            recognition” in the README to add it.
-          </span>
+          <strong>Local speech recognition is not available here</strong>
+          <span>Voice chat with Whisper runs on macOS in this version of Local Desk.</span>
         </div>
         <div className="quickbar-permission-actions">
           <button type="button" className={secondaryButtonClassName} onClick={onDismiss}>
@@ -100,16 +97,16 @@ export function SpeechSetupBanner({
       style={style}
     >
       <div className="quickbar-permission-copy">
-        <strong>One download before voice chat</strong>
+        <strong>The speech model could not be downloaded</strong>
         <span>
-          Local Desk understands speech with Whisper, running on this computer
-          {modelBytes > 0 ? ` (${megabytes(modelBytes)} MB, downloaded once)` : ""}. Your audio
-          is not sent anywhere.
+          Voice chat needs it once
+          {modelBytes > 0 ? ` (${megabytes(modelBytes)} MB)` : ""}. Speech is understood on this
+          computer; your audio is not sent anywhere.
         </span>
       </div>
       <div className="quickbar-permission-actions">
         <button type="button" className="quickbar-perm-primary" onClick={onDownload}>
-          Download
+          Try again
         </button>
         <button type="button" className={secondaryButtonClassName} onClick={onDismiss}>
           Not now

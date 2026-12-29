@@ -1,38 +1,37 @@
 //! Local speech-to-text with Whisper.
 //!
 //! The microphone layer (`voice.rs` + `native/macos_voice.m`) cuts what it hears into utterances
-//! and hands the audio to this module, which transcribes it with whisper.cpp's `whisper-server`
-//! running as a child process on this machine. Audio is never sent anywhere else.
+//! and hands the audio to this module, which transcribes it with whisper.cpp. whisper.cpp is
+//! compiled into the app itself (through the `whisper-rs` crate), so there is no separate
+//! program to install and nothing listens on the network. Audio never leaves the process.
 //!
-//! Two things have to be on disk before this works:
-//!   * the engine binary (`whisper-server`), shipped next to the app like `llama-server`;
-//!   * a Whisper model file, downloaded once and checked against a pinned SHA-256.
+//! The only thing fetched at run time is the model file: downloaded once, the first time voice
+//! is used, from a pinned URL, and used only after its SHA-256 matches the value below.
 //!
-//! If either is missing the caller gets an error that says which one. There is deliberately no
-//! silent fallback to the operating system's recognizer.
+//! The engine is built for macOS only; other platforms keep using the WebView's recognizer.
 
 use futures_util::StreamExt;
 use serde::Serialize;
-use sha2::{Digest, Sha256};
-use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Mutex as StdMutex, OnceLock};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 use tauri::{AppHandle, Emitter, Manager};
 use tokio::io::AsyncWriteExt;
-use tokio::sync::Mutex as AsyncMutex;
 
-const PREFERRED_PORT: u16 = 38090;
-const STARTUP_TIMEOUT_SECS: u64 = 45;
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 const PARTIAL_TIMEOUT_SECS: u64 = 15;
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 const FINAL_TIMEOUT_SECS: u64 = 45;
 const DOWNLOAD_STALL_SECS: u64 = 30;
-const SAMPLE_RATE: u32 = 16_000;
-/// whisper.cpp refuses input shorter than one second, so short commands ("stop") are padded.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+const SAMPLE_RATE: usize = 16_000;
+/// whisper.cpp ignores input shorter than one second, so short commands ("stop") are padded.
 const MIN_SAMPLES: usize = 17_600;
 
-pub const ENGINE_MISSING: &str = "Speech recognition engine is not installed. Add the whisper-server program to the app (see \"Speech recognition\" in the README), then try again.";
+#[cfg_attr(target_os = "macos", allow(dead_code))]
+pub const ENGINE_MISSING: &str =
+    "Local speech recognition is available on macOS only in this version of Local Desk.";
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub const MODEL_MISSING: &str = "The speech recognition model has not been downloaded yet.";
 
 /// A Whisper model in whisper.cpp's format. The URL is pinned to one revision of the model
@@ -108,139 +107,7 @@ pub async fn model_ready(app: &AppHandle, model: &WhisperModel) -> bool {
     crate::is_file_verified(&dir, &as_model_file(model)).await
 }
 
-// ---------------- ENGINE BINARY ----------------
-
-fn target_triple() -> String {
-    let arch = std::env::consts::ARCH;
-    match std::env::consts::OS {
-        "macos" => format!("{arch}-apple-darwin"),
-        "windows" => format!("{arch}-pc-windows-msvc"),
-        _ => format!("{arch}-unknown-linux-gnu"),
-    }
-}
-
-/// Looks for `whisper-server` only in places the app itself controls: beside the app's own
-/// executable (where a packaged build puts bundled programs) and, in development builds, in
-/// `src-tauri/binaries/`. It never searches PATH or other install locations, so the app cannot
-/// be made to run some other program that happens to carry the same name.
-pub fn find_engine_binary() -> Option<PathBuf> {
-    let suffix = std::env::consts::EXE_SUFFIX;
-    let triple = target_triple();
-    let mut candidates: Vec<PathBuf> = Vec::new();
-
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(dir) = exe.parent() {
-            candidates.push(dir.join(format!("whisper-server{suffix}")));
-            candidates.push(dir.join(format!("whisper-server-{triple}{suffix}")));
-        }
-    }
-
-    if cfg!(debug_assertions) {
-        candidates.push(
-            Path::new(env!("CARGO_MANIFEST_DIR"))
-                .join("binaries")
-                .join(format!("whisper-server-{triple}{suffix}")),
-        );
-    }
-
-    candidates.into_iter().find(|p| p.is_file())
-}
-
-// ---------------- ENGINE PROCESS ----------------
-
-struct Engine {
-    child: Child,
-    port: u16,
-    prefix: String,
-    model_file: &'static str,
-}
-
-/// Where the running engine listens. `prefix` is a random path segment chosen at launch; see
-/// `ensure_engine` for why.
-#[derive(Clone)]
-pub struct EngineAddr {
-    port: u16,
-    prefix: String,
-}
-
-fn engine_slot() -> &'static StdMutex<Option<Engine>> {
-    static SLOT: OnceLock<StdMutex<Option<Engine>>> = OnceLock::new();
-    SLOT.get_or_init(|| StdMutex::new(None))
-}
-
-/// Address of the engine if it is alive and has `model_file` loaded.
-fn running_addr(model_file: &str) -> Option<EngineAddr> {
-    let mut slot = engine_slot().lock().ok()?;
-    let engine = slot.as_mut()?;
-    match engine.child.try_wait() {
-        Ok(None) if engine.model_file == model_file => Some(EngineAddr {
-            port: engine.port,
-            prefix: engine.prefix.clone(),
-        }),
-        _ => None,
-    }
-}
-
-/// `Some(description)` if the engine process has ended.
-fn exit_status_if_dead() -> Option<String> {
-    let mut slot = engine_slot().lock().ok()?;
-    let engine = slot.as_mut()?;
-    match engine.child.try_wait() {
-        Ok(Some(status)) => Some(status.to_string()),
-        Ok(None) => None,
-        Err(e) => Some(e.to_string()),
-    }
-}
-
-fn store_engine(engine: Engine) {
-    match engine_slot().lock() {
-        Ok(mut slot) => {
-            *slot = Some(engine);
-        }
-        Err(_) => {
-            let mut orphan = engine;
-            let _ = orphan.child.kill();
-            let _ = orphan.child.wait();
-        }
-    }
-}
-
-/// Stops the engine and frees the model's memory. Safe to call when it is not running.
-pub fn stop_engine() {
-    let taken = engine_slot().lock().ok().and_then(|mut slot| slot.take());
-    if let Some(mut engine) = taken {
-        let _ = engine.child.kill();
-        let _ = engine.child.wait();
-    }
-}
-
-/// 32 hex characters that another program on this machine cannot guess.
-fn random_token() -> String {
-    let mut seed: Vec<u8> = Vec::with_capacity(64);
-
-    #[cfg(unix)]
-    {
-        use std::io::Read;
-        if let Ok(mut source) = std::fs::File::open("/dev/urandom") {
-            let mut buf = [0u8; 32];
-            if source.read_exact(&mut buf).is_ok() {
-                seed.extend_from_slice(&buf);
-            }
-        }
-    }
-
-    // Also mixed in so the value still varies if the system source could not be read.
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    seed.extend_from_slice(&nanos.to_le_bytes());
-    seed.extend_from_slice(&std::process::id().to_le_bytes());
-
-    let hex = format!("{:x}", Sha256::digest(&seed));
-    hex.chars().take(32).collect()
-}
-
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 fn worker_threads() -> usize {
     let cores = std::thread::available_parallelism()
         .map(|n| n.get())
@@ -248,259 +115,223 @@ fn worker_threads() -> usize {
     (cores / 2).clamp(2, 6)
 }
 
-fn spawn_engine(
-    binary: &Path,
-    model_path: &Path,
-    port: u16,
-    prefix: &str,
-    code: &str,
-) -> Result<Child, String> {
-    let mut command = Command::new(binary);
-    command
-        .arg("-m")
-        .arg(model_path)
-        .arg("--host")
-        .arg("127.0.0.1")
-        .arg("--port")
-        .arg(port.to_string())
-        .arg("--request-path")
-        .arg(prefix)
-        .arg("-t")
-        .arg(worker_threads().to_string())
-        .arg("-l")
-        .arg(code)
-        .arg("-nt")
-        .arg("-sns")
-        .stdin(Stdio::null())
-        // The engine prints what it transcribed on standard output; never keep that.
-        .stdout(Stdio::null())
-        .stderr(if cfg!(debug_assertions) {
-            Stdio::inherit()
-        } else {
-            Stdio::null()
-        });
-
-    command
-        .spawn()
-        .map_err(|e| format!("Could not start the speech recognition engine: {e}"))
-}
-
-/// Makes sure the engine is running with the model for `language`, starting it if needed, and
-/// returns where to reach it.
-pub async fn ensure_engine(app: &AppHandle, language: &str) -> Result<EngineAddr, String> {
-    let code = language_code(language);
-    let model = model_for(code);
-
-    static START_LOCK: OnceLock<AsyncMutex<()>> = OnceLock::new();
-    let _starting = START_LOCK
-        .get_or_init(|| AsyncMutex::new(()))
-        .lock()
-        .await;
-
-    if let Some(addr) = running_addr(model.file_name) {
-        return Ok(addr);
-    }
-    // Not running, ended on its own, or loaded with the other language's model.
-    stop_engine();
-
-    let binary = find_engine_binary().ok_or_else(|| ENGINE_MISSING.to_string())?;
-    if !model_ready(app, model).await {
-        return Err(MODEL_MISSING.to_string());
-    }
-    let model_path = model_dir(app)?.join(model.file_name);
-    let port = crate::pick_available_port(PREFERRED_PORT)?;
-
-    // whisper-server answers any caller, allows any web origin, and has a route that loads a
-    // model from an arbitrary path. It only listens on this machine, but a web page open in the
-    // user's browser can still reach 127.0.0.1. Putting every route behind a random path chosen
-    // at each launch means such a page cannot find them.
-    let prefix = format!("/ld-{}", random_token());
-
-    let child = spawn_engine(&binary, &model_path, port, &prefix, code)?;
-    store_engine(Engine {
-        child,
-        port,
-        prefix: prefix.clone(),
-        model_file: model.file_name,
-    });
-
-    let http = app.state::<crate::AppState>().http.clone();
-    let health_url = format!("http://127.0.0.1:{port}{prefix}/health");
-    let deadline = Instant::now() + Duration::from_secs(STARTUP_TIMEOUT_SECS);
-
-    loop {
-        if let Some(status) = exit_status_if_dead() {
-            stop_engine();
-            return Err(format!(
-                "The speech recognition engine stopped while starting ({status}). It may be the wrong build for this computer or too old; see \"Speech recognition\" in the README."
-            ));
-        }
-
-        // 503 means "still loading the model". Any other answer means the server is up
-        // (older engine versions have no health route and answer 404).
-        let probe = http
-            .get(&health_url)
-            .timeout(Duration::from_secs(2))
-            .send()
-            .await;
-        if let Ok(resp) = probe {
-            if resp.status() != reqwest::StatusCode::SERVICE_UNAVAILABLE {
-                break;
-            }
-        }
-
-        if Instant::now() >= deadline {
-            stop_engine();
-            return Err("The speech recognition engine did not become ready in time.".to_string());
-        }
-        tokio::time::sleep(Duration::from_millis(150)).await;
-    }
-
-    Ok(EngineAddr { port, prefix })
-}
-
-// ---------------- TRANSCRIPTION ----------------
-
-/// 16 kHz, 16-bit, mono WAV. Quiet recordings are raised towards full scale first (by at most
-/// 6x): Whisper is noticeably less accurate on very quiet speech.
-fn encode_wav(samples: &[f32]) -> Vec<u8> {
+/// Quiet recordings are raised towards full scale (by at most 6x), because Whisper is noticeably
+/// less accurate on very quiet speech; anything under a second is padded with silence.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn prepare_audio(samples: &[f32]) -> Vec<f32> {
     let peak = samples.iter().fold(0.0f32, |acc, s| acc.max(s.abs()));
     let gain = if peak > 0.001 && peak < 0.5 {
         (0.9 / peak).min(6.0)
     } else {
         1.0
     };
-
-    let total = samples.len().max(MIN_SAMPLES);
-    let data_len = (total * 2) as u32;
-    let mut out: Vec<u8> = Vec::with_capacity(44 + total * 2);
-
-    out.extend_from_slice(b"RIFF");
-    out.extend_from_slice(&(36 + data_len).to_le_bytes());
-    out.extend_from_slice(b"WAVE");
-    out.extend_from_slice(b"fmt ");
-    out.extend_from_slice(&16u32.to_le_bytes()); // size of the format block
-    out.extend_from_slice(&1u16.to_le_bytes()); // PCM
-    out.extend_from_slice(&1u16.to_le_bytes()); // one channel
-    out.extend_from_slice(&SAMPLE_RATE.to_le_bytes());
-    out.extend_from_slice(&(SAMPLE_RATE * 2).to_le_bytes()); // bytes per second
-    out.extend_from_slice(&2u16.to_le_bytes()); // bytes per sample frame
-    out.extend_from_slice(&16u16.to_le_bytes()); // bits per sample
-    out.extend_from_slice(b"data");
-    out.extend_from_slice(&data_len.to_le_bytes());
-
-    for sample in samples {
-        let scaled = (sample * gain).clamp(-1.0, 1.0) * 32767.0;
-        out.extend_from_slice(&(scaled as i16).to_le_bytes());
-    }
-    for _ in samples.len()..total {
-        out.extend_from_slice(&0i16.to_le_bytes());
+    let mut out: Vec<f32> = samples
+        .iter()
+        .map(|s| (s * gain).clamp(-1.0, 1.0))
+        .collect();
+    if out.len() < MIN_SAMPLES {
+        out.resize(MIN_SAMPLES, 0.0);
     }
     out
 }
 
-fn push_form_field(body: &mut Vec<u8>, boundary: &str, name: &str, value: &str) {
-    body.extend_from_slice(
-        format!(
-            "--{boundary}\r\nContent-Disposition: form-data; name=\"{name}\"\r\n\r\n{value}\r\n"
-        )
-        .as_bytes(),
-    );
-}
+// ---------------- ENGINE (in-process whisper.cpp) ----------------
 
-fn next_boundary() -> String {
-    static COUNTER: AtomicU64 = AtomicU64::new(0);
-    let n = COUNTER.fetch_add(1, Ordering::Relaxed);
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    format!("----LocalDeskSpeech{nanos:x}x{n:x}")
-}
-
-/// Transcribes 16 kHz mono audio. `partial` is the quick pass used for the live transcript
-/// while the user is still talking; the final pass spends more effort on accuracy.
-///
-/// Errors never include what was said.
-pub async fn transcribe(
-    app: &AppHandle,
-    addr: &EngineAddr,
-    samples: &[f32],
-    code: &str,
-    partial: bool,
-) -> Result<String, String> {
-    let wav = encode_wav(samples);
-    let boundary = next_boundary();
-
-    let mut body: Vec<u8> = Vec::with_capacity(wav.len() + 1024);
-    body.extend_from_slice(
-        format!(
-            "--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"speech.wav\"\r\nContent-Type: audio/wav\r\n\r\n"
-        )
-        .as_bytes(),
-    );
-    body.extend_from_slice(&wav);
-    body.extend_from_slice(b"\r\n");
-    push_form_field(&mut body, &boundary, "response_format", "json");
-    push_form_field(&mut body, &boundary, "language", code);
-    push_form_field(&mut body, &boundary, "temperature", "0.0");
-    // On the final pass, let Whisper retry a doubtful segment at a higher temperature.
-    push_form_field(
-        &mut body,
-        &boundary,
-        "temperature_inc",
-        if partial { "0.0" } else { "0.2" },
-    );
-    if partial {
-        // Whisper always analyses a 30-second window. For the live transcript, only look at
-        // roughly as much as was actually recorded, which is several times faster.
-        let seconds = samples.len().max(MIN_SAMPLES) as f64 / SAMPLE_RATE as f64;
-        let audio_ctx = ((seconds * 50.0).ceil() as u32 + 96).min(1500);
-        push_form_field(&mut body, &boundary, "audio_ctx", &audio_ctx.to_string());
-    }
-    body.extend_from_slice(format!("--{boundary}--\r\n").as_bytes());
-
-    let http = app.state::<crate::AppState>().http.clone();
-    let url = format!("http://127.0.0.1:{}{}/inference", addr.port, addr.prefix);
-    let timeout_secs = if partial {
-        PARTIAL_TIMEOUT_SECS
-    } else {
-        FINAL_TIMEOUT_SECS
+#[cfg(target_os = "macos")]
+mod engine {
+    use super::{
+        language_code, model_dir, model_for, model_ready, prepare_audio, worker_threads,
+        FINAL_TIMEOUT_SECS, MODEL_MISSING, PARTIAL_TIMEOUT_SECS, SAMPLE_RATE,
     };
+    use std::os::raw::c_int;
+    use std::sync::{Arc, Mutex as StdMutex, OnceLock};
+    use std::time::{Duration, Instant};
+    use tauri::AppHandle;
+    use tokio::sync::Mutex as AsyncMutex;
+    use whisper_rs::{FullParams, SamplingStrategy, WhisperContext, WhisperContextParameters};
 
-    let resp = http
-        .post(&url)
-        .header(
-            reqwest::header::CONTENT_TYPE,
-            format!("multipart/form-data; boundary={boundary}"),
-        )
-        .body(body)
-        .timeout(Duration::from_secs(timeout_secs))
-        .send()
-        .await
-        .map_err(|e| format!("The speech recognition engine did not answer: {e}"))?;
-
-    let status = resp.status();
-    let raw = resp
-        .text()
-        .await
-        .map_err(|e| format!("The speech recognition engine answer was cut off: {e}"))?;
-    if !status.is_success() {
-        return Err(format!("Speech recognition engine error (HTTP {status})."));
+    struct Loaded {
+        ctx: Arc<WhisperContext>,
+        model_file: &'static str,
     }
 
-    let value: serde_json::Value = serde_json::from_str(&raw)
-        .map_err(|_| "The speech recognition engine sent an unreadable answer.".to_string())?;
-    if value.get("error").is_some() {
-        return Err("The speech recognition engine could not process the audio.".to_string());
+    /// A loaded model, ready to transcribe.
+    #[derive(Clone)]
+    pub struct Engine {
+        ctx: Arc<WhisperContext>,
     }
-    Ok(value
-        .get("text")
-        .and_then(|v| v.as_str())
-        .unwrap_or("")
-        .trim()
-        .to_string())
+
+    fn slot() -> &'static StdMutex<Option<Loaded>> {
+        static SLOT: OnceLock<StdMutex<Option<Loaded>>> = OnceLock::new();
+        SLOT.get_or_init(|| StdMutex::new(None))
+    }
+
+    fn loaded(model_file: &str) -> Option<Engine> {
+        let guard = slot().lock().ok()?;
+        let current = guard.as_ref()?;
+        (current.model_file == model_file).then(|| Engine {
+            ctx: current.ctx.clone(),
+        })
+    }
+
+    /// Unloads the model and frees its memory. A transcription already running keeps its own
+    /// reference and finishes first. Safe to call when nothing is loaded.
+    pub fn stop_engine() {
+        let taken = slot().lock().ok().and_then(|mut s| s.take());
+        drop(taken);
+    }
+
+    fn load_context(path: &std::path::Path) -> Result<WhisperContext, String> {
+        let mut gpu = WhisperContextParameters::default();
+        gpu.use_gpu(true);
+        match WhisperContext::new_with_params(path, gpu) {
+            Ok(ctx) => Ok(ctx),
+            Err(gpu_err) => {
+                // Older Macs, or a GPU that cannot be used right now: the processor still works.
+                let mut cpu = WhisperContextParameters::default();
+                cpu.use_gpu(false);
+                WhisperContext::new_with_params(path, cpu).map_err(|cpu_err| {
+                    format!(
+                        "Could not load the speech recognition model (GPU: {gpu_err:?}; CPU: {cpu_err:?})."
+                    )
+                })
+            }
+        }
+    }
+
+    /// Makes sure the model for `language` is loaded, loading it if needed.
+    pub async fn ensure_engine(app: &AppHandle, language: &str) -> Result<Engine, String> {
+        let model = model_for(language_code(language));
+
+        static START_LOCK: OnceLock<AsyncMutex<()>> = OnceLock::new();
+        let _starting = START_LOCK
+            .get_or_init(|| AsyncMutex::new(()))
+            .lock()
+            .await;
+
+        if let Some(engine) = loaded(model.file_name) {
+            return Ok(engine);
+        }
+        if !model_ready(app, model).await {
+            return Err(MODEL_MISSING.to_string());
+        }
+        let path = model_dir(app)?.join(model.file_name);
+        let ctx = tokio::task::spawn_blocking(move || load_context(&path))
+            .await
+            .map_err(|e| format!("Speech model loader failed: {e}"))??;
+
+        let ctx = Arc::new(ctx);
+        if let Ok(mut guard) = slot().lock() {
+            // Replaces (and frees) a model loaded for another language.
+            *guard = Some(Loaded {
+                ctx: ctx.clone(),
+                model_file: model.file_name,
+            });
+        }
+        Ok(Engine { ctx })
+    }
+
+    /// Transcribes 16 kHz mono audio. `partial` is the quick pass used for the live transcript
+    /// while the user is still talking; the final pass spends more effort on accuracy.
+    ///
+    /// Errors never include what was said.
+    pub async fn transcribe(
+        engine: &Engine,
+        samples: &[f32],
+        code: &str,
+        partial: bool,
+    ) -> Result<String, String> {
+        let ctx = engine.ctx.clone();
+        let audio = prepare_audio(samples);
+        let code = code.to_string();
+        let limit = Duration::from_secs(if partial {
+            PARTIAL_TIMEOUT_SECS
+        } else {
+            FINAL_TIMEOUT_SECS
+        });
+
+        tokio::task::spawn_blocking(move || -> Result<String, String> {
+            let mut state = ctx
+                .create_state()
+                .map_err(|e| format!("Speech recognition could not start ({e:?})."))?;
+
+            let mut params = FullParams::new(SamplingStrategy::Greedy { best_of: 1 });
+            params.set_n_threads(worker_threads() as c_int);
+            params.set_language(Some(code.as_str()));
+            params.set_translate(false);
+            params.set_no_context(true);
+            params.set_no_timestamps(true);
+            params.set_single_segment(partial);
+            params.set_print_special(false);
+            params.set_print_progress(false);
+            params.set_print_realtime(false);
+            params.set_print_timestamps(false);
+            params.set_suppress_blank(true);
+            params.set_suppress_nst(true);
+            params.set_temperature(0.0);
+            // On the final pass, let Whisper retry a doubtful segment at a higher temperature.
+            params.set_temperature_inc(if partial { 0.0 } else { 0.2 });
+            if partial {
+                // Whisper always analyses a 30-second window. For the live transcript, only look
+                // at roughly as much as was recorded, which is several times faster.
+                let seconds = audio.len() as f64 / SAMPLE_RATE as f64;
+                let audio_ctx = ((seconds * 50.0).ceil() as c_int + 96).min(1500);
+                params.set_audio_ctx(audio_ctx);
+            }
+            // Give up on a pass that takes far too long instead of holding the queue.
+            let deadline = Instant::now() + limit;
+            let give_up: Box<dyn FnMut() -> bool> = Box::new(move || Instant::now() > deadline);
+            params.set_abort_callback_safe::<Box<dyn FnMut() -> bool>, Box<dyn FnMut() -> bool>>(
+                give_up,
+            );
+
+            state
+                .full(params, &audio)
+                .map_err(|e| format!("Speech recognition failed ({e:?})."))?;
+
+            let mut text = String::new();
+            for i in 0..state.full_n_segments() {
+                if let Some(segment) = state.get_segment(i) {
+                    if let Ok(piece) = segment.to_str_lossy() {
+                        text.push_str(&piece);
+                    }
+                }
+            }
+            Ok(text.trim().to_string())
+        })
+        .await
+        .map_err(|e| format!("Speech recognition worker failed: {e}"))?
+    }
 }
+
+#[cfg(not(target_os = "macos"))]
+mod engine {
+    use super::ENGINE_MISSING;
+    use tauri::AppHandle;
+
+    #[derive(Clone)]
+    pub struct Engine;
+
+    pub fn stop_engine() {}
+
+    #[allow(dead_code)]
+    pub async fn ensure_engine(_app: &AppHandle, _language: &str) -> Result<Engine, String> {
+        Err(ENGINE_MISSING.to_string())
+    }
+
+    #[allow(dead_code)]
+    pub async fn transcribe(
+        _engine: &Engine,
+        _samples: &[f32],
+        _code: &str,
+        _partial: bool,
+    ) -> Result<String, String> {
+        Err(ENGINE_MISSING.to_string())
+    }
+}
+
+#[allow(unused_imports)]
+pub use engine::{ensure_engine, stop_engine, transcribe, Engine};
 
 // ---------------- SETUP STATUS & MODEL DOWNLOAD ----------------
 
@@ -514,7 +345,7 @@ pub struct SetupStatus {
 pub async fn setup_status(app: &AppHandle, language: &str) -> SetupStatus {
     let model = model_for(language_code(language));
     SetupStatus {
-        engine_available: find_engine_binary().is_some(),
+        engine_available: cfg!(target_os = "macos"),
         model_ready: model_ready(app, model).await,
         model_name: model.file_name.to_string(),
         model_bytes: model.bytes,

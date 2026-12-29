@@ -58,6 +58,11 @@ impl Drop for HiddenWindowGuard {
 
 // ---------------- 1. SYSTEM PROMPT ----------------
 
+/// Always in the prompt, in every mode and window. The history carries earlier turns, some of
+/// them unanswered or cut off; a small model otherwise tends to answer those again instead of
+/// the newest message.
+const CONVERSATION_RULE: &str = "Reply to the user's last message. Earlier messages are context: use them to understand what the last message refers to (for example 'yes', 'that one', 'the second one'). Do not answer an earlier question again unless the last message asks for it. An assistant message that is only '…' or ends with ' …' was cut off or never given; do not finish or repeat it. A line that starts with '(App note' was written by the app, not by the user.";
+
 pub fn build_system_prompt(
     allow_online: bool,
     attached_docs: &[crate::rag::IndexedDocument],
@@ -103,9 +108,9 @@ Current local clock: {today_human} ({today_iso}), {time_now}.\n\
 {lang_rule}\n\
 {user_line}\n\
 Operating principles:\n\
-- Maintain multi-turn continuity across the conversation.\n\
+- {CONVERSATION_RULE}\n\
 - Anchor temporal reasoning to {today_iso}: dates earlier than {today_iso} are in the past; dates after {today_iso} are in the future.\n\
-- Decide autonomously when tools help: use `index_local_document` if the user provides a file path on their computer/Desktop; use `search_documents`, `read_document_pages`, `read_document_chunks`, or `inspect_pdf_page_visually` to inspect indexed documents, tables, charts, or diagrams in depth; use `evaluate_math` for exact arithmetic and scaling; `manage_records` for persistent lists/notes; and `set_timer` for countdowns.\n\
+- Decide autonomously when tools help: use `index_local_document` only when the user wants you to read or summarise what a document on their computer says and gives its path (never to open, show or click a file on screen); use `search_documents`, `read_document_pages`, `read_document_chunks`, or `inspect_pdf_page_visually` to inspect indexed documents, tables, charts, or diagrams in depth; use `evaluate_math` for exact arithmetic and scaling; `manage_records` for Local Desk's own saved lists and notes (not the macOS Notes app or any app on screen); and `set_timer` for countdowns.\n\
 - When answering from attached local documents, cite the document name and page number (e.g., `[report.pdf, p. 4]`).\n\
 - Present responses in clean Markdown without exposing raw JSON tool payloads.\n\
 {online_guidance}"
@@ -184,7 +189,7 @@ pub fn tool_definitions(allow_online: bool, has_indexed_docs: bool) -> Vec<Value
             "type": "function",
             "function": {
                 "name": "manage_records",
-                "description": "Create, list, update, or delete persistent user items stored locally on disk (such as tasks, shopping lists, notes, reminders, or bookmarks).",
+                "description": "Create, list, update, or delete items in Local Desk's own saved lists (tasks, shopping lists, notes, reminders, bookmarks kept by this assistant). This is not the macOS Notes or Reminders app and not any app on the user's screen; never use it to open, show or click something on screen.",
                 "parameters": {
                     "type": "object",
                     "properties": {
@@ -247,7 +252,7 @@ pub fn tool_definitions(allow_online: bool, has_indexed_docs: bool) -> Vec<Value
             "type": "function",
             "function": {
                 "name": "index_local_document",
-                "description": "Parse, OCR (for scanned pages/images), chunk, and create local vector embeddings for a document or image on the user's computer (supports PDF, DOCX, PNG/JPG/WEBP/HEIC/TIFF/BMP, TXT, MD, CSV, JSON, HTML, and source code). Accepts paths like '~/Desktop/report.pdf'.",
+                "description": "Read a document or image on the user's computer into this chat so you can answer questions about its content (parses, OCRs and indexes PDF, DOCX, PNG/JPG/WEBP/HEIC/TIFF/BMP, TXT, MD, CSV, JSON, HTML, and source code). Use it only when the user asks you to read, summarise or answer questions about what a file says. Never use it to open, show, select or click a file on the screen. Accepts paths like '~/Desktop/report.pdf'.",
                 "parameters": {
                     "type": "object",
                     "properties": {

@@ -290,6 +290,15 @@ export interface SpeechModelProgress {
  * `screen_highlight` tools. Sent by the backend so the quick bar can outline the control and
  * remember it for a follow-up such as "click it".
  */
+/**
+ * The assistant did something on screen that has no control to outline: typed, pressed a key,
+ * scrolled or opened an app. "confirm" means it stopped to ask the user before pressing a key.
+ */
+export interface ScreenAgentStep {
+  requestId: string;
+  kind: "typed" | "key" | "scrolled" | "opened" | "confirm";
+}
+
 export interface ScreenAgentAction {
   requestId: string;
   /**

@@ -91,13 +91,13 @@ pub fn stop_voice_for_window_sync(window_label: &str) {
         platform_cancel_listening();
     }
     if stop_tts {
-        platform_stop_speaking();
+        platform_stop_speaking(false);
     }
 }
 
 pub fn stop_all_voice_sync() {
     platform_cancel_listening();
-    platform_stop_speaking();
+    platform_stop_speaking(false);
 }
 
 /// Strips Markdown syntax, citations, URLs, and fenced code blocks so spoken TTS reads cleanly.
@@ -289,8 +289,9 @@ pub async fn speak_text(
 }
 
 #[tauri::command]
-pub async fn stop_speaking() -> Result<(), String> {
-    tokio::task::spawn_blocking(platform_stop_speaking)
+pub async fn stop_speaking(for_barge_in: Option<bool>) -> Result<(), String> {
+    let barge_in = for_barge_in.unwrap_or(false);
+    tokio::task::spawn_blocking(move || platform_stop_speaking(barge_in))
         .await
         .map_err(|e| format!("Failed stopping speech synthesis: {e}"))
 }
@@ -335,7 +336,7 @@ mod macos_impl {
             interrupt: bool,
             rate_multiplier: f32,
         );
-        fn macos_voice_stop_speaking();
+        fn macos_voice_stop_speaking(for_barge_in: bool);
         fn macos_voice_free_string(ptr: *mut c_char);
     }
 
@@ -525,11 +526,11 @@ mod macos_impl {
         true
     }
 
-    pub fn stop_speaking() {
-        unsafe {
-            macos_voice_stop_speaking();
+    pub fn stop_speaking(for_barge_in: bool) {
+            unsafe {
+                macos_voice_stop_speaking(for_barge_in);
+            }
         }
-    }
 }
 
 #[cfg(target_os = "macos")]
@@ -572,9 +573,12 @@ fn platform_speak(text: &str, lang: &str, interrupt: bool, rate: f32) -> bool {
 }
 
 #[cfg(target_os = "macos")]
-fn platform_stop_speaking() {
-    macos_impl::stop_speaking();
+fn platform_stop_speaking(for_barge_in: bool) {
+    macos_impl::stop_speaking(for_barge_in);
 }
+
+#[cfg(not(target_os = "macos"))]
+fn platform_stop_speaking(_for_barge_in: bool) {}
 
 // ---------------- PLATFORM BACKEND: Windows & Linux (WebView Speech Fallback) ----------------
 

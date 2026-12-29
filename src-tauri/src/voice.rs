@@ -1,6 +1,11 @@
 use serde::Serialize;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
+use std::time::Duration;
 use tauri::{AppHandle, Emitter};
+
+/// How long the Whisper engine stays loaded after voice is switched off.
+const WHISPER_IDLE_STOP_SECS: u64 = 120;
 
 #[derive(Serialize, Clone, Debug)]
 #[serde(rename_all = "camelCase")]
@@ -13,6 +18,14 @@ pub struct VoiceStatus {
     pub speech_status: String,
     pub on_device_stt_available: bool,
     pub platform: String,
+    /// Who turns speech into text: "whisper" (a local model), "system" (the operating
+    /// system's recognizer) or "browser" (the WebView's).
+    pub stt_engine: String,
+    /// Only meaningful when `stt_engine` is "whisper".
+    pub whisper_engine_available: bool,
+    pub whisper_model_ready: bool,
+    pub whisper_model_name: String,
+    pub whisper_model_bytes: u64,
 }
 
 #[derive(Serialize, Clone, Debug)]
@@ -21,6 +34,34 @@ pub struct VoiceTranscriptPayload {
     pub window_label: String,
     pub text: String,
     pub is_final: bool,
+    /// "whisper" or "system".
+    pub engine: String,
+    /// Whisper only: the assistant was speaking while this was recorded, so it may be (or
+    /// contain) the assistant's own voice. The app decides from the words.
+    pub during_tts: bool,
+    /// Whisper only: the user had already been recognised as interrupting.
+    pub user_unlocked: bool,
+    /// Whisper only: recorded through the echo-cancelling microphone path.
+    pub echo_cancelled: bool,
+    /// Whisper only: how much of the recording was actual sound, in milliseconds.
+    pub voiced_ms: u32,
+}
+
+impl VoiceTranscriptPayload {
+    /// A transcript from the operating system's recognizer, which does its own echo handling.
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    fn from_system(window_label: String, text: String, is_final: bool) -> Self {
+        Self {
+            window_label,
+            text,
+            is_final,
+            engine: "system".into(),
+            during_tts: false,
+            user_unlocked: false,
+            echo_cancelled: false,
+            voiced_ms: 0,
+        }
+    }
 }
 
 #[derive(Serialize, Clone, Debug)]
@@ -54,6 +95,7 @@ pub struct VoiceBargeInPayload {
 struct VoiceRoutingState {
     stt_window: String,
     tts_window: String,
+    stt_language: String,
 }
 
 static APP_HANDLE_CELL: OnceLock<AppHandle> = OnceLock::new();
@@ -64,6 +106,7 @@ fn routing_lock() -> &'static Mutex<VoiceRoutingState> {
         Mutex::new(VoiceRoutingState {
             stt_window: "main".into(),
             tts_window: "main".into(),
+            stt_language: "English".into(),
         })
     })
 }
@@ -95,6 +138,7 @@ pub fn stop_voice_for_window_sync(window_label: &str) {
 
     if stop_stt {
         platform_cancel_listening();
+        note_listening_stopped();
     }
     if stop_tts {
         platform_stop_speaking(false, 0);
@@ -103,7 +147,198 @@ pub fn stop_voice_for_window_sync(window_label: &str) {
 
 pub fn stop_all_voice_sync() {
     platform_cancel_listening();
+    note_listening_stopped();
     platform_stop_speaking(false, 0);
+}
+
+// ---------------- WHISPER SPEECH-TO-TEXT ----------------
+//
+// With Whisper selected, the native layer only records: it cuts the microphone signal into
+// utterances and passes the audio here. This section sends it to the local Whisper engine
+// (`whisper.rs`) and emits the same `voice-transcript` events the system recognizer does.
+
+/// Whisper is the speech-to-text engine on macOS. The operating system's recognizer is used
+/// only if a developer asks for it explicitly with `LOCAL_DESK_STT_ENGINE=system`; the app never
+/// falls back to it on its own.
+pub(crate) fn whisper_selected() -> bool {
+    cfg!(target_os = "macos")
+        && !matches!(
+            std::env::var("LOCAL_DESK_STT_ENGINE").as_deref(),
+            Ok("system")
+        )
+}
+
+/// One piece of recorded speech handed over by the native microphone layer.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub(crate) struct CapturedAudio {
+    /// `false`: a snapshot of an utterance still being spoken, for the live transcript.
+    pub is_final: bool,
+    /// 16 kHz mono. Empty on a final means the utterance turned out to be only noise.
+    pub samples: Vec<f32>,
+    pub utterance_id: u64,
+    pub touched_tts: bool,
+    pub user_unlocked: bool,
+    pub echo_cancelled: bool,
+    pub voiced_ms: u32,
+}
+
+/// Bumped whenever listening stops, so results still in flight from before are dropped.
+static LISTEN_GEN: AtomicU64 = AtomicU64::new(0);
+static STT_ACTIVE: AtomicBool = AtomicBool::new(false);
+/// Highest utterance already finished; late live-transcript results for it are dropped.
+static LAST_FINAL_UTTERANCE: AtomicU64 = AtomicU64::new(0);
+/// Only one live-transcript pass runs at a time; snapshots arriving meanwhile are skipped.
+static PARTIAL_BUSY: AtomicBool = AtomicBool::new(false);
+
+struct PartialSlotGuard;
+impl Drop for PartialSlotGuard {
+    fn drop(&mut self) {
+        PARTIAL_BUSY.store(false, Ordering::SeqCst);
+    }
+}
+
+fn final_order_lock() -> &'static tokio::sync::Mutex<()> {
+    static LOCK: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
+    LOCK.get_or_init(|| tokio::sync::Mutex::new(()))
+}
+
+fn current_stt_language() -> String {
+    routing_lock()
+        .lock()
+        .map(|s| s.stt_language.clone())
+        .unwrap_or_else(|_| "English".into())
+}
+
+/// Call whenever the microphone is switched off. Drops results still in flight and unloads the
+/// Whisper engine if voice stays off for a while.
+fn note_listening_stopped() {
+    if !STT_ACTIVE.swap(false, Ordering::SeqCst) {
+        return;
+    }
+    let stopped_gen = LISTEN_GEN.fetch_add(1, Ordering::SeqCst) + 1;
+    tauri::async_runtime::spawn(async move {
+        tokio::time::sleep(Duration::from_secs(WHISPER_IDLE_STOP_SECS)).await;
+        if !STT_ACTIVE.load(Ordering::SeqCst) && LISTEN_GEN.load(Ordering::SeqCst) == stopped_gen {
+            crate::whisper::stop_engine();
+        }
+    });
+}
+
+fn emit_whisper_transcript(app: &AppHandle, audio: &CapturedAudio, text: String) {
+    let _ = app.emit(
+        "voice-transcript",
+        VoiceTranscriptPayload {
+            window_label: active_stt_window(),
+            text,
+            is_final: audio.is_final,
+            engine: "whisper".into(),
+            during_tts: audio.touched_tts,
+            user_unlocked: audio.user_unlocked,
+            echo_cancelled: audio.echo_cancelled,
+            voiced_ms: audio.voiced_ms,
+        },
+    );
+}
+
+/// Entry point for audio from the native microphone layer. Returns immediately; transcription
+/// runs in the background.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub(crate) fn submit_captured_audio(audio: CapturedAudio) {
+    let Some(app) = APP_HANDLE_CELL.get().cloned() else {
+        return;
+    };
+    if !STT_ACTIVE.load(Ordering::SeqCst) {
+        return;
+    }
+    let listen_gen = LISTEN_GEN.load(Ordering::SeqCst);
+
+    if audio.is_final {
+        LAST_FINAL_UTTERANCE.fetch_max(audio.utterance_id, Ordering::SeqCst);
+        tauri::async_runtime::spawn(async move {
+            transcribe_final(app, audio, listen_gen).await;
+        });
+        return;
+    }
+
+    if PARTIAL_BUSY.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    tauri::async_runtime::spawn(async move {
+        let _slot = PartialSlotGuard;
+        transcribe_partial(app, audio, listen_gen).await;
+    });
+}
+
+async fn transcribe_partial(app: AppHandle, audio: CapturedAudio, listen_gen: u64) {
+    let language = current_stt_language();
+    let code = crate::whisper::language_code(&language);
+
+    let Ok(addr) = crate::whisper::ensure_engine(&app, &language).await else {
+        return;
+    };
+    let Ok(text) = crate::whisper::transcribe(&app, &addr, &audio.samples, code, true).await
+    else {
+        return;
+    };
+
+    let stale = LISTEN_GEN.load(Ordering::SeqCst) != listen_gen
+        || LAST_FINAL_UTTERANCE.load(Ordering::SeqCst) >= audio.utterance_id;
+    if stale || text.is_empty() {
+        return;
+    }
+    emit_whisper_transcript(&app, &audio, text);
+}
+
+async fn transcribe_final(app: AppHandle, audio: CapturedAudio, listen_gen: u64) {
+    // Utterances are answered in the order they were spoken.
+    let _in_order = final_order_lock().lock().await;
+    if LISTEN_GEN.load(Ordering::SeqCst) != listen_gen {
+        return;
+    }
+    if audio.samples.is_empty() {
+        // Only noise: an empty final clears any live transcript already on screen.
+        emit_whisper_transcript(&app, &audio, String::new());
+        return;
+    }
+
+    let language = current_stt_language();
+    let code = crate::whisper::language_code(&language);
+
+    let mut outcome: Result<String, String> =
+        Err("The speech recognition engine is not running.".to_string());
+    for attempt in 0..2 {
+        outcome = match crate::whisper::ensure_engine(&app, &language).await {
+            Ok(addr) => crate::whisper::transcribe(&app, &addr, &audio.samples, code, false).await,
+            Err(e) => Err(e),
+        };
+        if outcome.is_ok() {
+            break;
+        }
+        if attempt == 0 {
+            // The engine may have hung or ended. Start a fresh one and try once more.
+            crate::whisper::stop_engine();
+        }
+    }
+
+    if LISTEN_GEN.load(Ordering::SeqCst) != listen_gen {
+        return;
+    }
+    match outcome {
+        Ok(text) => emit_whisper_transcript(&app, &audio, text),
+        Err(message) => {
+            emit_whisper_transcript(&app, &audio, String::new());
+            // Nothing can be transcribed, so do not leave a microphone open that goes nowhere.
+            platform_cancel_listening();
+            note_listening_stopped();
+            let _ = app.emit(
+                "voice-error",
+                VoiceErrorPayload {
+                    window_label: active_stt_window(),
+                    message,
+                },
+            );
+        }
+    }
 }
 
 /// Strips Markdown syntax, citations, URLs, and fenced code blocks so spoken TTS reads cleanly.
@@ -215,12 +450,24 @@ pub fn sanitize_text_for_speech(raw: &str) -> String {
 pub async fn check_voice_status(
     app: AppHandle,
     prompt: Option<bool>,
+    language: Option<String>,
 ) -> Result<VoiceStatus, String> {
     init_voice_bridge(&app);
     let prompt_if_needed = prompt.unwrap_or(false);
-    tokio::task::spawn_blocking(move || platform_check_status(prompt_if_needed))
+    let mut status = tokio::task::spawn_blocking(move || platform_check_status(prompt_if_needed))
         .await
-        .map_err(|e| format!("Voice status check failed: {e}"))
+        .map_err(|e| format!("Voice status check failed: {e}"))?;
+
+    if whisper_selected() {
+        let lang = language.unwrap_or_else(|| "English".into());
+        let setup = crate::whisper::setup_status(&app, &lang).await;
+        status.stt_engine = "whisper".into();
+        status.whisper_engine_available = setup.engine_available;
+        status.whisper_model_ready = setup.model_ready;
+        status.whisper_model_name = setup.model_name;
+        status.whisper_model_bytes = setup.model_bytes;
+    }
+    Ok(status)
 }
 
 #[tauri::command]
@@ -241,17 +488,33 @@ pub async fn start_voice_listening(
     // Ok(true) means the microphone is running with system echo cancellation, so the assistant's
     // own speech is removed from the mic signal before it reaches speech recognition.
     init_voice_bridge(&app);
+    let lang = language.unwrap_or_else(|| "English".into());
     if let Ok(mut route) = routing_lock().lock() {
         route.stt_window = window_label;
+        route.stt_language = lang.clone();
     }
-    let lang = language.unwrap_or_else(|| "English".into());
     let is_continuous = continuous.unwrap_or(true);
     let should_interrupt = interrupt_tts.unwrap_or(false);
-    tokio::task::spawn_blocking(move || {
+
+    let use_whisper = whisper_selected();
+    if use_whisper {
+        // Load the model before the microphone opens. If the engine or the model is missing
+        // this fails here, with a message the user can act on, instead of recording audio
+        // that nothing can transcribe.
+        crate::whisper::ensure_engine(&app, &lang).await?;
+        STT_ACTIVE.store(true, Ordering::SeqCst);
+    }
+
+    let started = tokio::task::spawn_blocking(move || {
         platform_start_listening(&lang, is_continuous, should_interrupt)
     })
     .await
-    .map_err(|e| format!("Voice listener worker failed: {e}"))?
+    .map_err(|e| format!("Voice listener worker failed: {e}"))?;
+
+    if use_whisper && started.is_err() {
+        note_listening_stopped();
+    }
+    started
 }
 
 #[tauri::command]
@@ -263,9 +526,11 @@ pub async fn stop_voice_listening() -> Result<(), String> {
 
 #[tauri::command]
 pub async fn cancel_voice_listening() -> Result<(), String> {
-    tokio::task::spawn_blocking(platform_cancel_listening)
+    let result = tokio::task::spawn_blocking(platform_cancel_listening)
         .await
-        .map_err(|e| format!("Failed cancelling voice listener: {e}"))
+        .map_err(|e| format!("Failed cancelling voice listener: {e}"));
+    note_listening_stopped();
+    result
 }
 
 #[tauri::command]
@@ -325,9 +590,13 @@ mod macos_impl {
     use tauri::Emitter;
 
     type MacVoiceEventCb = extern "C" fn(c_int, *const c_char, f32);
+    /// (kind, samples, sample_count, utterance_id, flags, voiced_ms) — see `macos_voice.m`.
+    type MacVoiceAudioCb = extern "C" fn(c_int, *const f32, u32, u64, c_int, u32);
 
     extern "C" {
         fn macos_voice_set_callback(cb: MacVoiceEventCb);
+        fn macos_voice_set_audio_callback(cb: MacVoiceAudioCb);
+        fn macos_voice_set_engine(engine: c_int);
         fn macos_voice_check_status(
             prompt_if_needed: bool,
             out_mic_ok: *mut bool,
@@ -388,22 +657,14 @@ mod macos_impl {
                 let win = active_stt_window();
                 let _ = app.emit(
                     "voice-transcript",
-                    VoiceTranscriptPayload {
-                        window_label: win,
-                        text,
-                        is_final: false,
-                    },
+                    VoiceTranscriptPayload::from_system(win, text, false),
                 );
             }
             2 => {
                 let win = active_stt_window();
                 let _ = app.emit(
                     "voice-transcript",
-                    VoiceTranscriptPayload {
-                        window_label: win,
-                        text,
-                        is_final: true,
-                    },
+                    VoiceTranscriptPayload::from_system(win, text, true),
                 );
             }
             3 => {
@@ -457,9 +718,37 @@ mod macos_impl {
         }
     }
 
+    /// Receives recorded speech from the native layer while Whisper is the engine. `samples`
+    /// is only valid during this call, so it is copied before anything else happens.
+    extern "C" fn handle_macos_voice_audio(
+        kind: c_int,
+        samples: *const f32,
+        sample_count: u32,
+        utterance_id: u64,
+        flags: c_int,
+        voiced_ms: u32,
+    ) {
+        let pcm: Vec<f32> = if samples.is_null() || sample_count == 0 {
+            Vec::new()
+        } else {
+            unsafe { std::slice::from_raw_parts(samples, sample_count as usize).to_vec() }
+        };
+        super::submit_captured_audio(super::CapturedAudio {
+            is_final: kind == 2,
+            samples: pcm,
+            utterance_id,
+            touched_tts: flags & 1 != 0,
+            user_unlocked: flags & 2 != 0,
+            echo_cancelled: flags & 4 != 0,
+            voiced_ms,
+        });
+    }
+
     pub fn register_callback() {
         REGISTER_CB_ONCE.call_once(|| unsafe {
             macos_voice_set_callback(handle_macos_voice_event);
+            macos_voice_set_audio_callback(handle_macos_voice_audio);
+            macos_voice_set_engine(if super::whisper_selected() { 1 } else { 0 });
         });
     }
 
@@ -489,6 +778,11 @@ mod macos_impl {
             speech_status: auth_code_to_str(speech_code).into(),
             on_device_stt_available: on_device,
             platform: "macos".into(),
+            stt_engine: "system".into(),
+            whisper_engine_available: false,
+            whisper_model_ready: false,
+            whisper_model_name: String::new(),
+            whisper_model_bytes: 0,
         }
     }
 
@@ -628,6 +922,11 @@ fn platform_check_status(_prompt_if_needed: bool) -> VoiceStatus {
         speech_status: "authorized".into(),
         on_device_stt_available: false,
         platform: std::env::consts::OS.into(),
+        stt_engine: "browser".into(),
+        whisper_engine_available: false,
+        whisper_model_ready: false,
+        whisper_model_name: String::new(),
+        whisper_model_bytes: 0,
     }
 }
 

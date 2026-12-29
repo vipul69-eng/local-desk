@@ -495,7 +495,7 @@ export function QuickBarView() {
     };
   }, []);
 
-  // Auto-size the OS window to fit compact bar, live voice bar, screen strip, or chat pane
+  // Auto-size the OS window for the compact bar, voice flow, screen strip, or chat pane.
   useEffect(() => {
     const hasConversation = messages.length > 0 || Boolean(errorText) || Boolean(voice.voiceError);
     const hasImages = pendingImages.length > 0;
@@ -505,15 +505,19 @@ export function QuickBarView() {
     const showVoiceLiveBar = voice.phase !== "idle";
 
     let targetHeight = 124;
-    if (optionsOpen) targetHeight += 320;
-    if (hasConversation) {
-      targetHeight = showVoiceLiveBar ? 545 : 510;
+    if (voice.isCallActive) {
+      targetHeight = 545;
     } else {
-      if (showScreenPermBanner) targetHeight += 72;
-      if (showVoicePermBanner) targetHeight += 74;
-      if (showScreenBar) targetHeight += 52;
-      if (showVoiceLiveBar) targetHeight += 56;
-      if (hasImages) targetHeight += 64;
+      if (optionsOpen) targetHeight += 320;
+      if (hasConversation) {
+        targetHeight = showVoiceLiveBar ? 545 : 510;
+      } else {
+        if (showScreenPermBanner) targetHeight += 72;
+        if (showVoicePermBanner) targetHeight += 74;
+        if (showScreenBar) targetHeight += 52;
+        if (showVoiceLiveBar) targetHeight += 56;
+        if (hasImages) targetHeight += 64;
+      }
     }
 
     getCurrentWindow()
@@ -531,6 +535,7 @@ export function QuickBarView() {
     isCapturingScreen,
     voice.missingPermission,
     voice.phase,
+    voice.isCallActive,
     voice.voiceError,
   ]);
 
@@ -849,6 +854,23 @@ export function QuickBarView() {
       ? `${screenCapture.frontmostApp} — ${screenCapture.windowTitle}`
       : screenCapture.frontmostApp
     : "";
+  const micIntensity = Number.isFinite(voice.micLevel)
+    ? Math.min(1, Math.max(0, voice.micLevel))
+    : 0;
+  const voiceModeLabel =
+    voice.phase === "listening"
+      ? voice.justInterrupted
+        ? "Your turn"
+        : "Listening"
+      : voice.phase === "muted"
+        ? "Microphone paused"
+        : voice.phase === "capturing"
+          ? "Checking screen"
+          : voice.phase === "thinking"
+            ? activeToolLabel || "Thinking"
+            : voice.phase === "creating"
+              ? "Preparing a reply"
+              : "Speaking";
 
   return (
     <div className="quickbar-shell">
@@ -898,7 +920,10 @@ export function QuickBarView() {
                   <button
                     type="button"
                     className="quickbar-option-row"
-                    onClick={() => void voice.toggleHandsFree()}
+                    onClick={() => {
+                      setOptionsOpen(false);
+                      void voice.toggleHandsFree();
+                    }}
                     aria-pressed={voice.isCallActive}
                   >
                     <QuickBarIcon name="mic" size={15} />
@@ -989,7 +1014,7 @@ export function QuickBarView() {
         </div>
 
         {/* Inline OS Screen Recording Permission Banner */}
-        {seeScreen && permissionMissing && (
+        {!voice.isCallActive && seeScreen && permissionMissing && (
           <div className="quickbar-permission-banner" role="region" aria-label="Screen permission">
             <div className="quickbar-permission-copy">
               <strong>Screen Recording access needed</strong>
@@ -1049,7 +1074,7 @@ export function QuickBarView() {
         )}
 
         {/* Compact Removable Screen Preview Pill (shows App + Active Safari/Window Tab Title) */}
-        {seeScreen && !permissionMissing && (
+        {!voice.isCallActive && seeScreen && !permissionMissing && (
           <div className="quickbar-screen-row">
             {isCapturingScreen ? (
               <div className="quickbar-screen-pill">
@@ -1108,25 +1133,68 @@ export function QuickBarView() {
           </div>
         )}
 
-        {/* Full-Duplex Live Voice Bar */}
-        <VoiceLiveBar
-          compact
-          phase={voice.phase}
-          micLevel={voice.micLevel}
-          liveTranscript={voice.liveTranscript}
-          justInterrupted={voice.justInterrupted}
-          activeToolLabel={activeToolLabel}
-          onSendNow={() => void voice.commitUtteranceNow()}
-          onQuietSpeech={() => {
-            void voice.stopSpeaking();
-            if (isStreaming) interruptActiveStream();
-          }}
-          onToggleMute={() => void voice.toggleMute()}
-          onEndCall={() => void voice.endCall()}
-        />
+        {voice.isCallActive ? (
+          <section
+            className={`quickbar-voice-flow quickbar-voice-flow-${voice.phase}`}
+            aria-label="Live voice conversation"
+          >
+            <div className="quickbar-voice-orb-stage" aria-hidden="true">
+              <div
+                className="quickbar-voice-orb"
+                style={
+                  voice.phase === "listening"
+                    ? { transform: `scale(${(1 + micIntensity * 0.16).toFixed(3)})` }
+                    : undefined
+                }
+              />
+            </div>
+            <div className="quickbar-voice-state" role="status" aria-live="polite">
+              {voiceModeLabel}
+            </div>
+            {voice.phase === "listening" && voice.liveTranscript.trim() && (
+              <p className="quickbar-voice-transcript">{voice.liveTranscript}</p>
+            )}
+            <div className="quickbar-voice-controls">
+              <button
+                type="button"
+                className="quickbar-voice-control"
+                onClick={() => void voice.toggleMute()}
+                aria-label={voice.phase === "muted" ? "Resume microphone" : "Mute microphone"}
+              >
+                <QuickBarIcon name="mic" size={14} />
+                <span>{voice.phase === "muted" ? "Resume" : "Mute"}</span>
+              </button>
+              <button
+                type="button"
+                className="quickbar-voice-control is-end"
+                onClick={() => void voice.endCall()}
+                aria-label="End live voice chat"
+              >
+                <QuickBarIcon name="close" size={14} />
+                <span>End</span>
+              </button>
+            </div>
+          </section>
+        ) : (
+          <VoiceLiveBar
+            compact
+            phase={voice.phase}
+            micLevel={voice.micLevel}
+            liveTranscript={voice.liveTranscript}
+            justInterrupted={voice.justInterrupted}
+            activeToolLabel={activeToolLabel}
+            onSendNow={() => void voice.commitUtteranceNow()}
+            onQuietSpeech={() => {
+              void voice.stopSpeaking();
+              if (isStreaming) interruptActiveStream();
+            }}
+            onToggleMute={() => void voice.toggleMute()}
+            onEndCall={() => void voice.endCall()}
+          />
+        )}
 
         {/* Pasted Clipboard Screenshot Previews */}
-        {pendingImages.length > 0 && (
+        {!voice.isCallActive && pendingImages.length > 0 && (
           <div className="quickbar-images">
             {pendingImages.map((img) => (
               <div key={img.id} className="quickbar-thumb">
@@ -1146,83 +1214,69 @@ export function QuickBarView() {
         )}
 
         {/* Quick Prompt Row with Live Voice Mic + Send */}
-        <div className="quickbar-input-row">
-          <textarea
-            ref={inputRef}
-            rows={1}
-            className="quickbar-input"
-            placeholder={
-              voice.isCallActive
-                ? "Live voice active — talk naturally anytime or type..."
-                : activeScreenReady && screenCapture
-                ? `Talk or ask about ${screenCapture.frontmostApp} on your screen...`
-                : "Ask Local Desk, tap the mic for live voice, or paste a screenshot..."
-            }
-            value={input}
-            autoFocus
-            onChange={(e) => setInput(e.target.value)}
-            onPaste={(e) => void handlePaste(e)}
-            onKeyDown={(e) => {
-              if (e.key === "Enter" && !e.shiftKey) {
-                e.preventDefault();
-                void submitPrompt(input, false);
+        {!voice.isCallActive && (
+          <div className="quickbar-input-row">
+            <textarea
+              ref={inputRef}
+              rows={1}
+              className="quickbar-input"
+              placeholder={
+                activeScreenReady && screenCapture
+                  ? `Talk or ask about ${screenCapture.frontmostApp} on your screen...`
+                  : "Ask Local Desk, tap the mic for live voice, or paste a screenshot..."
               }
-            }}
-          />
-
-          <button
-            type="button"
-            className={`voice-mic-btn ${voice.isCallActive ? "is-listening" : ""}`}
-            onClick={() => void voice.toggleListening()}
-            style={
-              voice.isCallActive && voice.phase === "listening"
-                ? {
-                    boxShadow: `0 0 0 ${Math.round(3 + voice.micLevel * 7)}px rgba(239, 68, 68, 0.22)`,
-                  }
-                : undefined
-            }
-            title={
-              voice.isCallActive
-                ? voice.liveTranscript
-                  ? "Send spoken sentence now"
-                  : "End live voice chat"
-                : "Start live two-way voice chat"
-            }
-            aria-label={voice.isCallActive ? "End live voice chat" : "Start live voice chat"}
-            aria-pressed={voice.isCallActive}
-          >
-            <QuickBarIcon name="mic" size={15} />
-          </button>
-
-          {isStreaming ? (
-            <button
-              type="button"
-              className="quickbar-send-btn"
-              onClick={() => {
-                void voice.stopSpeaking();
-                interruptActiveStream();
+              value={input}
+              autoFocus
+              onChange={(e) => setInput(e.target.value)}
+              onPaste={(e) => void handlePaste(e)}
+              onKeyDown={(e) => {
+                if (e.key === "Enter" && !e.shiftKey) {
+                  e.preventDefault();
+                  void submitPrompt(input, false);
+                }
               }}
-              title="Stop"
-              aria-label="Stop response"
-            >
-              <QuickBarIcon name="stop" size={12} />
-            </button>
-          ) : (
+            />
+
             <button
               type="button"
-              className="quickbar-send-btn"
-              disabled={!canSend}
-              onClick={() => void submitPrompt(input, false)}
-              title="Send (Enter)"
-              aria-label="Send message"
+              className="voice-mic-btn"
+              onClick={() => void voice.toggleListening()}
+              title="Start live two-way voice chat"
+              aria-label="Start live voice chat"
             >
-              <QuickBarIcon name="send" size={15} />
+              <QuickBarIcon name="mic" size={15} />
             </button>
-          )}
-        </div>
+
+            {isStreaming ? (
+              <button
+                type="button"
+                className="quickbar-send-btn"
+                onClick={() => {
+                  void voice.stopSpeaking();
+                  interruptActiveStream();
+                }}
+                title="Stop"
+                aria-label="Stop response"
+              >
+                <QuickBarIcon name="stop" size={12} />
+              </button>
+            ) : (
+              <button
+                type="button"
+                className="quickbar-send-btn"
+                disabled={!canSend}
+                onClick={() => void submitPrompt(input, false)}
+                title="Send (Enter)"
+                aria-label="Send message"
+              >
+                <QuickBarIcon name="send" size={15} />
+              </button>
+            )}
+          </div>
+        )}
 
         {/* Expandable Response Pane */}
-        {(messages.length > 0 || errorText || voice.voiceError) && (
+        {!voice.isCallActive && (messages.length > 0 || errorText || voice.voiceError) && (
           <div className="quickbar-body">
             {(errorText || voice.voiceError) && (
               <div className="quickbar-error">{errorText || voice.voiceError}</div>
@@ -1294,7 +1348,7 @@ export function QuickBarView() {
         )}
 
         {/* Footer Action Strip once a reply finishes */}
-        {lastAssistant && !isStreaming && (
+        {!voice.isCallActive && lastAssistant && !isStreaming && (
           <div className="quickbar-footer">
             <button
               type="button"

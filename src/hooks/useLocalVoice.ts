@@ -145,8 +145,7 @@ function tokenizeWithWordMap(rawText: string): {
   tokenToWordIdx: number[];
 } {
   const entries: WordTokenEntry[] = [];
-  const flatTokens: string[];
-  flatTokens = [];
+  const flatTokens: string[] = [];
   const tokenToWordIdx: number[] = [];
 
   for (const rawWord of rawText.trim().split(/\s+/).filter(Boolean)) {
@@ -1014,16 +1013,6 @@ export function useLocalVoice({
     setIsMuted(false);
     isMutedRef.current = false;
 
-    if (!ttsEnabledRef.current) {
-      setTtsEnabled(true);
-      ttsEnabledRef.current = true;
-      try {
-        localStorage.setItem(storageKeyTts, "1");
-      } catch {
-        // Ignore storage error
-      }
-    }
-
     setIsCallActive(true);
     isCallActiveRef.current = true;
     const ok = await ensureMicRunning(true);
@@ -1031,7 +1020,7 @@ export function useLocalVoice({
       setIsCallActive(false);
       isCallActiveRef.current = false;
     }
-  }, [ensureMicRunning, storageKeyTts]);
+  }, [ensureMicRunning]);
 
   const endCall = useCallback(async () => {
     setIsCallActive(false);

@@ -1546,8 +1546,8 @@ async fn send_chat_stream(
             system_prompt.push_str(
                 "You are in a real-time two-way voice conversation while seeing the user's active screen, and your reply streams directly into Text-to-Speech.\n\
 - Start with a natural, direct opening clause so speech begins right away.\n\
-- Guide the user 1 or 2 concrete steps at a time, naming exact visible button labels, tabs, menus, and screen positions from the CURRENT snapshot.\n\
-- Keep turns concise (1 to 3 short spoken sentences) unless the user asks for deeper detail.\n\
+- Give only the next 1 or 2 concrete steps, using exact visible button labels and tabs from the CURRENT snapshot.\n\
+- Keep replies to 1 or 2 short spoken sentences (about 35 words); add detail only when the user asks.\n\
 - If your previous reply was interrupted mid-sentence, pivot directly to what the user just asked without repeating the interrupted answer.\n\
 - Avoid Markdown tables, raw URLs, or symbol clutter.",
             );
@@ -1555,7 +1555,7 @@ async fn send_chat_stream(
             system_prompt.push_str(
                 "You are in a real-time two-way voice conversation and your reply streams directly into Text-to-Speech.\n\
 - Start with a direct, natural conversational sentence so spoken audio begins right away.\n\
-- Keep replies concise and easy to listen to (typically 1 to 3 spoken sentences unless detailed output or code was explicitly requested).\n\
+- Keep replies to 1 or 2 short spoken sentences (about 35 words); add detail only when the user asks.\n\
 - If your previous reply was cut off because the user interrupted, respond directly to their new thought without repeating yourself.",
             );
         }

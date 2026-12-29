@@ -17,6 +17,18 @@ import type {
   ToolActivityPayload,
   UiChatMessage,
 } from "../types";
+import { buildHistoryForApi, isVoiceContinuation } from "../lib/chatHistory";
+
+/** Extra details about a message being sent. */
+export interface SendMessageOptions {
+  /**
+   * Id for the assistant reply, chosen by the caller so speech can be bound to exactly this
+   * reply before it starts streaming.
+   */
+  assistantId?: string;
+  /** The message came from the microphone (used to rejoin a sentence split at a pause). */
+  fromVoice?: boolean;
+}
 
 export const LANGUAGE_OPTIONS: LanguageOption[] = [
   { code: "ENG", name: "English" },
@@ -68,6 +80,70 @@ function toFriendlyError(raw: string): FriendlyError {
   };
 }
 
+/** A reply with nothing to show: no text, no steps, no images. */
+function isEmptyReply(message: UiChatMessage): boolean {
+  return (
+    message.role === "assistant" &&
+    message.content.trim().length === 0 &&
+    (message.toolSteps?.length ?? 0) === 0 &&
+    (message.images?.length ?? 0) === 0
+  );
+}
+
+/**
+ * The reply with this id was cut off. It keeps what it already said, marked as stopped, so
+ * neither the user nor the model mistakes it for a finished answer. An empty one is removed.
+ */
+function markCutOff(list: UiChatMessage[], replyId: string): UiChatMessage[] {
+  return list.flatMap((m) => {
+    if (m.id !== replyId || m.role !== "assistant") return [m];
+    if (isEmptyReply(m)) return [];
+    return [{ ...m, interrupted: true }];
+  });
+}
+
+/** The reply finished; an empty placeholder has nothing to show, so it goes. */
+function dropEmptyReply(list: UiChatMessage[], replyId: string): UiChatMessage[] {
+  return list.filter((m) => !(m.id === replyId && isEmptyReply(m)));
+}
+
+/**
+ * The request for this reply failed. Partial text is kept and marked as cut off. With no text,
+ * the question it answered is marked failed (it is still sent next time, as a question that got
+ * no reply, and never merged into the next one) and the empty placeholder is removed.
+ */
+function markFailed(list: UiChatMessage[], replyId: string): UiChatMessage[] {
+  const idx = list.findIndex((m) => m.id === replyId && m.role === "assistant");
+  if (idx < 0) return list;
+  const reply = list[idx];
+  const next = list.slice();
+  if (reply.content.trim().length > 0) {
+    next[idx] = { ...reply, interrupted: true };
+    return next;
+  }
+  for (let i = idx - 1; i >= 0; i -= 1) {
+    if (next[i].role === "user") {
+      next[i] = { ...next[i], failed: true };
+      break;
+    }
+  }
+  if (isEmptyReply(reply)) {
+    next.splice(idx, 1);
+  } else {
+    next[idx] = { ...reply, interrupted: true };
+  }
+  return next;
+}
+
+/**
+ * Cancels exactly one backend request. Requests from the quick bar are separate and are never
+ * touched from here.
+ */
+async function stopRequest(requestId: string | null): Promise<void> {
+  if (!requestId) return;
+  await invoke("stop_chat_stream", { requestId }).catch(() => {});
+}
+
 export function useLocalAi() {
   const [loadingInit, setLoadingInit] = useState(true);
   const [modelReady, setModelReady] = useState(false);
@@ -100,6 +176,18 @@ export function useLocalAi() {
   const messagesRef = useRef<UiChatMessage[]>([]);
   const [isStreaming, setIsStreaming] = useState(false);
   const isStreamingRef = useRef(false);
+  // Bumped by every send and every stop. A send that was overtaken while it waited notices the
+  // change and never reaches the backend.
+  const sendSeqRef = useRef(0);
+  // Bumped whenever another conversation is opened, so a slow load cannot replace a newer one.
+  const threadLoadSeqRef = useRef(0);
+  // The backend runs every save on its own task, so two saves of one conversation can finish in
+  // either order. Writes to one conversation are therefore chained here and reach the backend
+  // one at a time, in the order they were asked for: an older snapshot never lands after a newer
+  // one, and a save still in flight never brings back a conversation that was just deleted.
+  const threadWritesRef = useRef<Map<string, Promise<void>>>(new Map());
+  // Conversations deleted in this session. A save asked for after the delete is dropped.
+  const deletedThreadIdsRef = useRef<Set<string>>(new Set());
   const [timers, setTimers] = useState<TimerUpdatePayload[]>([]);
 
   const updateMessages = useCallback(
@@ -133,6 +221,29 @@ export function useLocalAi() {
     });
   }, []);
 
+  /**
+   * Runs `write` after every write already queued for this conversation has finished, and
+   * settles with its result. The queue itself never fails, so one failed write does not block
+   * the ones after it.
+   */
+  const queueThreadWrite = useCallback(
+    <T>(threadId: string, write: () => Promise<T>): Promise<T> => {
+      const writes = threadWritesRef.current;
+      const previous = writes.get(threadId) ?? Promise.resolve();
+      const run = previous.then(write);
+      const settled = run.then(
+        () => {},
+        () => {}
+      );
+      writes.set(threadId, settled);
+      void settled.then(() => {
+        if (writes.get(threadId) === settled) writes.delete(threadId);
+      });
+      return run;
+    },
+    []
+  );
+
   const persistSnapshot = useCallback(
     async (meta: ThreadMeta, snapshot: UiChatMessage[]) => {
       const nonEmpty = snapshot.filter(
@@ -140,22 +251,26 @@ export function useLocalAi() {
       );
       if (nonEmpty.length === 0) return;
 
-      // Strip base64 vision data URLs before persisting so thread JSON files stay lightweight
+      // Strip base64 vision data URLs before persisting so thread JSON files stay lightweight.
+      // Everything else is kept, including the interrupted / failed / localAction / screenApp
+      // flags, so a reopened conversation is sent to the model the same way as before.
       const lightweightMessages: UiChatMessage[] = nonEmpty.map(
         ({ images: _images, ...rest }) => rest
       );
+      const payload: StoredChatThread = {
+        id: meta.id,
+        title: meta.title,
+        createdAt: meta.createdAt,
+        updatedAt: Date.now(),
+        messages: lightweightMessages,
+      };
 
       try {
-        const payload: StoredChatThread = {
-          id: meta.id,
-          title: meta.title,
-          createdAt: meta.createdAt,
-          updatedAt: Date.now(),
-          messages: lightweightMessages,
-        };
-        const summary = await invoke<ChatThreadSummary>("save_chat_thread", {
-          thread: payload,
+        const summary = await queueThreadWrite(meta.id, async () => {
+          if (deletedThreadIdsRef.current.has(meta.id)) return null;
+          return invoke<ChatThreadSummary>("save_chat_thread", { thread: payload });
         });
+        if (!summary) return;
         if (activeThreadMetaRef.current.id === meta.id) {
           activeThreadMetaRef.current = { ...meta, title: summary.title };
         }
@@ -164,8 +279,49 @@ export function useLocalAi() {
         // Non-blocking background persistence
       }
     },
-    [upsertThreadSummary]
+    [queueThreadWrite, upsertThreadSummary]
   );
+
+  /**
+   * Clears every "a reply is streaming" marker in one place, so the ref, the state and the
+   * active request id can never disagree (a stuck ref made later sends stop the wrong request).
+   */
+  const finishStream = useCallback(() => {
+    activeRequestIdRef.current = null;
+    isStreamingRef.current = false;
+    setIsStreaming(false);
+  }, []);
+
+  /**
+   * Lets go of the reply in flight without starting a new one: its later stream events are
+   * ignored, a send still waiting to reach the backend is dropped, and its partial text is kept
+   * and marked as stopped. Returns the request id the caller must stop in the backend.
+   */
+  const abandonActiveRequest = useCallback((): string | null => {
+    sendSeqRef.current += 1;
+    const replyId = activeRequestIdRef.current;
+    finishStream();
+    if (replyId) {
+      updateMessages((prev) => markCutOff(prev, replyId));
+    }
+    return replyId;
+  }, [finishStream, updateMessages]);
+
+  /**
+   * Stops the reply in flight, if any, and saves the conversation it belongs to. Everything it
+   * needs is read before the first await, so the caller may switch conversations right after
+   * calling it.
+   */
+  const stopAndSaveActive = useCallback(async () => {
+    if (!activeRequestIdRef.current && !isStreamingRef.current) return;
+    const meta = activeThreadMetaRef.current;
+    const replyId = abandonActiveRequest();
+    // Queued before the stop round-trip: a spoken barge-in sends its new message in this same
+    // tick, and the newer snapshot that send saves must be the last one written.
+    const saving = persistSnapshot(meta, messagesRef.current);
+    await stopRequest(replyId);
+    await saving;
+  }, [abandonActiveRequest, persistSnapshot]);
 
   useEffect(() => {
     let disposed = false;
@@ -205,13 +361,27 @@ export function useLocalAi() {
       const unTool = await listen<ToolActivityPayload>("chat-tool-activity", (e) => {
         if (disposed) return;
         const { request_id, step_id, label, status } = e.payload;
-        if (activeRequestIdRef.current !== request_id) return;
+        const isActive = activeRequestIdRef.current === request_id;
+        // A step that was under way when the reply was stopped still finishes (Rust never drops
+        // a tool halfway). Its result is recorded on the cut-off reply, so the next turn is told
+        // what was really done. A step that ended as "Stopped" (the fixed label of a tool that
+        // saw the stop before acting) did nothing. Same rule as the quick bar.
+        if (!isActive) {
+          if (status !== "done" || label === "Stopped") return;
+          // Events of the quick bar's own requests reach this window too: no re-render for those.
+          const known = messagesRef.current.some(
+            (m) => m.id === request_id && (m.toolSteps ?? []).some((s) => s.stepId === step_id)
+          );
+          if (!known) return;
+        }
 
         updateMessages((prev) =>
           prev.map((m) => {
             if (m.id !== request_id) return m;
             const existing = m.toolSteps ?? [];
             const found = existing.some((s) => s.stepId === step_id);
+            // A late result only completes a step the reply already shows; it never adds one.
+            if (!isActive && !found) return m;
             const nextSteps = found
               ? existing.map((s) => (s.stepId === step_id ? { stepId: step_id, label, status } : s))
               : [...existing, { stepId: step_id, label, status }];
@@ -237,9 +407,11 @@ export function useLocalAi() {
         }
         if (streamErr) setError(toFriendlyError(streamErr));
         if (done) {
-          activeRequestIdRef.current = null;
-          setIsStreaming(false);
-          void persistSnapshot(activeThreadMetaRef.current, messagesRef.current);
+          finishStream();
+          const next = updateMessages((prev) =>
+            streamErr ? markFailed(prev, request_id) : dropEmptyReply(prev, request_id)
+          );
+          void persistSnapshot(activeThreadMetaRef.current, next);
         }
       });
       if (disposed) {
@@ -262,15 +434,22 @@ export function useLocalAi() {
       }
       unlisteners.push(unTimer);
 
-            const unOpenThread = await listen<string>("open-thread-in-main", async (e) => {
+      const unOpenThread = await listen<string>("open-thread-in-main", async (e) => {
         if (disposed) return;
         const threadId = e.payload;
+        const loadSeq = ++threadLoadSeqRef.current;
+        // A reply still streaming here belongs to the conversation being replaced: stop it and
+        // save it first, or its words would be lost and the old conversation left with an
+        // unanswered question.
+        await stopAndSaveActive();
         try {
           const [loaded, refreshedThreads] = await Promise.all([
             invoke<StoredChatThread>("load_chat_thread", { threadId }),
             invoke<ChatThreadSummary[]>("list_chat_threads").catch(() => []),
           ]);
-          if (disposed) return;
+          if (disposed || loadSeq !== threadLoadSeqRef.current) return;
+          // A message sent while the thread was loading belongs to the old conversation too.
+          void stopAndSaveActive();
           setThreads(refreshedThreads);
           activeThreadMetaRef.current = {
             id: loaded.id,
@@ -312,7 +491,7 @@ export function useLocalAi() {
       disposed = true;
       unlisteners.forEach((fn) => fn());
     };
-  }, [persistSnapshot, updateMessages]);
+  }, [finishStream, persistSnapshot, stopAndSaveActive, updateMessages]);
 
   const startOrResumeDownload = useCallback(async () => {
     setError(null);
@@ -352,39 +531,34 @@ export function useLocalAi() {
   }, []);
 
   const startNewChat = useCallback(async () => {
-    if (isStreaming) {
-      activeRequestIdRef.current = null;
-      await invoke("stop_chat_stream").catch(() => {});
-      await persistSnapshot(activeThreadMetaRef.current, messagesRef.current);
-      setIsStreaming(false);
-    }
+    threadLoadSeqRef.current += 1;
+    // Reads the conversation being left before anything below replaces it.
+    const saving = stopAndSaveActive();
 
-    if (messagesRef.current.length === 0) {
-      setError(null);
-      return;
+    if (messagesRef.current.length > 0) {
+      const fresh = createFreshMeta();
+      activeThreadMetaRef.current = fresh;
+      setActiveThreadId(fresh.id);
+      updateMessages(() => []);
     }
-
-    const fresh = createFreshMeta();
-    activeThreadMetaRef.current = fresh;
-    setActiveThreadId(fresh.id);
-    updateMessages(() => []);
     setError(null);
-  }, [isStreaming, persistSnapshot, updateMessages]);
+    await saving;
+  }, [stopAndSaveActive, updateMessages]);
 
   const selectThread = useCallback(
     async (threadId: string) => {
+      const loadSeq = ++threadLoadSeqRef.current;
       if (threadId === activeThreadMetaRef.current.id) return;
 
-      if (isStreaming) {
-        activeRequestIdRef.current = null;
-        await invoke("stop_chat_stream").catch(() => {});
-        await persistSnapshot(activeThreadMetaRef.current, messagesRef.current);
-        setIsStreaming(false);
-      }
+      await stopAndSaveActive();
 
       setError(null);
       try {
         const loaded = await invoke<StoredChatThread>("load_chat_thread", { threadId });
+        // The user picked another conversation while this one was loading.
+        if (loadSeq !== threadLoadSeqRef.current) return;
+        // A message sent while the thread was loading belongs to the conversation being left.
+        void stopAndSaveActive();
         activeThreadMetaRef.current = {
           id: loaded.id,
           title: loaded.title,
@@ -393,10 +567,11 @@ export function useLocalAi() {
         setActiveThreadId(loaded.id);
         updateMessages(() => loaded.messages);
       } catch (err) {
+        if (loadSeq !== threadLoadSeqRef.current) return;
         setError(toFriendlyError(String(err)));
       }
     },
-    [isStreaming, persistSnapshot, updateMessages]
+    [stopAndSaveActive, updateMessages]
   );
 
   const renameThread = useCallback(
@@ -423,17 +598,26 @@ export function useLocalAi() {
   const deleteThread = useCallback(
     async (threadId: string) => {
       const deletingActive = activeThreadMetaRef.current.id === threadId;
-      if (deletingActive && isStreaming) {
-        activeRequestIdRef.current = null;
-        await invoke("stop_chat_stream").catch(() => {});
-        setIsStreaming(false);
+      if (deletingActive && (isStreamingRef.current || activeRequestIdRef.current)) {
+        // Nothing to save: the conversation is going away.
+        await stopRequest(abandonActiveRequest());
       }
 
       try {
-        await invoke("delete_chat_thread", { threadId });
+        // Runs after any save of this conversation still in flight, and blocks saves asked for
+        // later, so the deleted conversation cannot be written back.
+        await queueThreadWrite(threadId, async () => {
+          await invoke("delete_chat_thread", { threadId });
+          deletedThreadIdsRef.current.add(threadId);
+        });
         setThreads((prev) => prev.filter((t) => t.id !== threadId));
 
-        if (deletingActive) {
+        if (deletingActive && activeThreadMetaRef.current.id === threadId) {
+          threadLoadSeqRef.current += 1;
+          // A message sent while the delete ran belonged to the deleted conversation.
+          if (activeRequestIdRef.current) {
+            void stopRequest(abandonActiveRequest());
+          }
           const fresh = createFreshMeta();
           activeThreadMetaRef.current = fresh;
           setActiveThreadId(fresh.id);
@@ -443,44 +627,54 @@ export function useLocalAi() {
         setError(toFriendlyError(String(err)));
       }
     },
-    [isStreaming, updateMessages]
+    [abandonActiveRequest, queueThreadWrite, updateMessages]
   );
 
-const sendMessage = useCallback(
+  const sendMessage = useCallback(
     async (
       rawText: string,
       attachedFiles: AttachedFile[] = [],
       images: string[] = [],
-      voiceMode = false
+      voiceMode = false,
+      opts: SendMessageOptions = {}
     ) => {
       const text = rawText.trim();
       if (!text && attachedFiles.length === 0 && images.length === 0) {
         return;
       }
 
-      if (isStreamingRef.current) {
-        if (!voiceMode) return;
-        // Barge-in safety: abort any lingering stream so the new spoken prompt proceeds immediately
-        const prevId = activeRequestIdRef.current;
-        activeRequestIdRef.current = null;
-        isStreamingRef.current = false;
-        setIsStreaming(false);
-        updateMessages((prev) =>
-          prev.filter(
-            (m) => !(m.id === prevId && m.role === "assistant" && m.content.trim().length === 0)
-          )
-        );
-        await invoke("stop_chat_stream").catch(() => {});
-      }
+      // A typed message waits for the current reply; a spoken one talks over it (barge-in).
+      // voiceMode is not the signal: it is also on for typed messages while spoken replies are.
+      const fromVoice = opts.fromVoice === true;
+      if (isStreamingRef.current && !fromVoice) return;
 
+      // Everything up to the first await runs in one go, so a newer send always finds this
+      // turn's messages in place, and this turn can tell afterwards whether it was overtaken.
+      const seq = ++sendSeqRef.current;
       setError(null);
       const currentMeta = activeThreadMetaRef.current;
+      const now = Date.now();
 
-      const visiblePrompt =
+      // This message cuts off the reply still streaming. It keeps what it said, marked as
+      // stopped; an empty one is removed.
+      const previousId = activeRequestIdRef.current;
+      let prior = previousId ? markCutOff(messagesRef.current, previousId) : messagesRef.current;
+      prior = prior.filter((m) => !isEmptyReply(m));
+
+      // The speech detector cut one sentence in two at a pause and the first half has had no
+      // reply yet: send both halves as one turn, or the model would answer half a sentence.
+      const lastMessage = prior.length > 0 ? prior[prior.length - 1] : undefined;
+      const continued = isVoiceContinuation(lastMessage, fromVoice, now) ? lastMessage : undefined;
+      if (continued) {
+        prior = prior.slice(0, -1);
+      }
+
+      const ownPrompt =
         text ||
         (images.length > 0
           ? `Analyze attached ${images.length === 1 ? "image" : "images"}`
           : `Analyze attached ${attachedFiles.length === 1 ? "file" : "files"}`);
+      const visiblePrompt = continued ? `${continued.content} ${ownPrompt}` : ownPrompt;
 
       let fullApiContent = visiblePrompt;
       if (attachedFiles.length > 0) {
@@ -490,44 +684,61 @@ const sendMessage = useCallback(
         fullApiContent = `${visiblePrompt}\n\n${fileBlocks}`;
       }
 
+      const turnImages = [...(continued?.images ?? []), ...images];
+      const turnAttachments = [
+        ...(continued?.attachments ?? []),
+        ...attachedFiles.map((f) => f.name),
+      ];
+
       const userMsgForUi: UiChatMessage = {
-        id: crypto.randomUUID(),
+        // A continued sentence replaces the bubble of its first half.
+        id: continued?.id ?? crypto.randomUUID(),
         role: "user",
         content: visiblePrompt,
-        attachments: attachedFiles.length > 0 ? attachedFiles.map((f) => f.name) : undefined,
-        images: images.length > 0 ? images : undefined,
+        attachments: turnAttachments.length > 0 ? turnAttachments : undefined,
+        images: turnImages.length > 0 ? turnImages : undefined,
+        fromVoice: fromVoice || undefined,
+        createdAt: now,
       };
 
-      const assistantId = crypto.randomUUID();
+      // The caller picks the reply id so speech is bound to this reply before it streams. Never
+      // reuse an id already on screen or the one being cut off: its late events would land here.
+      const requestedId = opts.assistantId;
+      const assistantId =
+        requestedId &&
+        requestedId !== previousId &&
+        requestedId !== userMsgForUi.id &&
+        !prior.some((m) => m.id === requestedId)
+          ? requestedId
+          : crypto.randomUUID();
       const assistantPlaceholder: UiChatMessage = {
         id: assistantId,
         role: "assistant",
         content: "",
         toolSteps: [],
+        createdAt: now,
       };
 
-      const priorNonEmpty = messagesRef.current.filter(
-        (m) => m.content.trim().length > 0 || (m.images && m.images.length > 0)
+      const historyForApi = buildHistoryForApi(
+        prior,
+        { content: fullApiContent, images: turnImages },
+        { isScreenTurn: false }
       );
-      const historyForApi = [
-        ...priorNonEmpty.map(({ role, content, images: prevImages }) => ({
-          role,
-          content,
-          images: prevImages ?? [],
-        })),
-        {
-          role: "user" as const,
-          content: fullApiContent,
-          images,
-        },
-      ];
 
       activeRequestIdRef.current = assistantId;
-      updateMessages(() => [...priorNonEmpty, userMsgForUi, assistantPlaceholder]);
       isStreamingRef.current = true;
       setIsStreaming(true);
+      updateMessages(() => [...prior, userMsgForUi, assistantPlaceholder]);
 
-      void persistSnapshot(currentMeta, [...priorNonEmpty, userMsgForUi]);
+      void persistSnapshot(currentMeta, [...prior, userMsgForUi]);
+
+      if (previousId) {
+        // Only the request this message replaces is stopped; quick-bar requests are untouched.
+        await stopRequest(previousId);
+        // A newer message, a Stop or a conversation switch came in meanwhile and has already
+        // settled this turn's placeholder.
+        if (sendSeqRef.current !== seq) return;
+      }
 
       try {
         await invoke("send_chat_stream", {
@@ -541,20 +752,19 @@ const sendMessage = useCallback(
           voiceMode,
         });
       } catch (err) {
-        if (activeRequestIdRef.current === assistantId) {
-          activeRequestIdRef.current = null;
-          isStreamingRef.current = false;
-          setIsStreaming(false);
-        }
+        // A request that was stopped or replaced already had its reply settled; only the turn
+        // still on screen reports the failure.
+        if (activeRequestIdRef.current !== assistantId) return;
+        finishStream();
         setError(toFriendlyError(String(err)));
-        updateMessages((prev) =>
-          prev.filter((m) => !(m.id === assistantId && m.content.trim().length === 0))
-        );
+        const next = updateMessages((prev) => markFailed(prev, assistantId));
+        void persistSnapshot(currentMeta, next);
       }
     },
     [
       allowOnlineTools,
       assistantMode,
+      finishStream,
       language.name,
       persistSnapshot,
       updateMessages,
@@ -563,21 +773,8 @@ const sendMessage = useCallback(
   );
 
   const stopGeneration = useCallback(async () => {
-    const cancelledId = activeRequestIdRef.current;
-    activeRequestIdRef.current = null;
-    isStreamingRef.current = false;
-    setIsStreaming(false);
-    updateMessages((prev) =>
-      prev.filter(
-        (m) => !(m.id === cancelledId && m.role === "assistant" && m.content.trim().length === 0)
-      )
-    );
-    try {
-      await invoke("stop_chat_stream");
-    } finally {
-      void persistSnapshot(activeThreadMetaRef.current, messagesRef.current);
-    }
-  }, [persistSnapshot, updateMessages]);
+    await stopAndSaveActive();
+  }, [stopAndSaveActive]);
 
   const dismissTimer = useCallback((id: number) => {
     setTimers((prev) => prev.filter((t) => t.id !== id));

@@ -1690,7 +1690,14 @@ async fn send_chat_stream(
         }
     }
 
-    for round in 0..=MAX_TOOL_ROUNDS {
+    // Operating the screen takes one model round per step, so those requests get more rounds.
+    let max_tool_rounds = if screen_session.is_some() {
+        screen_tools::MAX_TOOL_ROUNDS
+    } else {
+        MAX_TOOL_ROUNDS
+    };
+
+    for round in 0..=max_tool_rounds {
         if state.chat_cancel.load(Ordering::SeqCst) {
             let _ = app.emit(
                 "chat-stream",
@@ -1708,7 +1715,7 @@ async fn send_chat_stream(
         if screen_session.is_some() {
             tool_defs.extend(screen_tools::tool_definitions());
         }
-        let allow_tools_this_round = round < MAX_TOOL_ROUNDS;
+        let allow_tools_this_round = round < max_tool_rounds;
         let body = if allow_tools_this_round {
             serde_json::json!({
                 "messages": api_messages,
@@ -1919,6 +1926,8 @@ async fn send_chat_stream(
                         status: "done".into(),
                     },
                 );
+                // The new result carries the current list of controls; older lists are stale.
+                screen_tools::forget_old_controls(&mut api_messages);
                 api_messages.push(serde_json::json!({
                     "role": "tool",
                     "tool_call_id": call_id,

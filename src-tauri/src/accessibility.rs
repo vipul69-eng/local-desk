@@ -1,6 +1,7 @@
 use crate::ocr::OcrBox;
 use crate::screen::{
-    capture_monitor_raw, resolve_active_monitor_bounds, MonitorLogicalBounds, ResolvedMonitor,
+    capture_monitor_for_text, capture_monitor_raw, resolve_active_monitor_bounds,
+    MonitorLogicalBounds, ResolvedMonitor,
 };
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
@@ -9,6 +10,9 @@ use std::collections::{HashMap, HashSet};
 use tauri::AppHandle;
 
 const MAX_INTERACTIVE_ELEMENTS: usize = 75;
+/// Element cap when the caller also asked for on-screen text ("show me / click <label>").
+/// That list is matched by label in the app and never sent to the model, so it can be larger.
+const MAX_ELEMENTS_WITH_TEXT: usize = 240;
 const MIN_AX_ELEMENTS_BEFORE_OCR: usize = 5;
 const MAX_LABEL_CHARS: usize = 76;
 
@@ -82,6 +86,39 @@ struct RawUiCandidate {
     is_secure: bool,
 }
 
+/// Outcome of pressing an on-screen element on the user's explicit request.
+#[derive(Serialize, Clone, Debug)]
+#[serde(rename_all = "camelCase")]
+pub struct ElementActivationResult {
+    pub ok: bool,
+    /// "accessibility_press" | "mouse_click" | "press_unconfirmed" | "none"
+    pub method: String,
+    /// Why it failed: "accessibility_permission" | "covered_by_local_desk" |
+    /// "covered_by_other_window" | "disabled" | "invalid_target" | "unsupported_platform" |
+    /// "not_allowed" | "failed"
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+impl ElementActivationResult {
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    fn done(method: &str) -> Self {
+        Self {
+            ok: true,
+            method: method.to_string(),
+            reason: None,
+        }
+    }
+
+    fn failed(reason: &str) -> Self {
+        Self {
+            ok: false,
+            method: "none".to_string(),
+            reason: Some(reason.to_string()),
+        }
+    }
+}
+
 struct PlatformAxSnapshot {
     accessibility_trusted: bool,
     monitor_logical: MonitorLogicalBounds,
@@ -91,23 +128,69 @@ struct PlatformAxSnapshot {
 
 // ---------------- TAURI COMMAND & CORE PIPELINE ----------------
 
+/// Lists the controls in the frontmost window. With `include_text`, on-screen text found by OCR
+/// is always merged in (not only when Accessibility exposes too little), so anything the user can
+/// read can be pointed at by name.
 #[tauri::command]
-pub async fn inspect_active_ui(app: AppHandle) -> Result<UiInspectionResult, String> {
+pub async fn inspect_active_ui(
+    app: AppHandle,
+    include_text: Option<bool>,
+) -> Result<UiInspectionResult, String> {
     let target_mon = resolve_active_monitor_bounds(&app)?;
-    tokio::task::spawn_blocking(move || inspect_monitor_sync(&target_mon))
+    let include_text = include_text.unwrap_or(false);
+    tokio::task::spawn_blocking(move || inspect_monitor_inner(&target_mon, None, include_text))
         .await
         .map_err(|e| format!("UI inspection worker failed: {e}"))?
 }
 
-pub(crate) fn inspect_monitor_sync(
-    target_mon: &ResolvedMonitor,
-) -> Result<UiInspectionResult, String> {
-    inspect_monitor_with_capture(target_mon, None)
+/// Presses the control at `rect` (global logical points, as reported by `inspect_active_ui`) in
+/// the app with process id `pid`. Only called for a click the user asked for in their own words;
+/// the model has no tool that reaches this.
+#[tauri::command]
+pub async fn activate_screen_element(
+    window: tauri::WebviewWindow,
+    state: tauri::State<'_, crate::AppState>,
+    pid: u32,
+    rect: LogicalRect,
+) -> Result<ElementActivationResult, String> {
+    // Enforced here as well as in the UI: only the quick bar may press things, and only while
+    // the user has "See screen" switched on.
+    let see_screen_on = state
+        .quick_bar_see_screen
+        .load(std::sync::atomic::Ordering::SeqCst);
+    if window.label() != crate::QUICK_BAR_LABEL || !see_screen_on {
+        return Ok(ElementActivationResult::failed("not_allowed"));
+    }
+
+    let result = tokio::task::spawn_blocking(move || platform_activate_element(pid, rect))
+        .await
+        .map_err(|e| format!("Element activation worker failed: {e}"))?;
+    // Local audit trail. Coordinates only: labels may contain what is on the user's screen.
+    eprintln!(
+        "[screen-action] activate pid={} at=({:.0},{:.0}) size={:.0}x{:.0} ok={} method={} reason={}",
+        pid,
+        rect.x,
+        rect.y,
+        rect.width,
+        rect.height,
+        result.ok,
+        result.method,
+        result.reason.as_deref().unwrap_or("-")
+    );
+    Ok(result)
 }
 
 pub(crate) fn inspect_monitor_with_capture(
     target_mon: &ResolvedMonitor,
     pre_captured: Option<&crate::screen::RawScreenCapture>,
+) -> Result<UiInspectionResult, String> {
+    inspect_monitor_inner(target_mon, pre_captured, false)
+}
+
+fn inspect_monitor_inner(
+    target_mon: &ResolvedMonitor,
+    pre_captured: Option<&crate::screen::RawScreenCapture>,
+    include_text: bool,
 ) -> Result<UiInspectionResult, String> {
     let snapshot = platform_inspect_active_ui(target_mon)?;
     let monitor = snapshot.monitor_logical;
@@ -120,12 +203,15 @@ pub(crate) fn inspect_monitor_with_capture(
     );
     let ax_element_count = ax_filtered.len();
 
-    let (final_candidates, used_ocr_fallback) = if ax_element_count < MIN_AX_ELEMENTS_BEFORE_OCR {
+    let (final_candidates, used_ocr_fallback) = if include_text
+        || ax_element_count < MIN_AX_ELEMENTS_BEFORE_OCR
+    {
         match build_ocr_fallback_candidates_from_opt(
             target_mon,
             &monitor,
             app_meta.window_bounds.as_ref(),
             pre_captured,
+            include_text,
         ) {
             Ok((ocr_candidates, captured_app_name)) => {
                 if (app_meta.name.is_empty() || app_meta.name == "Desktop")
@@ -156,7 +242,11 @@ pub(crate) fn inspect_monitor_with_capture(
         final_candidates,
         &monitor,
         app_meta.window_bounds.as_ref(),
-        MAX_INTERACTIVE_ELEMENTS,
+        if include_text {
+            MAX_ELEMENTS_WITH_TEXT
+        } else {
+            MAX_INTERACTIVE_ELEMENTS
+        },
     );
     let ui_signature = compute_ui_signature(&app_meta, &elements);
 
@@ -519,17 +609,29 @@ fn build_ocr_fallback_candidates_from_opt(
     monitor: &MonitorLogicalBounds,
     window_bounds: Option<&LogicalRect>,
     pre_captured: Option<&crate::screen::RawScreenCapture>,
+    prefer_hi_res_text: bool,
 ) -> Result<(Vec<RawUiCandidate>, String), String> {
     let owned_shot;
     let shot = match pre_captured {
         Some(existing) => existing,
         None => {
-            owned_shot = capture_monitor_raw(target_mon)?;
+            owned_shot = if prefer_hi_res_text {
+                capture_monitor_for_text(target_mon)?
+            } else {
+                capture_monitor_raw(target_mon)?
+            };
             &owned_shot
         }
     };
 
-    let boxes = crate::ocr::ocr_image_bytes_to_boxes(&shot.jpeg_bytes)?;
+    // Small UI text reads far more reliably from the full-resolution capture. Boxes are
+    // normalised to the image, so either source maps to the same screen coordinates.
+    let ocr_source: &[u8] = if prefer_hi_res_text {
+        shot.ocr_jpeg_bytes.as_deref().unwrap_or(&shot.jpeg_bytes)
+    } else {
+        &shot.jpeg_bytes
+    };
+    let boxes = crate::ocr::ocr_image_bytes_to_boxes(ocr_source)?;
     let grouped = group_ocr_boxes_into_targets(boxes);
 
     let all_candidates: Vec<RawUiCandidate> = grouped
@@ -691,12 +793,12 @@ fn compute_ui_signature(app: &FrontmostAppMetadata, elements: &[UiElement]) -> S
 #[cfg(target_os = "macos")]
 mod macos_ax {
     use super::{
-        FrontmostAppMetadata, LogicalRect, MonitorLogicalBounds, PlatformAxSnapshot,
-        RawUiCandidate, ResolvedMonitor,
+        ElementActivationResult, FrontmostAppMetadata, LogicalRect, MonitorLogicalBounds,
+        PlatformAxSnapshot, RawUiCandidate, ResolvedMonitor,
     };
     use serde::Deserialize;
     use std::ffi::CStr;
-    use std::os::raw::c_char;
+    use std::os::raw::{c_char, c_int};
 
     extern "C" {
         fn macos_ax_inspect_active_ui(
@@ -706,6 +808,26 @@ mod macos_ax {
             mon_h: f64,
         ) -> *mut c_char;
         fn macos_ax_free_string(ptr: *mut c_char);
+        fn macos_ax_activate_element(pid: c_int, x: f64, y: f64, w: f64, h: f64) -> c_int;
+    }
+
+    pub fn activate(pid: u32, rect: LogicalRect) -> ElementActivationResult {
+        let Ok(pid) = c_int::try_from(pid) else {
+            return ElementActivationResult::failed("invalid_target");
+        };
+        let code =
+            unsafe { macos_ax_activate_element(pid, rect.x, rect.y, rect.width, rect.height) };
+        match code {
+            1 => ElementActivationResult::done("accessibility_press"),
+            2 => ElementActivationResult::done("mouse_click"),
+            3 => ElementActivationResult::done("press_unconfirmed"),
+            -1 => ElementActivationResult::failed("accessibility_permission"),
+            -2 => ElementActivationResult::failed("covered_by_local_desk"),
+            -3 => ElementActivationResult::failed("invalid_target"),
+            -4 => ElementActivationResult::failed("disabled"),
+            -5 => ElementActivationResult::failed("covered_by_other_window"),
+            _ => ElementActivationResult::failed("failed"),
+        }
     }
 
     #[derive(Deserialize)]
@@ -808,6 +930,17 @@ mod macos_ax {
 #[cfg(target_os = "macos")]
 fn platform_inspect_active_ui(target: &ResolvedMonitor) -> Result<PlatformAxSnapshot, String> {
     macos_ax::inspect(target)
+}
+
+#[cfg(target_os = "macos")]
+fn platform_activate_element(pid: u32, rect: LogicalRect) -> ElementActivationResult {
+    macos_ax::activate(pid, rect)
+}
+
+/// Clicking is implemented on macOS only; elsewhere the app can still highlight the element.
+#[cfg(not(target_os = "macos"))]
+fn platform_activate_element(_pid: u32, _rect: LogicalRect) -> ElementActivationResult {
+    ElementActivationResult::failed("unsupported_platform")
 }
 
 // ---------------- PLATFORM BACKEND: Windows (`UI Automation`) ----------------

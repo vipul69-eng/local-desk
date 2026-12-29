@@ -1536,7 +1536,9 @@ async fn send_chat_stream(
         system_prompt.push_str(
             "The user is sharing live snapshots of their active monitor as they navigate across tabs, pages, and applications.\n\
 - The latest user message includes `[LIVE SCREEN SNAPSHOT — CAPTURED JUST NOW]` along with the current screenshot and freshly extracted OCR text.\n\
-- Whenever the current screenshot, window/tab title, or OCR differs from what was discussed in earlier turns, ALWAYS trust the latest snapshot and never repeat stale screen content from previous messages.\n",
+- Whenever the current screenshot, window/tab title, or OCR differs from what was discussed in earlier turns, ALWAYS trust the latest snapshot and never repeat stale screen content from previous messages.\n\
+- When you tell the user which control to use, write its label exactly as it appears on screen inside double quotes, for example: Click \"Export\". The app highlights the first quoted label it can find on screen.\n\
+- You cannot click, type or scroll yourself. The app clicks a control only when the user says so (for example \"click it\" or \"click Export\"); never claim that you clicked or opened something.\n",
         );
     }
 
@@ -2525,6 +2527,7 @@ pub fn build_app() -> tauri::App {
             screen::capture_active_screen,
             screen::capture_set_of_mark,
             accessibility::inspect_active_ui,
+            accessibility::activate_screen_element,
             voice::check_voice_status,
             voice::open_voice_permission_settings,
             voice::start_voice_listening,

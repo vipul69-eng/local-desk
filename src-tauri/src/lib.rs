@@ -1,9 +1,9 @@
+mod accessibility;
 mod ocr;
 mod rag;
 mod screen;
 mod threads;
 mod tools;
-mod accessibility;
 mod voice;
 
 use base64::Engine as _;
@@ -16,14 +16,16 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant};
-use tauri::{AppHandle, Emitter, Manager, State};
+use tauri::{
+    AppHandle, Emitter, Manager, PhysicalPosition, Position, State, WebviewUrl, WebviewWindow,
+    WebviewWindowBuilder, WindowEvent,
+};
+use tauri_plugin_global_shortcut::{Code, GlobalShortcutExt, Modifiers, Shortcut, ShortcutState};
 use tauri_plugin_shell::process::{CommandChild, CommandEvent};
 use tauri_plugin_shell::ShellExt;
 use tokio::fs::{self, OpenOptions};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::{Mutex as AsyncMutex, RwLock};
-use tauri::{PhysicalPosition, Position, WebviewUrl, WebviewWindow, WebviewWindowBuilder, WindowEvent};
-use tauri_plugin_global_shortcut::{Code, GlobalShortcutExt, Modifiers, Shortcut, ShortcutState};
 
 const REMOTE_MANIFEST_URL: Option<&str> = None;
 const PREFERRED_PORT: u16 = 38080;
@@ -144,7 +146,9 @@ pub struct ToolActivityPayload {
 #[serde(rename_all = "camelCase")]
 pub struct ScreenTurnContext {
     pub frontmost_app: Option<String>,
+    pub window_title: Option<String>,
     pub ocr_text: Option<String>,
+    pub captured_at_ms: Option<i64>,
 }
 
 #[derive(Serialize, Clone, Debug, Default)]
@@ -162,7 +166,7 @@ pub struct OverlayTargetPayload {
     pub rect: Option<accessibility::LogicalRect>,
     pub label: Option<String>,
     pub step_text: Option<String>,
-    pub style: String, // "guide" | "pilot" | "confirm"
+    pub style: String,
     pub updated_at_ms: i64,
 }
 
@@ -453,6 +457,53 @@ fn normalize_chat_history(raw: &[ChatMessage]) -> Vec<ChatMessage> {
     cleaned
 }
 
+fn format_live_screen_grounding(sc: &ScreenTurnContext) -> String {
+    let mut block = String::from("[LIVE SCREEN SNAPSHOT — CAPTURED JUST NOW]\n");
+    block.push_str(
+        "Important: The user may have switched tabs, navigated to a new page within the same app (e.g. Safari), or switched windows since earlier turns. \
+Treat THIS snapshot and attached screenshot as the sole current screen state, overriding any outdated screen details mentioned in earlier messages.\n",
+    );
+
+    if let Some(app_name) = sc
+        .frontmost_app
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        block.push_str(&format!("Active Frontmost Application: {app_name}\n"));
+    }
+
+    if let Some(win_title) = sc
+        .window_title
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        block.push_str(&format!("Active Window / Tab Title: {win_title}\n"));
+    }
+
+    if let Some(ocr) = sc
+        .ocr_text
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let bounded_ocr: String = ocr.chars().take(5_500).collect();
+        block.push_str("\nVisible Screen Text (Fresh Local OCR):\n");
+        block.push_str(&bounded_ocr);
+        if ocr.chars().count() > 5_500 {
+            block.push_str("\n...[truncated]");
+        }
+        block.push('\n');
+    } else {
+        block.push_str(
+            "\nVisible Screen Text (Fresh Local OCR): [No printed text detected; rely on the attached screenshot.]\n",
+        );
+    }
+
+    block
+}
+
 async fn is_valid_gguf_header(path: &Path) -> bool {
     let Ok(mut f) = fs::File::open(path).await else {
         return false;
@@ -716,10 +767,9 @@ async fn start_sidecar_and_wait(
         {
             let slot = state.process.lock().map_err(|_| "Internal state lock error")?;
             if slot.child.is_none() {
-                let err_msg = slot
-                    .last_error
-                    .clone()
-                    .unwrap_or_else(|| "Assistant engine stopped unexpectedly during startup.".into());
+                let err_msg = slot.last_error.clone().unwrap_or_else(|| {
+                    "Assistant engine stopped unexpectedly during startup.".into()
+                });
                 emit_sidecar_status(app, "error", Some(err_msg.clone()));
                 return Err(err_msg);
             }
@@ -1404,7 +1454,7 @@ async fn send_chat_stream(
     language: Option<String>,
     user_name: Option<String>,
     screen_context: Option<ScreenTurnContext>,
-    voice_mode: Option<bool>
+    voice_mode: Option<bool>,
 ) -> Result<(), String> {
     state.chat_cancel.store(false, Ordering::SeqCst);
     let clean_history = normalize_chat_history(&messages);
@@ -1469,7 +1519,7 @@ async fn send_chat_stream(
         }
     }
 
-let url = format!("http://127.0.0.1:{port}/v1/chat/completions");
+    let url = format!("http://127.0.0.1:{port}/v1/chat/completions");
     let mut has_indexed_docs = !attached_docs.is_empty();
 
     let mut system_prompt = tools::build_system_prompt(
@@ -1481,50 +1531,29 @@ let url = format!("http://127.0.0.1:{port}/v1/chat/completions");
         user_name.as_deref(),
     );
 
-    if let Some(ref sc) = screen_context {
-        system_prompt.push_str("\n\n=== LIVE ACTIVE SCREEN CONTEXT (LOCAL CAPTURE) ===\n");
+    if screen_context.is_some() {
+        system_prompt.push_str("\n\n=== DYNAMIC LIVE SCREEN MODE ===\n");
         system_prompt.push_str(
-            "The user is asking about what is currently visible on their active screen. \
-Combine the attached screenshot with the extracted OCR text below to answer accurately and concisely.\n",
+            "The user is sharing live snapshots of their active monitor as they navigate across tabs, pages, and applications.\n\
+- The latest user message includes `[LIVE SCREEN SNAPSHOT — CAPTURED JUST NOW]` along with the current screenshot and freshly extracted OCR text.\n\
+- Whenever the current screenshot, window/tab title, or OCR differs from what was discussed in earlier turns, ALWAYS trust the latest snapshot and never repeat stale screen content from previous messages.\n",
         );
-        if let Some(app_name) = sc
-            .frontmost_app
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            system_prompt.push_str(&format!("Active Frontmost Application: {app_name}\n"));
-        }
-        if let Some(ocr) = sc
-            .ocr_text
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            let bounded_ocr: String = ocr.chars().take(4_500).collect();
-            system_prompt.push_str("\nExtracted Screen Text (OCR):\n");
-            system_prompt.push_str(&bounded_ocr);
-            if ocr.chars().count() > 4_500 {
-                system_prompt.push_str("\n...[truncated]");
-            }
-            system_prompt.push('\n');
-        }
     }
 
-if voice_mode.unwrap_or(false) {
+    if voice_mode.unwrap_or(false) {
         system_prompt.push_str("\n\n=== LIVE CONCURRENT VOICE CALL MODE ===\n");
         if screen_context.is_some() {
             system_prompt.push_str(
-                "You are in a live, real-time two-way voice conversation while seeing the user's active screen, and your reply streams directly into Text-to-Speech.\n\
-- Start with a natural, direct opening clause so speech begins immediately without robotic preambles.\n\
-- Guide the user 1 or 2 concrete steps at a time, naming exact visible button labels, tabs, menus, and screen positions (e.g., 'Click Appearance in the left sidebar, right below General').\n\
-- Keep turns concise (1 to 3 short spoken sentences) unless the user asks for a deeper explanation.\n\
-- If your previous reply was interrupted mid-sentence, pivot naturally to what the user just asked or corrected without repeating the interrupted answer.\n\
+                "You are in a real-time two-way voice conversation while seeing the user's active screen, and your reply streams directly into Text-to-Speech.\n\
+- Start with a natural, direct opening clause so speech begins right away.\n\
+- Guide the user 1 or 2 concrete steps at a time, naming exact visible button labels, tabs, menus, and screen positions from the CURRENT snapshot.\n\
+- Keep turns concise (1 to 3 short spoken sentences) unless the user asks for deeper detail.\n\
+- If your previous reply was interrupted mid-sentence, pivot directly to what the user just asked without repeating the interrupted answer.\n\
 - Avoid Markdown tables, raw URLs, or symbol clutter.",
             );
         } else {
             system_prompt.push_str(
-                "You are in a live, real-time two-way voice conversation and your reply streams directly into Text-to-Speech.\n\
+                "You are in a real-time two-way voice conversation and your reply streams directly into Text-to-Speech.\n\
 - Start with a direct, natural conversational sentence so spoken audio begins right away.\n\
 - Keep replies concise and easy to listen to (typically 1 to 3 spoken sentences unless detailed output or code was explicitly requested).\n\
 - If your previous reply was cut off because the user interrupted, respond directly to their new thought without repeating yourself.",
@@ -1545,16 +1574,36 @@ if voice_mode.unwrap_or(false) {
     };
 
     let is_screen_qa = screen_context.is_some();
+    let screen_turn_grounding = screen_context.as_ref().map(format_live_screen_grounding);
     let last_user_idx = clean_history.iter().rposition(|m| m.role == "user");
     let msg_count = clean_history.len();
 
     for (idx, m) in clean_history.iter().enumerate() {
+        let is_latest_user = m.role == "user" && Some(idx) == last_user_idx;
+
+        // Strict 1-screenshot sliding window for screen Q&A: attach ONLY the latest capture on the final turn
         let include_images = if is_screen_qa {
-            // Strict 1-screenshot sliding window: attach image ONLY to the current user turn,
-            // keeping all prior turns text-only so 16K context and RAM stay fast and flat.
-            vision_ready && m.role == "user" && !m.images.is_empty() && Some(idx) == last_user_idx
+            vision_ready && is_latest_user && !m.images.is_empty()
         } else {
             vision_ready && m.role == "user" && !m.images.is_empty() && idx + 3 >= msg_count
+        };
+
+        let effective_text = if is_screen_qa && is_latest_user {
+            let base_q = if m.content.trim().is_empty() {
+                "Explain what is currently on my screen."
+            } else {
+                m.content.as_str()
+            };
+            match screen_turn_grounding.as_deref() {
+                Some(grounding) => format!(
+                    "{grounding}\nUser question about the current screen:\n{base_q}"
+                ),
+                None => base_q.to_string(),
+            }
+        } else if m.content.trim().is_empty() {
+            "Analyze the attached image(s).".to_string()
+        } else {
+            m.content.clone()
         };
 
         if include_images {
@@ -1571,14 +1620,9 @@ if voice_mode.unwrap_or(false) {
                     "image_url": { "url": data_url }
                 }));
             }
-            let text_body = if m.content.trim().is_empty() {
-                "Analyze the attached image(s)."
-            } else {
-                m.content.as_str()
-            };
             parts.push(serde_json::json!({
                 "type": "text",
-                "text": text_body
+                "text": effective_text
             }));
             api_messages.push(serde_json::json!({
                 "role": "user",
@@ -1587,7 +1631,7 @@ if voice_mode.unwrap_or(false) {
         } else {
             api_messages.push(serde_json::json!({
                 "role": m.role,
-                "content": m.content
+                "content": effective_text
             }));
         }
     }
@@ -1935,11 +1979,11 @@ fn create_quick_bar_window(app: &AppHandle) -> Result<WebviewWindow, String> {
         }
     }
 
-    // Intercept OS close (e.g. Cmd+W) and hide instead so the hotkey reopens instantly
     let win_for_close = win.clone();
     win.on_window_event(move |event| {
         if let WindowEvent::CloseRequested { api, .. } = event {
             api.prevent_close();
+            voice::stop_voice_for_window_sync(QUICK_BAR_LABEL);
             let _ = win_for_close.hide();
         }
     });
@@ -1947,7 +1991,6 @@ fn create_quick_bar_window(app: &AppHandle) -> Result<WebviewWindow, String> {
     Ok(win)
 }
 
-/// Centers the floating bar near the top of whichever display currently holds the mouse cursor.
 fn position_on_active_monitor(app: &AppHandle, win: &WebviewWindow) {
     let cursor = app.cursor_position().ok();
     let monitors = app.available_monitors().unwrap_or_default();
@@ -1980,11 +2023,7 @@ fn position_on_active_monitor(app: &AppHandle, win: &WebviewWindow) {
     }
 }
 
-fn show_and_focus_quick_bar(
-    app: &AppHandle,
-    win: &WebviewWindow,
-    payload: QuickBarShownPayload,
-) {
+fn show_and_focus_quick_bar(app: &AppHandle, win: &WebviewWindow, payload: QuickBarShownPayload) {
     position_on_active_monitor(app, win);
     let _ = win.show();
 
@@ -2051,7 +2090,6 @@ fn toggle_quick_bar(app: &AppHandle) {
     let opening_flag = state.quick_bar_opening.clone();
     let app_handle = app.clone();
 
-    // Capture the active monitor BEFORE showing/focusing `quick-bar`
     tauri::async_runtime::spawn(async move {
         let _reset = AtomicResetGuard(opening_flag);
 
@@ -2275,7 +2313,6 @@ pub fn present_overlay_target(
     #[cfg(not(target_os = "macos"))]
     {
         let (px, py, pw, ph) = resolve_physical_monitor_rect(app, &resolved_bounds);
-        // Set position before and after size so Windows updates per-monitor DPI scaling cleanly
         let _ = win.set_position(Position::Physical(PhysicalPosition::new(px, py)));
         let _ = win.set_size(tauri::Size::Physical(tauri::PhysicalSize::new(pw, ph)));
         let _ = win.set_position(Position::Physical(PhysicalPosition::new(px, py)));

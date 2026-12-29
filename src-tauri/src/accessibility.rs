@@ -11,7 +11,8 @@ use tauri::AppHandle;
 
 const MAX_INTERACTIVE_ELEMENTS: usize = 75;
 /// Element cap when the caller also asked for on-screen text ("show me / click <label>").
-/// That list is matched by label in the app and never sent to the model, so it can be larger.
+/// The app matches labels against the whole list; the assistant's screen tools show the model
+/// only the most relevant part of it (see `screen_tools`), so it can be larger.
 const MAX_ELEMENTS_WITH_TEXT: usize = 240;
 const MIN_AX_ELEMENTS_BEFORE_OCR: usize = 5;
 const MAX_LABEL_CHARS: usize = 76;
@@ -55,7 +56,9 @@ pub struct UiElement {
     pub label: String,
     pub bounds: LogicalRect,
     pub norm_bounds: NormalizedRect,
-    pub source: String, // "ax" | "ocr"
+    /// "ax" | "ocr". Lines read by OCR have role "text" (or "link" for a web address): they are
+    /// words on the screen, not controls.
+    pub source: String,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub focused: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -276,21 +279,57 @@ fn inspect_monitor_inner(
     })
 }
 
+/// `[12] button "Export" | [14] input "Filename"`, controls first. Lines of text read from the
+/// screen follow in their own section, so a model never mistakes a heading or a sentence for a
+/// button: `TEXT ON SCREEN (not controls): [3] text "Welcome back"`.
 pub fn format_elements_compact_index(elements: &[UiElement]) -> String {
-    elements
+    let entry = |el: &UiElement| {
+        let clean_label = el
+            .label
+            .replace('"', "'")
+            .replace('|', "/")
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        format!("[{}] {} \"{}\"", el.id, el.role, clean_label)
+    };
+    let controls: Vec<String> = elements
         .iter()
-        .map(|el| {
-            let clean_label = el
-                .label
-                .replace('"', "'")
-                .replace('|', "/")
-                .split_whitespace()
-                .collect::<Vec<_>>()
-                .join(" ");
-            format!("[{}] {} \"{}\"", el.id, el.role, clean_label)
-        })
-        .collect::<Vec<_>>()
-        .join(" | ")
+        .filter(|el| el.role != "text")
+        .map(|el| entry(el))
+        .collect();
+    let text: Vec<String> = elements
+        .iter()
+        .filter(|el| el.role == "text")
+        .map(|el| entry(el))
+        .collect();
+
+    let mut out = controls.join(" | ");
+    if !text.is_empty() {
+        if !out.is_empty() {
+            out.push('\n');
+        }
+        out.push_str("TEXT ON SCREEN (not controls): ");
+        out.push_str(&text.join(" | "));
+    }
+    out
+}
+
+/// How useful an element is in a list given to the model, from what it is rather than where it
+/// is. Real controls rank above text read from the screen.
+pub(crate) fn listing_relevance(el: &UiElement) -> f32 {
+    let mut score = role_relevance(&el.role);
+    if el.focused {
+        score += 35.0;
+    }
+    if el.source == "ax" {
+        score += 10.0;
+    }
+    let char_len = el.label.chars().count();
+    if (2..=48).contains(&char_len) && default_label_for_role(&el.role) != Some(el.label.as_str()) {
+        score += 9.0;
+    }
+    score
 }
 
 // ---------------- FILTERING, DEDUPLICATION, RANKING & OCR FALLBACK ----------------
@@ -385,10 +424,26 @@ fn labels_equivalent(a: &str, b: &str) -> bool {
 fn role_specificity(role: &str) -> i32 {
     match role {
         "password_input" | "input" | "dropdown" | "checkbox" | "radio" => 5,
-        "tab" | "menu_item" => 4,
+        // A file or folder item is what a list row in Finder stands for.
+        "tab" | "menu_item" | "file" | "folder" => 4,
         "button" | "link" => 3,
         "list_row" => 1,
+        "text" => 0,
         _ => 2,
+    }
+}
+
+/// The part of an element's relevance that comes from its role alone.
+fn role_relevance(role: &str) -> f32 {
+    match role {
+        "input" | "password_input" | "dropdown" | "checkbox" | "radio" => 28.0,
+        "tab" | "menu_item" => 24.0,
+        "button" => 20.0,
+        "file" | "folder" => 18.0,
+        "list_row" => 16.0,
+        "link" => 15.0,
+        "text" => 8.0,
+        _ => 14.0,
     }
 }
 
@@ -471,7 +526,14 @@ fn filter_and_dedupe_candidates(
                     && (labels_equivalent(&cand.label, &existing.label) || size_ratio >= 0.58));
 
             if is_duplicate {
-                if candidate_quality(&cand) > candidate_quality(existing) {
+                // Text read from the screen never stands in for a real control: the control
+                // knows its role and can be pressed reliably, the line of text cannot.
+                let replace = match (cand.source, existing.source) {
+                    ("ocr", "ax") => false,
+                    ("ax", "ocr") => true,
+                    _ => candidate_quality(&cand) > candidate_quality(existing),
+                };
+                if replace {
                     *existing = cand;
                 }
                 continue 'outer;
@@ -494,14 +556,7 @@ fn base_relevance_score(
     if c.source == "ax" {
         score += 10.0;
     }
-    score += match c.role.as_str() {
-        "input" | "password_input" | "dropdown" | "checkbox" | "radio" => 28.0,
-        "tab" | "menu_item" => 24.0,
-        "button" => 20.0,
-        "link" => 15.0,
-        "list_row" => 12.0,
-        _ => 14.0,
-    };
+    score += role_relevance(&c.role);
 
     let char_len = c.label.chars().count();
     if (2..=48).contains(&char_len) && default_label_for_role(&c.role) != Some(c.label.as_str()) {
@@ -638,6 +693,14 @@ fn build_ocr_fallback_candidates_from_opt(
         }
     };
 
+    // The capture picks its display on its own. If it took a different display than the one
+    // whose controls were read, its text boxes would be mapped onto the wrong screen: drop them.
+    if let Some(shot_monitor) = shot.monitor_bounds.as_ref() {
+        if !same_display(shot_monitor, monitor) {
+            return Ok((Vec::new(), String::new()));
+        }
+    }
+
     // Small UI text reads far more reliably from the full-resolution capture. Boxes are
     // normalised to the image, so either source maps to the same screen coordinates.
     let ocr_source: &[u8] = if prefer_hi_res_text {
@@ -656,13 +719,15 @@ fn build_ocr_fallback_candidates_from_opt(
             let lw = (b.w as f64) * monitor.width;
             let lh = (b.h as f64) * monitor.height;
             let trimmed = b.text.trim();
+            // A line read from the screen is text, not a control; only a web address is
+            // treated as a link.
             let inferred_role = if trimmed.starts_with("http://")
                 || trimmed.starts_with("https://")
                 || trimmed.starts_with("www.")
             {
                 "link"
             } else {
-                "button"
+                "text"
             };
 
             RawUiCandidate {
@@ -694,6 +759,15 @@ fn build_ocr_fallback_candidates_from_opt(
     }
 
     Ok((all_candidates, shot.frontmost_app.clone()))
+}
+
+/// True when two monitor rectangles describe the same display (allowing for rounding).
+fn same_display(a: &MonitorLogicalBounds, b: &MonitorLogicalBounds) -> bool {
+    const TOLERANCE: f64 = 2.0;
+    (a.x - b.x).abs() <= TOLERANCE
+        && (a.y - b.y).abs() <= TOLERANCE
+        && (a.width - b.width).abs() <= TOLERANCE
+        && (a.height - b.height).abs() <= TOLERANCE
 }
 
 fn group_ocr_boxes_into_targets(mut boxes: Vec<OcrBox>) -> Vec<OcrBox> {
@@ -847,6 +921,15 @@ mod macos_ax {
             name_utf8: *const c_char,
             out_name: *mut *mut c_char,
             out_pid: *mut c_int,
+            out_partial: *mut c_int,
+        ) -> c_int;
+        fn macos_ax_open_element(
+            pid: c_int,
+            x: f64,
+            y: f64,
+            w: f64,
+            h: f64,
+            allow_risky: c_int,
         ) -> c_int;
     }
 
@@ -935,13 +1018,50 @@ mod macos_ax {
         }
     }
 
+    /// Opens the file, folder or item at `rect`. `Ok` says how: "ax_open" or "double_click".
+    pub fn open_element(
+        pid: u32,
+        rect: LogicalRect,
+        allow_risky: bool,
+    ) -> Result<&'static str, &'static str> {
+        let Ok(pid) = c_int::try_from(pid) else {
+            return Err("invalid_target");
+        };
+        let code = unsafe {
+            macos_ax_open_element(
+                pid,
+                rect.x,
+                rect.y,
+                rect.width,
+                rect.height,
+                c_int::from(allow_risky),
+            )
+        };
+        match code {
+            3 => Ok("ax_open"),
+            2 => Ok("double_click"),
+            // An application, installer, disk image or script: not opened without the user's yes.
+            -9 => Err("needs_confirmation"),
+            -1 => Err("accessibility_permission"),
+            -2 => Err("covered_by_local_desk"),
+            -3 => Err("invalid_target"),
+            -4 => Err("disabled"),
+            -5 => Err("covered_by_other_window"),
+            -6 => Err("not_frontmost"),
+            _ => Err("failed"),
+        }
+    }
+
     pub fn open_application(name: &str) -> Result<super::OpenedApp, super::OpenAppError> {
         let Ok(c_name) = CString::new(name) else {
             return Err(super::OpenAppError::NotFound);
         };
         let mut out_name: *mut c_char = std::ptr::null_mut();
         let mut out_pid: c_int = 0;
-        let code = unsafe { macos_open_application(c_name.as_ptr(), &mut out_name, &mut out_pid) };
+        let mut out_partial: c_int = 0;
+        let code = unsafe {
+            macos_open_application(c_name.as_ptr(), &mut out_name, &mut out_pid, &mut out_partial)
+        };
         let reported = if out_name.is_null() {
             String::new()
         } else {
@@ -959,6 +1079,7 @@ mod macos_ax {
                     reported
                 },
                 pid: u32::try_from(out_pid).unwrap_or(0),
+                partial: out_partial != 0,
             }),
             -8 => Err(super::OpenAppError::Ambiguous(reported)),
             _ => Err(super::OpenAppError::NotFound),
@@ -1106,6 +1227,8 @@ fn platform_activate_element(_pid: u32, _rect: LogicalRect) -> ElementActivation
 pub(crate) struct OpenedApp {
     pub name: String,
     pub pid: u32,
+    /// The name asked for was not an exact match; `name` is the closest installed app.
+    pub partial: bool,
 }
 
 pub(crate) enum OpenAppError {
@@ -1179,6 +1302,27 @@ pub(crate) fn mouse_click_blocking(
     {
         let _ = (pid, rect, right_button, click_count);
         ElementActivationResult::failed("unsupported_platform")
+    }
+}
+
+/// Opens the file, folder or other item shown at `rect` (global logical points) in the app with
+/// process id `pid`, the way a double click would. Applications, installers, disk images and
+/// scripts are opened only with `allow_risky`; otherwise the reason is "needs_confirmation".
+/// `Ok` says how it was opened: "ax_open" or "double_click". The caller decides whether opening
+/// is allowed at all.
+pub(crate) fn open_element_blocking(
+    pid: u32,
+    rect: LogicalRect,
+    allow_risky: bool,
+) -> Result<&'static str, &'static str> {
+    #[cfg(target_os = "macos")]
+    {
+        macos_ax::open_element(pid, rect, allow_risky)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (pid, rect, allow_risky);
+        Err("unsupported_platform")
     }
 }
 
@@ -1884,5 +2028,120 @@ mod tests {
         assert_eq!(grouped.len(), 2);
         assert_eq!(grouped[0].text, "Save Changes");
         assert_eq!(grouped[1].text, "Cancel");
+    }
+
+    fn candidate(
+        role: &str,
+        label: &str,
+        bounds: LogicalRect,
+        depth: usize,
+        source: &'static str,
+    ) -> RawUiCandidate {
+        RawUiCandidate {
+            role: role.into(),
+            label: label.into(),
+            bounds,
+            depth,
+            source,
+            focused: false,
+            is_secure: false,
+        }
+    }
+
+    #[test]
+    fn text_read_from_the_screen_never_replaces_a_real_control() {
+        let mon = dummy_monitor();
+        let row_bounds = LogicalRect {
+            x: 40.0,
+            y: 200.0,
+            width: 260.0,
+            height: 26.0,
+        };
+        // A deep sidebar row scores low on its own; the OCR line on top of it must not win.
+        let ax_row = candidate("list_row", "Shared with me 3 items", row_bounds, 20, "ax");
+        let ocr_line = candidate(
+            "text",
+            "Shared with me",
+            LogicalRect {
+                x: 48.0,
+                y: 203.0,
+                width: 230.0,
+                height: 20.0,
+            },
+            1,
+            "ocr",
+        );
+        let kept = filter_and_dedupe_candidates(vec![ax_row.clone(), ocr_line.clone()], &mon, None);
+        assert_eq!(kept.len(), 1);
+        assert_eq!(kept[0].source, "ax");
+        assert_eq!(kept[0].role, "list_row");
+
+        // The same the other way round: a control found after the text replaces it.
+        let kept = filter_and_dedupe_candidates(vec![ocr_line, ax_row], &mon, None);
+        assert_eq!(kept.len(), 1);
+        assert_eq!(kept[0].source, "ax");
+    }
+
+    fn ui_element(id: usize, role: &str, label: &str, source: &str) -> UiElement {
+        UiElement {
+            id,
+            role: role.into(),
+            label: label.into(),
+            bounds: LogicalRect {
+                x: 10.0,
+                y: 20.0 * id as f64,
+                width: 100.0,
+                height: 18.0,
+            },
+            norm_bounds: NormalizedRect {
+                x: 0.0,
+                y: 0.0,
+                width: 0.0,
+                height: 0.0,
+            },
+            source: source.into(),
+            focused: false,
+            is_secure: false,
+        }
+    }
+
+    #[test]
+    fn screen_text_is_listed_apart_from_the_controls() {
+        let elements = vec![
+            ui_element(1, "text", "Welcome back", "ocr"),
+            ui_element(2, "button", "Export", "ax"),
+            ui_element(3, "text", "Say \"hi\" | bye", "ocr"),
+            ui_element(4, "link", "https://example.com", "ocr"),
+        ];
+        assert_eq!(
+            format_elements_compact_index(&elements),
+            "[2] button \"Export\" | [4] link \"https://example.com\"\nTEXT ON SCREEN (not controls): [1] text \"Welcome back\" | [3] text \"Say 'hi' / bye\""
+        );
+
+        let only_controls = vec![ui_element(1, "button", "Export", "ax")];
+        assert_eq!(format_elements_compact_index(&only_controls), "[1] button \"Export\"");
+
+        let only_text = vec![ui_element(1, "text", "Hello", "ocr")];
+        assert_eq!(
+            format_elements_compact_index(&only_text),
+            "TEXT ON SCREEN (not controls): [1] text \"Hello\""
+        );
+
+        // Controls are worth more in a list than text, and files more than plain rows.
+        let file = listing_relevance(&ui_element(1, "file", "report.pdf", "ax"));
+        let row = listing_relevance(&ui_element(2, "list_row", "report.pdf", "ax"));
+        let text = listing_relevance(&ui_element(3, "text", "report.pdf", "ocr"));
+        assert!(file >= row && row > text);
+    }
+
+    #[test]
+    fn displays_are_compared_with_rounding_slack() {
+        let main = dummy_monitor();
+        let mut nearly = dummy_monitor();
+        nearly.width += 0.5;
+        assert!(same_display(&main, &nearly));
+        let mut other = dummy_monitor();
+        other.x = 1440.0;
+        assert!(!same_display(&main, &other));
     }
 }

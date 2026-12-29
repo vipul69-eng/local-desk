@@ -68,6 +68,11 @@ export interface UiChatMessage {
   images?: string[];
   screenApp?: string;
   toolSteps?: ToolStep[];
+  /**
+   * Written by the app itself after carrying out a screen command ("show me…", "click…"),
+   * not by the model. Shown in the chat but left out of what is sent to the model.
+   */
+  localAction?: boolean;
 }
 
 export interface StoredChatThread {
@@ -267,4 +272,20 @@ export interface VoiceTtsStatePayload {
 export interface VoiceErrorPayload {
   windowLabel: string;
   message: string;
+}
+
+/** Result of pressing an on-screen element after the user asked for it ("click it"). */
+export interface ElementActivationResult {
+  ok: boolean;
+  method: "accessibility_press" | "mouse_click" | "press_unconfirmed" | "none" | string;
+  reason?:
+    | "accessibility_permission"
+    | "covered_by_local_desk"
+    | "covered_by_other_window"
+    | "disabled"
+    | "invalid_target"
+    | "unsupported_platform"
+    | "not_allowed"
+    | "failed"
+    | string;
 }

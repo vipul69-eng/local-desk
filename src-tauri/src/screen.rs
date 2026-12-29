@@ -216,7 +216,8 @@ pub struct SetOfMarkCapturePayload {
     pub captured_at_ms: i64,
 }
 
-/// Formats `[12] button "Export" | [14] input "Filename"` for Set-of-Mark prompts.
+/// Formats `[12] button "Export" | [14] input "Filename"` for Set-of-Mark prompts. Lines of text
+/// read from the screen follow in their own "TEXT ON SCREEN (not controls)" section.
 pub fn format_som_compact_index(elements: &[crate::accessibility::UiElement]) -> String {
     crate::accessibility::format_elements_compact_index(elements)
 }

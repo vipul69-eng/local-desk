@@ -14,6 +14,7 @@ import type {
   UiChatMessage,
 } from "../types";
 import { MarkdownMessage } from "./MarkdownMessage";
+import { VoiceLiveBar } from "./VoiceLiveBar";
 
 const QUICK_WIDTH = 640;
 const SEE_SCREEN_STORAGE_KEY = "local_desk_quickbar_see_screen";
@@ -186,17 +187,21 @@ export function QuickBarView() {
   const createdAtRef = useRef<number>(Date.now());
   const activeReqRef = useRef<string | null>(null);
   const messagesRef = useRef<UiChatMessage[]>([]);
+  const pendingImagesRef = useRef(pendingImages);
   const pinnedRef = useRef(false);
   const streamingRef = useRef(false);
   const seeScreenRef = useRef(seeScreen);
   const screenCaptureRef = useRef<ScreenCapturePayload | null>(screenCapture);
   const permissionMissingRef = useRef(permissionMissing);
   const allowOnlineRef = useRef(allowOnline);
+  const ttsEnabledLatestRef = useRef(false);
+  const prepareSpeechRef = useRef<(msgId?: string) => void>(() => {});
   const openingSettingsRef = useRef(false);
   const inputRef = useRef<HTMLTextAreaElement | null>(null);
   const cardRef = useRef<HTMLDivElement | null>(null);
   const scrollEndRef = useRef<HTMLDivElement | null>(null);
 
+  pendingImagesRef.current = pendingImages;
   pinnedRef.current = pinned;
   streamingRef.current = isStreaming;
   seeScreenRef.current = seeScreen;
@@ -204,14 +209,37 @@ export function QuickBarView() {
   permissionMissingRef.current = permissionMissing;
   allowOnlineRef.current = allowOnline;
 
+  const interruptActiveStream = useCallback(() => {
+    const cancelledId = activeReqRef.current;
+    activeReqRef.current = null;
+    streamingRef.current = false;
+    setIsStreaming(false);
+    void invoke("stop_chat_stream").catch(() => {});
+
+    if (cancelledId) {
+      setMessages((prev) => {
+        const cleaned = prev.filter(
+          (m) => !(m.id === cancelledId && m.role === "assistant" && m.content.trim().length === 0)
+        );
+        messagesRef.current = cleaned;
+        return cleaned;
+      });
+    }
+  }, []);
+
   const submitPrompt = useCallback(
     async (rawPrompt: string, fromVoice: boolean) => {
       const trimmed = rawPrompt.trim();
+
+      if (streamingRef.current) {
+        if (!fromVoice) return;
+        interruptActiveStream();
+      }
+
       let activeScreen =
         seeScreenRef.current && !permissionMissingRef.current ? screenCaptureRef.current : null;
 
-      // On every spoken turn while See Screen is active, capture a fresh frame of the active monitor
-      // so the assistant sees whichever window/menu the user just navigated to.
+      // Refresh active monitor snapshot on every spoken turn while See Screen is on
       if (fromVoice && seeScreenRef.current && !permissionMissingRef.current) {
         setIsCapturingScreen(true);
         try {
@@ -228,15 +256,12 @@ export function QuickBarView() {
         }
       }
 
-      if (
-        (!trimmed && pendingImages.length === 0 && !activeScreen) ||
-        streamingRef.current
-      ) {
+      const imgsSnapshot = pendingImagesRef.current;
+      if (!trimmed && imgsSnapshot.length === 0 && !activeScreen) {
         return;
       }
 
       setErrorText(null);
-      voice.resetSpeechTurn();
 
       const isScreenTurn = Boolean(activeScreen);
       const promptText =
@@ -248,7 +273,7 @@ export function QuickBarView() {
       const currentTurnImages =
         isScreenTurn && activeScreen
           ? [activeScreen.imageDataUrl]
-          : pendingImages.map((img) => img.dataUrl);
+          : imgsSnapshot.map((img) => img.dataUrl);
 
       const screenContext: ScreenTurnContext | null =
         isScreenTurn && activeScreen
@@ -273,6 +298,8 @@ export function QuickBarView() {
         toolSteps: [],
       };
 
+      prepareSpeechRef.current(assistantId);
+
       const prior = messagesRef.current
         .filter((m) => m.content.trim().length > 0 || (m.images && m.images.length > 0))
         .map((m) => (isScreenTurn ? { ...m, images: undefined } : m));
@@ -293,6 +320,7 @@ export function QuickBarView() {
       setInput("");
       setPendingImages([]);
       activeReqRef.current = assistantId;
+      streamingRef.current = true;
       const nextMsgs = [...prior, userMsg, assistantPlaceholder];
       messagesRef.current = nextMsgs;
       setMessages(nextMsgs);
@@ -315,35 +343,46 @@ export function QuickBarView() {
           language: "English",
           userName: storedUserName || null,
           screenContext,
-          voiceMode: fromVoice || voice.ttsEnabled,
+          voiceMode: fromVoice || ttsEnabledLatestRef.current,
         });
       } catch (err) {
-        activeReqRef.current = null;
-        setIsStreaming(false);
+        if (activeReqRef.current === assistantId) {
+          activeReqRef.current = null;
+          streamingRef.current = false;
+          setIsStreaming(false);
+        }
         setErrorText(String(err));
       }
     },
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-    [pendingImages]
+    [interruptActiveStream]
   );
+
+  const lastMsg = messages.length > 0 ? messages[messages.length - 1] : null;
+  const hasStreamingText = Boolean(
+    isStreaming && lastMsg?.role === "assistant" && lastMsg.content.length > 0
+  );
+  const activeToolLabel =
+    isStreaming && lastMsg?.role === "assistant"
+      ? lastMsg.toolSteps?.find((s) => s.status === "running")?.label ?? null
+      : null;
 
   const voice = useLocalVoice({
     windowLabel: "quick-bar",
     languageName: "English",
     isStreaming,
+    isCapturingScreen,
+    hasStreamingText,
     onFinalTranscript: (transcript) => {
       void submitPrompt(transcript, true);
     },
-    onInterruptStream: () => {
-      activeReqRef.current = null;
-      streamingRef.current = false;
-      void invoke("stop_chat_stream");
-      setIsStreaming(false);
-    },
+    onInterruptStream: interruptActiveStream,
   });
 
+  ttsEnabledLatestRef.current = voice.ttsEnabled || voice.isCallActive;
+  prepareSpeechRef.current = voice.prepareTurnForSpeech;
+
   const voiceActiveRef = useRef(false);
-  voiceActiveRef.current = voice.isListening || voice.isSpeaking || voice.handsFree;
+  voiceActiveRef.current = voice.isCallActive || voice.isListening || voice.isSpeaking;
 
   const refreshScreenCapture = useCallback(async (promptPermission = false) => {
     setIsCapturingScreen(true);
@@ -396,24 +435,24 @@ export function QuickBarView() {
     };
   }, []);
 
-  // Auto-size the OS window to fit compact bar, screen/voice strips, permission banners, or chat pane
+  // Auto-size the OS window to fit compact bar, live voice bar, screen strip, or chat pane
   useEffect(() => {
     const hasConversation = messages.length > 0 || Boolean(errorText) || Boolean(voice.voiceError);
     const hasImages = pendingImages.length > 0;
     const showScreenPermBanner = seeScreen && permissionMissing;
     const showVoicePermBanner = Boolean(voice.missingPermission);
     const showScreenBar = seeScreen && !permissionMissing;
-    const showVoiceStrip = voice.isListening || Boolean(voice.liveTranscript);
+    const showVoiceLiveBar = voice.phase !== "idle";
 
     let targetHeight = 124;
     if (optionsOpen) targetHeight += 320;
     if (hasConversation) {
-      targetHeight = 510;
+      targetHeight = showVoiceLiveBar ? 545 : 510;
     } else {
       if (showScreenPermBanner) targetHeight += 72;
-      if (showVoicePermBanner) targetHeight += 68;
+      if (showVoicePermBanner) targetHeight += 74;
       if (showScreenBar) targetHeight += 52;
-      if (showVoiceStrip) targetHeight += 40;
+      if (showVoiceLiveBar) targetHeight += 56;
       if (hasImages) targetHeight += 64;
     }
 
@@ -430,8 +469,7 @@ export function QuickBarView() {
     screenCapture,
     isCapturingScreen,
     voice.missingPermission,
-    voice.isListening,
-    voice.liveTranscript,
+    voice.phase,
     voice.voiceError,
   ]);
 
@@ -441,14 +479,14 @@ export function QuickBarView() {
     }
   }, [messages, showFullChat]);
 
-  // Feed streaming assistant tokens into sentence-by-sentence TTS
+  // Stream completed clauses into TTS during active turns
   useEffect(() => {
-    if (!voice.ttsEnabled || messages.length === 0) return;
+    if ((!voice.ttsEnabled && !voice.isCallActive) || messages.length === 0) return;
     const last = messages[messages.length - 1];
     if (last.role === "assistant" && last.content) {
-      voice.feedAssistantStream(last.content, !isStreaming);
+      voice.feedAssistantStream(last.content, !isStreaming, last.id);
     }
-  }, [messages, isStreaming, voice.ttsEnabled, voice.feedAssistantStream]);
+  }, [messages, isStreaming, voice.ttsEnabled, voice.isCallActive, voice.feedAssistantStream]);
 
   useEffect(() => {
     let disposed = false;
@@ -457,8 +495,7 @@ export function QuickBarView() {
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === "Escape") {
         e.preventDefault();
-        void voice.cancelListening();
-        void voice.stopSpeaking();
+        void voice.endCall();
         if (streamingRef.current) {
           void invoke("stop_chat_stream");
         }
@@ -501,7 +538,7 @@ export function QuickBarView() {
           void voice.checkPermissions(false);
           return;
         }
-        // Keep Quick Bar open while listening, speaking, or in Hands-Free screen co-pilot mode!
+        // Keep Quick Bar open while Live Voice Chat is active so you can navigate other apps!
         if (
           !focused &&
           !pinnedRef.current &&
@@ -554,6 +591,7 @@ export function QuickBarView() {
         if (error) setErrorText(error);
         if (done) {
           activeReqRef.current = null;
+          streamingRef.current = false;
           setIsStreaming(false);
         }
       });
@@ -638,8 +676,7 @@ export function QuickBarView() {
   }
 
   async function handleOpenInFullWindow() {
-    void voice.cancelListening();
-    void voice.stopSpeaking();
+    await voice.endCall();
 
     const nonEmpty = messagesRef.current.filter((m) => m.content.trim().length > 0);
     if (nonEmpty.length === 0) {
@@ -686,12 +723,9 @@ export function QuickBarView() {
   }
 
   function handleClear() {
-    void voice.cancelListening();
-    void voice.stopSpeaking();
+    void voice.endCall();
     if (isStreaming) {
-      activeReqRef.current = null;
-      void invoke("stop_chat_stream");
-      setIsStreaming(false);
+      interruptActiveStream();
     }
     threadIdRef.current = crypto.randomUUID();
     createdAtRef.current = Date.now();
@@ -712,7 +746,7 @@ export function QuickBarView() {
   const lastAssistant = [...messages].reverse().find((m) => m.role === "assistant" && m.content);
   const latestUserIndex = messages.reduce(
     (latestIndex, message, index) => (message.role === "user" ? index : latestIndex),
-    -1,
+    -1
   );
   const visibleMessages = showFullChat ? messages : messages.slice(Math.max(0, latestUserIndex));
 
@@ -765,12 +799,12 @@ export function QuickBarView() {
                     type="button"
                     className="quickbar-option-row"
                     onClick={() => void voice.toggleHandsFree()}
-                    aria-pressed={voice.handsFree}
+                    aria-pressed={voice.isCallActive}
                   >
                     <QuickBarIcon name="mic" size={15} />
-                    <span>Hands-free voice</span>
+                    <span>Live voice chat</span>
                     <span className="quickbar-option-status">
-                      {voice.handsFree ? "On" : "Off"}
+                      {voice.isCallActive ? "On" : "Off"}
                     </span>
                   </button>
                   <button
@@ -843,8 +877,7 @@ export function QuickBarView() {
               type="button"
               className="quickbar-icon-btn quickbar-header-icon"
               onClick={() => {
-                void voice.cancelListening();
-                void voice.stopSpeaking();
+                void voice.endCall();
                 void invoke("hide_quick_bar");
               }}
               title="Hide (Esc)"
@@ -890,7 +923,11 @@ export function QuickBarView() {
                   ? "Microphone access needed"
                   : "Speech Recognition access needed"}
               </strong>
-              <span>Enable access in System Settings for local voice chat & screen guidance.</span>
+              <span>
+                {voice.permissionDeniedHint && voice.missingPermission === "speech"
+                  ? "Enable in System Settings (run tauri dev from Terminal.app if VS Code suppressed the prompt)."
+                  : "Enable access in System Settings for live voice chat & screen guidance."}
+              </span>
             </div>
             <div className="quickbar-permission-actions">
               <button
@@ -903,7 +940,7 @@ export function QuickBarView() {
               <button
                 type="button"
                 className="quickbar-text-btn"
-                onClick={() => void voice.checkPermissions(false)}
+                onClick={() => void voice.checkPermissions(true)}
               >
                 Retry
               </button>
@@ -962,25 +999,22 @@ export function QuickBarView() {
           </div>
         )}
 
-        {/* Live Voice Listening & Partial Transcript Strip */}
-        {(voice.isListening || voice.liveTranscript) && (
-          <div className="voice-listening-strip">
-            <span
-              className="voice-level-dot"
-              style={{ transform: `scale(${1 + voice.micLevel * 0.65})` }}
-            />
-            <span className="voice-listening-text">
-              {voice.liveTranscript || "Listening... speak naturally (pauses auto-send)"}
-            </span>
-            <button
-              type="button"
-              className="quickbar-text-btn"
-              onClick={() => void voice.cancelListening()}
-            >
-              Cancel
-            </button>
-          </div>
-        )}
+        {/* Full-Duplex Live Voice Bar */}
+        <VoiceLiveBar
+          compact
+          phase={voice.phase}
+          micLevel={voice.micLevel}
+          liveTranscript={voice.liveTranscript}
+          justInterrupted={voice.justInterrupted}
+          activeToolLabel={activeToolLabel}
+          onSendNow={() => void voice.commitUtteranceNow()}
+          onQuietSpeech={() => {
+            void voice.stopSpeaking();
+            if (isStreaming) interruptActiveStream();
+          }}
+          onToggleMute={() => void voice.toggleMute()}
+          onEndCall={() => void voice.endCall()}
+        />
 
         {/* Pasted Clipboard Screenshot Previews */}
         {pendingImages.length > 0 && (
@@ -1002,18 +1036,18 @@ export function QuickBarView() {
           </div>
         )}
 
-        {/* Quick Prompt Row with Mic + Send */}
+        {/* Quick Prompt Row with Live Voice Mic + Send */}
         <div className="quickbar-input-row">
           <textarea
             ref={inputRef}
             rows={1}
             className="quickbar-input"
             placeholder={
-              voice.isListening
-                ? "Listening... click mic to send immediately"
+              voice.isCallActive
+                ? "Live voice active — talk anytime or type a message..."
                 : activeScreenReady && screenCapture
                 ? `Talk or ask about ${screenCapture.frontmostApp} on your screen...`
-                : "Ask Local Desk, tap the mic to talk, or paste a screenshot..."
+                : "Ask Local Desk, tap the mic for live voice, or paste a screenshot..."
             }
             value={input}
             autoFocus
@@ -1029,18 +1063,24 @@ export function QuickBarView() {
 
           <button
             type="button"
-            className={`voice-mic-btn ${voice.isListening ? "is-listening" : ""}`}
+            className={`voice-mic-btn ${voice.isCallActive ? "is-listening" : ""}`}
             onClick={() => void voice.toggleListening()}
             style={
-              voice.isListening
+              voice.isCallActive && voice.phase === "listening"
                 ? {
                     boxShadow: `0 0 0 ${Math.round(3 + voice.micLevel * 7)}px rgba(239, 68, 68, 0.22)`,
                   }
                 : undefined
             }
-            title={voice.isListening ? "Stop & send voice prompt" : "Talk to Local Desk"}
-            aria-label={voice.isListening ? "Stop voice input" : "Start voice input"}
-            aria-pressed={voice.isListening}
+            title={
+              voice.isCallActive
+                ? voice.liveTranscript
+                  ? "Send spoken sentence now"
+                  : "End live voice chat"
+                : "Start live two-way voice chat"
+            }
+            aria-label={voice.isCallActive ? "End live voice chat" : "Start live voice chat"}
+            aria-pressed={voice.isCallActive}
           >
             <QuickBarIcon name="mic" size={15} />
           </button>
@@ -1050,10 +1090,8 @@ export function QuickBarView() {
               type="button"
               className="quickbar-send-btn"
               onClick={() => {
-                activeReqRef.current = null;
                 void voice.stopSpeaking();
-                void invoke("stop_chat_stream");
-                setIsStreaming(false);
+                interruptActiveStream();
               }}
               title="Stop"
               aria-label="Stop response"

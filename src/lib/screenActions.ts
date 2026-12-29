@@ -5,20 +5,28 @@
  * Nothing in this file touches the screen. It only decides what the user asked for and which
  * detected element matches, so it can be unit-tested without the app running.
  *
- * Safety rule encoded here: a click intent is only ever produced from the user's own words.
- * Assistant replies can cause a highlight (see `extractQuotedLabels`) but never a click.
+ * Safety rules encoded here: a click intent is only ever produced from the user's own words, and
+ * the local shortcut only acts on a control whose name is exactly what the user said
+ * (`pickExactControl`). What an assistant reply merely mentions is never outlined or pressed.
  */
-import type { LogicalRect, MonitorLogicalBounds, UiElement } from "../types";
+import type { LogicalRect, MonitorLogicalBounds, ScreenAgentAction, UiElement } from "../types";
 
 // ---------------- INTENT PARSING ----------------
 
 export type ScreenIntent =
-  /** "show me the Export button", "where is Settings" — highlight only, never click. */
-  | { kind: "show"; target: string; roleHint: string | null }
+  /**
+   * "show me the Export button", "where is Settings" — highlight only, never click.
+   * `target` is the name without a trailing role word ("export"); `spoken` keeps the words the
+   * user said ("export button", "copy link"), so a role word only counts as one when it fits
+   * the element it is matched against (`isExactLabel`).
+   */
+  | { kind: "show"; target: string; spoken: string; roleHint: string | null }
   /** "click Export", "open the File menu" — press the named element. */
   | {
       kind: "click";
       target: string;
+      /** As for "show": the name with any role word the user said still on it. */
+      spoken: string;
       roleHint: string | null;
       /**
        * Softer verbs ("open", "select", "go to") are common in ordinary conversation, so they
@@ -31,8 +39,10 @@ export type ScreenIntent =
   /**
    * "click it" (explicit) or "yes" (not explicit) after something was highlighted.
    * `saidClick`: the verb was click / press / tap, as opposed to "open it" or "select that".
+   * `wantsOpen`: the verb was "open". A click only selects a file or folder, so opening one is
+   * left to the assistant's open tool.
    */
-  | { kind: "click-pending"; explicit: boolean; saidClick: boolean }
+  | { kind: "click-pending"; explicit: boolean; saidClick: boolean; wantsOpen: boolean }
   /** "the other one" / "not that one" — move the highlight to the next match. */
   | { kind: "next-match" }
   /** "hide the highlight" (explicit) or "no" / "never mind" right after being asked. */
@@ -339,10 +349,19 @@ function stripTrailingFillers(input: string): string {
 
 interface CleanTarget {
   label: string;
+  /**
+   * The same words before a trailing role noun was cut off: "copy link" stays "copy link" here
+   * while `label` becomes "copy". Whether "link" was a role word or part of the name can only be
+   * decided against a real element.
+   */
+  spoken: string;
   roleHint: string | null;
 }
 
-/** Turns "the big Export button" into `{ label: "big export", roleHint: "button" }`. */
+/**
+ * Turns "the big Export button" into
+ * `{ label: "big export", spoken: "big export button", roleHint: "button" }`.
+ */
 function cleanTarget(rest: string): CleanTarget | null {
   let t = rest.trim();
   let roleHint: string | null = null;
@@ -366,6 +385,7 @@ function cleanTarget(rest: string): CleanTarget | null {
 
   t = stripLeadingWords(t);
   t = t.replace(/ (?:is|are)(?: located| at)?$/, "").trim();
+  const spoken = t;
 
   const roleTail = t.match(TRAILING_ROLE_NOUN);
   if (roleTail && roleTail[1].trim().length > 0) {
@@ -375,7 +395,7 @@ function cleanTarget(rest: string): CleanTarget | null {
 
   t = t.trim();
   if (!/[\p{L}\p{N}]/u.test(t)) return null;
-  return { label: t, roleHint };
+  return { label: t, spoken, roleHint };
 }
 
 const CLICK_WITH_TARGET =
@@ -424,7 +444,7 @@ export function parseScreenIntent(raw: string): ScreenIntent | null {
   }
 
   if (s === "click") {
-    return { kind: "click-pending", explicit: true, saidClick: true };
+    return { kind: "click-pending", explicit: true, saidClick: true, wantsOpen: false };
   }
   const pendingClick = s.match(CLICK_PENDING);
   if (pendingClick) {
@@ -432,10 +452,11 @@ export function parseScreenIntent(raw: string): ScreenIntent | null {
       kind: "click-pending",
       explicit: true,
       saidClick: CONFIDENT_CLICK_VERBS.has(pendingClick[1]),
+      wantsOpen: pendingClick[1] === "open",
     };
   }
   if (AFFIRMATIVES.has(base) || AFFIRMATIVES.has(s)) {
-    return { kind: "click-pending", explicit: false, saidClick: false };
+    return { kind: "click-pending", explicit: false, saidClick: false, wantsOpen: false };
   }
 
   const click = s.match(CLICK_WITH_TARGET);
@@ -454,6 +475,7 @@ export function parseScreenIntent(raw: string): ScreenIntent | null {
     return {
       kind: "click",
       target: target.label,
+      spoken: target.spoken,
       roleHint: target.roleHint,
       soft: !CONFIDENT_CLICK_VERBS.has(verb),
       saidClick: verb === "click",
@@ -470,7 +492,12 @@ export function parseScreenIntent(raw: string): ScreenIntent | null {
     const words = target.label.split(" ");
     if (words.length > MAX_TARGET_WORDS) return null;
     if (NON_ELEMENT_STARTS.has(words[0])) return null;
-    return { kind: "show", target: target.label, roleHint: target.roleHint };
+    return {
+      kind: "show",
+      target: target.label,
+      spoken: target.spoken,
+      roleHint: target.roleHint,
+    };
   }
 
   return null;
@@ -484,8 +511,6 @@ export const SHOW_MIN_SCORE = 0.72;
 export const CLICK_MIN_SCORE = 0.8;
 /** Minimum score to act at all on softer verbs such as "open" or "select". */
 export const CLICK_SOFT_MIN_SCORE = 0.9;
-/** Minimum score for the assistant's own reply to trigger a highlight. */
-export const GUIDE_MIN_SCORE = 0.9;
 /** Matches within this distance of the best one count as "also could be it". */
 export const AMBIGUITY_MARGIN = 0.04;
 
@@ -719,6 +744,124 @@ export function topCandidates(matches: ElementMatch[], minScore: number): Elemen
   return matches.filter((m) => m.score >= minScore && m.rank >= best.rank - AMBIGUITY_MARGIN);
 }
 
+// ---------------- EXACT NAMES (THE LOCAL SHORTCUT) ----------------
+
+const LEADING_ARTICLES = new Set(["the", "a", "an"]);
+
+/**
+ * Role words that people and apps put after a name ("the Export button", "Settings tab"). One is
+ * dropped only when it describes the element being compared, on the user's side as much as on
+ * the label: a button called "New tab" is not a button called "New", and "copy link" said to a
+ * button called "Copy" names a different control.
+ */
+function roleWordFits(word: string, role: string): boolean {
+  switch (word) {
+    case "button":
+      return role === "button";
+    case "link":
+      return role === "link";
+    case "tab":
+      return role === "tab";
+    case "menu":
+    case "item":
+      return role === "menu_item" || role === "dropdown";
+    case "field":
+      return role === "input" || role === "password_input";
+    case "icon":
+      return true;
+    default:
+      return false;
+  }
+}
+
+/** The words of a name without a leading article or trailing role words. Never empties it. */
+function nameCore(tokens: string[], role: string): string[] {
+  let start = 0;
+  let end = tokens.length;
+  while (end - start > 1 && LEADING_ARTICLES.has(tokens[start])) start++;
+  while (end - start > 1 && roleWordFits(tokens[end - 1], role)) end--;
+  return tokens.slice(start, end);
+}
+
+function sameWords(a: string[], b: string[]): boolean {
+  if (a.length === 0 || b.length === 0) return false;
+  return a.join(" ") === b.join(" ") || a.join("") === b.join("");
+}
+
+/**
+ * Does `label` (on an element of kind `role`) carry exactly the name the user said?
+ *
+ * Ignored: case, accents, punctuation such as a trailing "…" or ":", spacing ("signin" is
+ * "Sign in"), a leading "the", and a trailing role word that describes this element ("the
+ * Settings tab" for a tab). Nothing else is: a word one letter off or a plural ("share" and
+ * "Shared", "print" and "Paint") names a different control, and so does a role word that does
+ * not fit ("copy link" is not a button called "Copy"). Choosing between near misses is left to
+ * the assistant, which sees the whole list.
+ *
+ * Pass the words as the user said them (`ScreenIntent.spoken`), not the parser's `target`, which
+ * already had a trailing role word cut off without knowing the element.
+ */
+export function isExactLabel(request: string, label: string, role = ""): boolean {
+  const said = tokenizeLabel(request);
+  const named = tokenizeLabel(label);
+  if (sameWords(said, named)) return true;
+  return sameWords(nameCore(said, role), nameCore(named, role));
+}
+
+/**
+ * A control the app may point at or press by itself: found through Accessibility, and not a line
+ * of text read off the screen image (role "text"), which is never a control.
+ */
+export function isScreenControl(element: UiElement): boolean {
+  return element.source === "ax" && element.role !== "text";
+}
+
+export interface ExactControlPick {
+  element: UiElement;
+  /** Controls with the same name that the role word ("the Delete *button*") set aside. */
+  others: UiElement[];
+}
+
+/**
+ * The one control whose name is exactly `target`, for "show me X" / "click X" without asking the
+ * model. `null` when there is none, or several and the role word does not single one out; the
+ * request then goes to the assistant. `roleHint` only breaks ties: it never rules out the only
+ * exact match, and never lets a near miss in. `target` should be the words as said
+ * (`ScreenIntent.spoken`), so "copy link" never picks a button called "Copy".
+ */
+export function pickExactControl(
+  elements: UiElement[],
+  target: string,
+  roleHint: string | null
+): ExactControlPick | null {
+  const exact = elements.filter(
+    (el) => isScreenControl(el) && isExactLabel(target, el.label, el.role)
+  );
+  if (exact.length === 1) return { element: exact[0], others: [] };
+  if (exact.length === 0 || !roleHint) return null;
+
+  const fitting = exact.filter(
+    (el) => (el.role === "password_input" ? "input" : el.role) === roleHint
+  );
+  if (fitting.length !== 1) return null;
+  return { element: fitting[0], others: exact.filter((el) => el !== fitting[0]) };
+}
+
+/**
+ * Whether the quick bar may press an element of this role itself ("click X", "click it", a
+ * "yes" to its own offer). `false` sends the words to the assistant instead.
+ *
+ * Text read off the screen is not a control. A file or folder is never pressed here: pressing
+ * uses the element's own Accessibility action, which on a file item is often "open" (Finder
+ * items may have no other), so the item would open, while one click must only select it. The
+ * assistant selects it with the pointer, or opens it with its open tool, which checks for apps,
+ * installers and scripts first. "open it" on a list row goes to that open tool too.
+ */
+export function mayPressLocally(role: string, wantsOpen: boolean): boolean {
+  if (role === "text" || role === "file" || role === "folder") return false;
+  return !(wantsOpen && role === "list_row");
+}
+
 // ---------------- WORDING HELPERS ----------------
 
 /** "at the top right", "in the middle" — where a rectangle sits on its monitor, for speech. */
@@ -744,29 +887,6 @@ export function displayLabel(label: string, maxChars = 42): string {
   const clean = label.replace(/\s+/g, " ").trim();
   if (clean.length <= maxChars) return clean;
   return `${clean.slice(0, maxChars - 1).trimEnd()}…`;
-}
-
-/**
- * Pulls out the control names an assistant reply mentions — text in "quotes", **bold** or
- * `code` — so the first one that exists on screen can be highlighted as the next step.
- */
-export function extractQuotedLabels(text: string, maxLabels = 6): string[] {
-  const found: string[] = [];
-  const seen = new Set<string>();
-  const pattern =
-    /"([^"\n]{1,48})"|\u201c([^\u201d\n]{1,48})\u201d|\*\*([^*\n]{1,48})\*\*|`([^`\n]{1,48})`/g;
-
-  let m: RegExpExecArray | null;
-  while ((m = pattern.exec(text)) !== null && found.length < maxLabels) {
-    const rawLabel = (m[1] ?? m[2] ?? m[3] ?? m[4] ?? "").trim().replace(/[.,:;!?]+$/, "");
-    const tokens = tokenizeLabel(rawLabel);
-    if (tokens.length === 0 || tokens.length > 5) continue;
-    const key = tokens.join(" ");
-    if (seen.has(key)) continue;
-    seen.add(key);
-    found.push(rawLabel);
-  }
-  return found;
 }
 
 function centerOf(rect: LogicalRect): { x: number; y: number } {
@@ -882,10 +1002,49 @@ export const screenReplies = {
 export const screenHints = {
   offerClick: `Say "click it"`,
   offerClickOrNext: `Say "click it" or "the other one"`,
-  confirmSpot: `Is this it? Say "click it"`,
-  nextStep: "Next step",
+  confirmSpot: `Say "yes" to press it`,
   clicking: "Clicking",
   clicked: "Clicked",
   failed: "Couldn't click",
   here: "Here",
 };
+
+// ---------------- WHAT THE ASSISTANT DID ----------------
+
+export interface AgentActionView {
+  style: "guide" | "pilot" | "confirm";
+  /** Tooltip next to the outline. */
+  hint: string;
+  /** A short pulse for a finished click, rather than an outline that lingers. */
+  brief: boolean;
+  /**
+   * Whether "it" refers to this control afterwards, so an explicit "click it" can press it.
+   * A bare "yes" never presses anything the assistant outlined: the app did not offer that
+   * click itself, so the answer goes back to the assistant.
+   */
+  remember: boolean;
+}
+
+/** How an action the assistant took with its screen tools is shown on screen. */
+export function agentActionView(kind: ScreenAgentAction["kind"], role: string): AgentActionView {
+  switch (kind) {
+    case "clicked":
+      return { style: "pilot", hint: screenHints.clicked, brief: true, remember: false };
+    case "failed":
+      return { style: "confirm", hint: screenHints.failed, brief: false, remember: true };
+    case "confirm":
+      // The assistant wanted to press something that sends, pays for or deletes, and asked
+      // first. It is only outlined. The user's answer goes back to the assistant, where the
+      // approval covers exactly that one press, so nothing here may press it.
+      return { style: "confirm", hint: screenHints.confirmSpot, brief: false, remember: false };
+    case "highlight":
+    default:
+      return {
+        style: "guide",
+        // Text read off the screen is not a control, so it is not offered for a click.
+        hint: role === "text" ? screenHints.here : screenHints.offerClick,
+        brief: false,
+        remember: true,
+      };
+  }
+}

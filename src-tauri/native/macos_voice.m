@@ -146,6 +146,9 @@ static int normalize_speech_status(SFSpeechRecognizerAuthorizationStatus st) {
 @property (nonatomic, strong) AVSpeechSynthesizer *synthesizer;
 @property (nonatomic, strong) NSMutableSet<AVSpeechUtterance *> *activeUtteranceSet;
 @property (nonatomic, assign) BOOL isSynthesizerSpeaking;
+// Monotonic TTS turn counter. A stop raises it; any speak request carrying an older epoch
+// (e.g. a chunk that was already in flight when the user barged in) is dropped.
+@property (nonatomic, assign) uint64_t ttsEpoch;
 @end
 
 @implementation LocalDeskVoiceController
@@ -642,7 +645,7 @@ static int normalize_speech_status(SFSpeechRecognizerAuthorizationStatus st) {
 
     run_on_main_sync(^{
         if (interruptTts) {
-            [self stopSpeakingForBargeIn:NO];
+            [self stopSpeakingForBargeIn:NO epoch:0];
         }
 
         if (self.isListening &&
@@ -775,12 +778,20 @@ static int normalize_speech_status(SFSpeechRecognizerAuthorizationStatus st) {
 - (void)speakText:(NSString *)text
            locale:(NSString *)bcp47
         interrupt:(BOOL)interrupt
-   rateMultiplier:(float)rateMultiplier {
+   rateMultiplier:(float)rateMultiplier
+            epoch:(uint64_t)epoch {
     NSString *trimmed = [text stringByTrimmingCharactersInSet:
         [NSCharacterSet whitespaceAndNewlineCharacterSet]];
     if (trimmed.length == 0) return;
 
     dispatch_block_t block = ^{
+        if (epoch != 0) {
+            if (epoch < self.ttsEpoch) {
+                // Stale chunk from an interrupted/stopped turn: never resume speaking it.
+                return;
+            }
+            self.ttsEpoch = epoch;
+        }
         [self cancelPendingPostTtsFlushOnMain];
         [self ensureSynthesizerOnMain];
 
@@ -791,9 +802,10 @@ static int normalize_speech_status(SFSpeechRecognizerAuthorizationStatus st) {
             }
         }
 
-        if (!self.isSynthesizerSpeaking) {
+        // Only reset the recognizer window when nobody is mid-sentence. If the user has already
+        // barged in, keep their captured words instead of wiping them when a new reply starts.
+        if (!self.isSynthesizerSpeaking && !self.bargeInUnlockedCurrentUtterance) {
             self.latestTranscript = @"";
-            self.bargeInUnlockedCurrentUtterance = NO;
         }
         self.utteranceTouchedTts = YES;
         self.isSynthesizerSpeaking = YES;
@@ -832,8 +844,11 @@ static int normalize_speech_status(SFSpeechRecognizerAuthorizationStatus st) {
     }
 }
 
-- (void)stopSpeakingForBargeIn:(BOOL)forBargeIn {
+- (void)stopSpeakingForBargeIn:(BOOL)forBargeIn epoch:(uint64_t)epoch {
     dispatch_block_t block = ^{
+        if (epoch > self.ttsEpoch) {
+            self.ttsEpoch = epoch;
+        }
         [self cancelPendingPostTtsFlushOnMain];
 
         BOOL hadActive = (self.activeUtteranceSet.count > 0) ||
@@ -1053,7 +1068,8 @@ void macos_voice_speak(
     const char *text_utf8,
     const char *lang_utf8,
     bool interrupt,
-    float rate_multiplier
+    float rate_multiplier,
+    uint64_t epoch
 ) {
     if (!text_utf8) return;
     @autoreleasepool {
@@ -1063,13 +1079,15 @@ void macos_voice_speak(
         [[LocalDeskVoiceController shared] speakText:text
                                               locale:bcp47
                                            interrupt:interrupt ? YES : NO
-                                      rateMultiplier:rate_multiplier];
+                                      rateMultiplier:rate_multiplier
+                                               epoch:epoch];
     }
 }
 
-void macos_voice_stop_speaking(bool for_barge_in) {
+void macos_voice_stop_speaking(bool for_barge_in, uint64_t epoch) {
     @autoreleasepool {
-        [[LocalDeskVoiceController shared] stopSpeakingForBargeIn:for_barge_in ? YES : NO];
+        [[LocalDeskVoiceController shared] stopSpeakingForBargeIn:for_barge_in ? YES : NO
+                                                            epoch:epoch];
     }
 }
 

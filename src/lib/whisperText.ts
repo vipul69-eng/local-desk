@@ -98,11 +98,158 @@ export function isLikelyInvented(text: string, voicedMs: number): boolean {
 }
 
 /**
+ * File extensions people say out loud when they name a file ("report dot pdf"). Only these are
+ * joined, so ordinary sentences that happen to contain the word "dot" stay as they were.
+ */
+const SPOKEN_FILE_EXTENSIONS = new Set([
+  "pdf",
+  "doc",
+  "docx",
+  "txt",
+  "md",
+  "csv",
+  "xls",
+  "xlsx",
+  "ppt",
+  "pptx",
+  "png",
+  "jpg",
+  "jpeg",
+  "gif",
+  "heic",
+  "mp3",
+  "mp4",
+  "mov",
+  "zip",
+  "json",
+  "html",
+  "key",
+  "pages",
+  "numbers",
+]);
+
+/**
+ * Words that never end a file name. "Click the dot key" is about a key, not a file called "the.key",
+ * and "save it as dot pdf" names a file type, not a file called "as.pdf". Command words and
+ * modifier keys are here too: "open dot zip" or "hit command dot key" must not become a request
+ * for a file called "open.zip" or "command.key".
+ */
+const NOT_A_FILE_NAME = new Set([
+  // Articles, possessives, pronouns and quantifiers.
+  "a",
+  "an",
+  "the",
+  "this",
+  "that",
+  "these",
+  "those",
+  "my",
+  "your",
+  "our",
+  "their",
+  "his",
+  "her",
+  "its",
+  "it",
+  "them",
+  "me",
+  "any",
+  "each",
+  "every",
+  "all",
+  "some",
+  "only",
+  "just",
+  // Conjunctions and prepositions.
+  "and",
+  "or",
+  "of",
+  "to",
+  "in",
+  "into",
+  "on",
+  "onto",
+  "at",
+  "for",
+  "with",
+  "from",
+  "by",
+  "as",
+  "called",
+  "named",
+  "is",
+  "was",
+  // Commands that come right before a file type ("open dot zip", "type dot html").
+  "open",
+  "show",
+  "find",
+  "save",
+  "export",
+  "rename",
+  "delete",
+  "type",
+  "press",
+  "hit",
+  "tap",
+  "click",
+  "select",
+  // Modifier keys ("hit command dot key" is a key press).
+  "command",
+  "cmd",
+  "control",
+  "ctrl",
+  "option",
+  "alt",
+  "shift",
+  "fn",
+]);
+
+/** A spoken extension, possibly followed by sentence punctuation ("pdf." or "PDF?"). */
+const EXTENSION_WORD = /^([\p{L}\p{N}]+)([^\p{L}\p{N}]*)$/u;
+/** The word before "dot" must end in a letter or digit to be the end of a file name. */
+const ENDS_LIKE_A_NAME = /[\p{L}\p{N}]$/u;
+
+/**
+ * Turns spoken file names into written ones: "open report dot pdf" becomes "open report.pdf",
+ * so the name can be matched against what is on screen. Whisper writes out what it hears, and
+ * without this the request would look for a file called "report" and something called "pdf".
+ */
+export function joinSpokenFileNames(text: string): string {
+  const words = text.trim().split(/\s+/).filter(Boolean);
+  if (words.length < 3) return text;
+
+  const out: string[] = [];
+  let changed = false;
+  for (let i = 0; i < words.length; i++) {
+    const word = words[i];
+    const prev = out[out.length - 1];
+    const next = i + 1 < words.length ? words[i + 1] : undefined;
+    if (word.toLowerCase() === "dot" && prev !== undefined && next !== undefined) {
+      const ext = EXTENSION_WORD.exec(next);
+      if (
+        ext &&
+        SPOKEN_FILE_EXTENSIONS.has(ext[1].toLowerCase()) &&
+        ENDS_LIKE_A_NAME.test(prev) &&
+        !NOT_A_FILE_NAME.has(prev.toLowerCase())
+      ) {
+        // Spoken words carry no case; Whisper may write "PDF", but file names use "pdf".
+        out[out.length - 1] = `${prev}.${ext[1].toLowerCase()}${ext[2]}`;
+        i += 1;
+        changed = true;
+        continue;
+      }
+    }
+    out.push(word);
+  }
+  return changed ? out.join(" ") : text;
+}
+
+/**
  * What the user said, or "" if the transcript holds no real speech.
  * Pass `voicedMs` as 0 when it is unknown; duration-based checks are then skipped.
  */
 export function normalizeWhisperTranscript(raw: string, voicedMs: number): string {
   const spoken = stripNonSpeech(raw);
   if (!spoken || isLikelyInvented(spoken, voicedMs)) return "";
-  return spoken;
+  return joinSpokenFileNames(spoken);
 }

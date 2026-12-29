@@ -3,6 +3,8 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { getCurrentWindow, LogicalSize } from "@tauri-apps/api/window";
 import { useLocalVoice } from "../hooks/useLocalVoice";
+import { useScreenActions } from "../hooks/useScreenActions";
+import { parseScreenIntent, screenReplies } from "../lib/screenActions";
 import type {
   ChatStreamPayload,
   QuickBarShownPayload,
@@ -212,6 +214,23 @@ export function QuickBarView() {
   const ttsEnabledLatestRef = useRef(false);
   const prepareSpeechRef = useRef<(msgId?: string) => void>(() => {});
   const openingSettingsRef = useRef(false);
+  /** A click can move focus to the other app; keep the bar (and its reply) visible until then. */
+  const keepOpenUntilRef = useRef(0);
+  /** The reply currently streaming answers a question about the screen. */
+  const screenTurnReqRef = useRef<string | null>(null);
+  /** Whether the app is talking right now, and until when its echo could still arrive. */
+  const appSpeakingRef = useRef(false);
+  const appSpeechEchoUntilRef = useRef(0);
+
+  const {
+    handleUtterance: handleScreenUtterance,
+    guideFromAssistantReply,
+    clear: clearScreenActions,
+  } = useScreenActions();
+  const guideFromReplyRef = useRef(guideFromAssistantReply);
+  guideFromReplyRef.current = guideFromAssistantReply;
+  const clearScreenActionsRef = useRef(clearScreenActions);
+  clearScreenActionsRef.current = clearScreenActions;
   const inputRef = useRef<HTMLTextAreaElement | null>(null);
   const cardRef = useRef<HTMLDivElement | null>(null);
   const scrollEndRef = useRef<HTMLDivElement | null>(null);
@@ -252,6 +271,24 @@ export function QuickBarView() {
     }
   }, []);
 
+  /** Adds a turn the app answered itself (a screen command), and reads the answer aloud. */
+  const appendLocalExchange = useCallback((userText: string, replyText: string) => {
+    const assistantId = crypto.randomUUID();
+    prepareSpeechRef.current(assistantId);
+
+    const prior = messagesRef.current.filter(
+      (m) => m.content.trim().length > 0 || (m.images && m.images.length > 0)
+    );
+    const next: UiChatMessage[] = [
+      ...prior,
+      { id: crypto.randomUUID(), role: "user", content: userText, localAction: true },
+      { id: assistantId, role: "assistant", content: replyText, localAction: true },
+    ];
+    messagesRef.current = next;
+    setMessages(next);
+    setErrorText(null);
+  }, []);
+
   const submitPrompt = useCallback(
     async (rawPrompt: string, fromVoice: boolean) => {
       const trimmed = rawPrompt.trim();
@@ -259,6 +296,58 @@ export function QuickBarView() {
       if (streamingRef.current) {
         if (!fromVoice) return;
         interruptActiveStream();
+      }
+
+      // "Show me Export", "click it", "click Export": the app carries these out itself, and
+      // only on the user's own words. Anything else, or anything it cannot find on screen,
+      // falls through to the assistant below.
+      if (trimmed && pendingImagesRef.current.length === 0) {
+        if (
+          seeScreenRef.current &&
+          !permissionMissingRef.current &&
+          (fromVoice || !screenDismissedRef.current)
+        ) {
+          const appJustSpoke =
+            appSpeakingRef.current || Date.now() < appSpeechEchoUntilRef.current;
+          const recentlySpokenByApp =
+            fromVoice && appJustSpoke
+              ? [...messagesRef.current].reverse().find((m) => m.role === "assistant")?.content
+              : undefined;
+
+          let handledLocally = false;
+          if (parseScreenIntent(trimmed) !== null) {
+            // Show "looking at your screen" while the screen is read, same as a normal capture.
+            keepOpenUntilRef.current = Number.POSITIVE_INFINITY;
+            setIsCapturingScreen(true);
+            isCapturingScreenRef.current = true;
+            try {
+              const outcome = await handleScreenUtterance(trimmed, { recentlySpokenByApp });
+              handledLocally = outcome.handled;
+              if (outcome.handled) {
+                setInput("");
+                if (outcome.reply) appendLocalExchange(trimmed, outcome.reply);
+              }
+            } catch {
+              handledLocally = false;
+            } finally {
+              keepOpenUntilRef.current = handledLocally ? Date.now() + 1500 : 0;
+              setIsCapturingScreen(false);
+              isCapturingScreenRef.current = false;
+            }
+          }
+          if (handledLocally) return;
+        } else if (!seeScreenRef.current) {
+          const intent = parseScreenIntent(trimmed);
+          const wantsClick =
+            intent !== null &&
+            (intent.kind === "click" || intent.kind === "click-pending") &&
+            intent.saidClick;
+          if (wantsClick) {
+            setInput("");
+            appendLocalExchange(trimmed, screenReplies.needsSeeScreen());
+            return;
+          }
+        }
       }
 
       const wantsLiveScreen =
@@ -345,13 +434,16 @@ export function QuickBarView() {
       };
 
       prepareSpeechRef.current(assistantId);
+      screenTurnReqRef.current = isScreenTurn ? assistantId : null;
 
       const prior = messagesRef.current
         .filter((m) => m.content.trim().length > 0 || (m.images && m.images.length > 0))
         .map((m) => (isScreenTurn ? { ...m, images: undefined } : m));
 
       const historyForApi = [
-        ...prior.map(({ role, content, images, screenApp }) => ({
+        // Turns the app answered itself are not the model's words; keeping them out stops the
+        // model from imitating them ("Done, … is clicked") when it cannot click anything.
+        ...prior.filter((m) => !m.localAction).map(({ role, content, images, screenApp }) => ({
           role,
           content:
             isScreenTurn && role === "user" && screenApp
@@ -403,7 +495,7 @@ export function QuickBarView() {
         setErrorText(String(err));
       }
     },
-    [applyFreshCapture, interruptActiveStream]
+    [appendLocalExchange, applyFreshCapture, handleScreenUtterance, interruptActiveStream]
   );
 
   const lastMsg = messages.length > 0 ? messages[messages.length - 1] : null;
@@ -432,6 +524,15 @@ export function QuickBarView() {
 
   const voiceActiveRef = useRef(false);
   voiceActiveRef.current = voice.isCallActive || voice.isListening || voice.isSpeaking;
+
+  // Remember when the app last spoke: for a few seconds afterwards the microphone may still
+  // deliver its echo, and that must never be taken as a command to click.
+  if (voice.isSpeaking) {
+    appSpeakingRef.current = true;
+  } else if (appSpeakingRef.current) {
+    appSpeakingRef.current = false;
+    appSpeechEchoUntilRef.current = Date.now() + 4000;
+  }
 
   const refreshScreenCapture = useCallback(
     async (promptPermission = false) => {
@@ -557,11 +658,13 @@ export function QuickBarView() {
   useEffect(() => {
     let disposed = false;
     let focusRefreshTimer: ReturnType<typeof setTimeout> | null = null;
+    let blurHideTimer: ReturnType<typeof setTimeout> | null = null;
     const unsubs: Array<() => void> = [];
 
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === "Escape") {
         e.preventDefault();
+        clearScreenActionsRef.current();
         void voice.endCall();
         if (streamingRef.current) {
           void invoke("stop_chat_stream");
@@ -631,13 +734,28 @@ export function QuickBarView() {
           return;
         }
         // Keep Quick Bar open while Live Voice Chat is active so you can navigate other apps!
-        if (
-          !focused &&
+        const mayAutoHide = () =>
           !pinnedRef.current &&
           !streamingRef.current &&
           !voiceActiveRef.current &&
-          !openingSettingsRef.current
-        ) {
+          !openingSettingsRef.current;
+
+        if (Date.now() < keepOpenUntilRef.current) {
+          // Focus left because the app just clicked something for the user. Leave the reply up
+          // for a moment, then tidy away if they have not come back to the bar.
+          if (blurHideTimer) clearTimeout(blurHideTimer);
+          blurHideTimer = setTimeout(() => {
+            blurHideTimer = null;
+            if (!disposed && !document.hasFocus() && mayAutoHide()) {
+              clearScreenActionsRef.current();
+              void invoke("hide_quick_bar");
+            }
+          }, 4500);
+          return;
+        }
+
+        if (!focused && mayAutoHide()) {
+          clearScreenActionsRef.current();
           void invoke("hide_quick_bar");
         }
       });
@@ -685,6 +803,17 @@ export function QuickBarView() {
           activeReqRef.current = null;
           streamingRef.current = false;
           setIsStreaming(false);
+
+          // The assistant just explained something on screen: point at the first control it
+          // named, if that control is really there. This only highlights; it never clicks.
+          if (!error && screenTurnReqRef.current === request_id && seeScreenRef.current) {
+            screenTurnReqRef.current = null;
+            setTimeout(() => {
+              if (disposed || streamingRef.current || !seeScreenRef.current) return;
+              const reply = messagesRef.current.find((m) => m.id === request_id)?.content ?? "";
+              if (reply.trim()) void guideFromReplyRef.current(reply);
+            }, 80);
+          }
         }
       });
       if (disposed) return unStream();
@@ -695,6 +824,7 @@ export function QuickBarView() {
     return () => {
       disposed = true;
       if (focusRefreshTimer) clearTimeout(focusRefreshTimer);
+      if (blurHideTimer) clearTimeout(blurHideTimer);
       window.removeEventListener("keydown", onKeyDown);
       unsubs.forEach((fn) => fn());
     };
@@ -716,6 +846,7 @@ export function QuickBarView() {
     void invoke("set_quick_bar_see_screen", { enabled: next }).catch(() => {});
 
     if (!next) {
+      clearScreenActions();
       setScreenCapture(null);
       screenCaptureRef.current = null;
       setPermissionMissing(false);
@@ -773,6 +904,7 @@ export function QuickBarView() {
   }
 
   async function handleOpenInFullWindow() {
+    clearScreenActions();
     await voice.endCall();
 
     const nonEmpty = messagesRef.current.filter((m) => m.content.trim().length > 0);
@@ -820,6 +952,7 @@ export function QuickBarView() {
   }
 
   function handleClear() {
+    clearScreenActions();
     void voice.endCall();
     if (isStreaming) {
       interruptActiveStream();
@@ -1002,6 +1135,7 @@ export function QuickBarView() {
               type="button"
               className="quickbar-icon-btn quickbar-header-icon"
               onClick={() => {
+                clearScreenActions();
                 void voice.endCall();
                 void invoke("hide_quick_bar");
               }}
@@ -1222,7 +1356,7 @@ export function QuickBarView() {
               className="quickbar-input"
               placeholder={
                 activeScreenReady && screenCapture
-                  ? `Talk or ask about ${screenCapture.frontmostApp} on your screen...`
+                  ? `Ask about ${screenCapture.frontmostApp}, or say "show me…" or "click…"`
                   : "Ask Local Desk, tap the mic for live voice, or paste a screenshot..."
               }
               value={input}

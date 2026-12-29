@@ -144,8 +144,9 @@ pub async fn inspect_active_ui(
 }
 
 /// Presses the control at `rect` (global logical points, as reported by `inspect_active_ui`) in
-/// the app with process id `pid`. Only called for a click the user asked for in their own words;
-/// the model has no tool that reaches this.
+/// the app with process id `pid`. This is the path for a click the user asked for directly
+/// ("click it", "click Export"). The assistant's own clicks go through `screen_tools`, which
+/// applies its own checks before calling `activate_element_blocking`.
 #[tauri::command]
 pub async fn activate_screen_element(
     window: tauri::WebviewWindow,
@@ -178,6 +179,19 @@ pub async fn activate_screen_element(
         result.reason.as_deref().unwrap_or("-")
     );
     Ok(result)
+}
+
+/// Blocking. Lists the controls of the frontmost window on `target_mon`.
+pub(crate) fn inspect_monitor_blocking(
+    target_mon: &ResolvedMonitor,
+    include_text: bool,
+) -> Result<UiInspectionResult, String> {
+    inspect_monitor_inner(target_mon, None, include_text)
+}
+
+/// Blocking. Presses the control at `rect`. The caller decides whether that is allowed.
+pub(crate) fn activate_element_blocking(pid: u32, rect: LogicalRect) -> ElementActivationResult {
+    platform_activate_element(pid, rect)
 }
 
 pub(crate) fn inspect_monitor_with_capture(

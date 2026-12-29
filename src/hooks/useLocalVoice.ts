@@ -480,6 +480,14 @@ export function useLocalVoice({
   const spokenCursorRef = useRef(0);
   const firstClauseInTurnRef = useRef(true);
   const interruptedTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  // Bumped on every stop / new turn so in-flight TTS chunks from an interrupted turn are dropped natively.
+  const ttsEpochRef = useRef(1);
+  // Assistant messages the user talked over: never resume reading them aloud.
+  const staleSpeechMsgIdsRef = useRef<Set<string>>(new Set());
+  // Last echo-free text heard while the user was interrupting, plus how many leading
+  // words of the raw transcript were TTS echo. Used so the interruption is never lost.
+  const lastCleanPartialRef = useRef("");
+  const echoPrefixWordsRef = useRef(0);
 
   ttsEnabledRef.current = ttsEnabled;
   isCallActiveRef.current = isCallActive;
@@ -501,13 +509,34 @@ export function useLocalVoice({
     if (isSpeakingRef.current) {
       lastTtsEndedAtRef.current = Date.now();
     }
+    ttsEpochRef.current += 1;
     setIsSpeaking(false);
     isSpeakingRef.current = false;
     if (typeof window !== "undefined" && "speechSynthesis" in window) {
       window.speechSynthesis.cancel();
     }
-    await invoke("stop_speaking", { forBargeIn }).catch(() => {});
+    await invoke("stop_speaking", { forBargeIn, epoch: ttsEpochRef.current }).catch(() => {});
   }, []);
+
+  /** Records the echo-free part of a partial transcript heard while the user is talking over TTS. */
+  const noteCleanPartial = useCallback((heard: string, clean: string) => {
+    const cleanTrim = clean.trim();
+    if (!cleanTrim) return;
+    lastCleanPartialRef.current = cleanTrim;
+    const heardWords = heard.trim().split(/\s+/).filter(Boolean).length;
+    const cleanWords = cleanTrim.split(/\s+/).filter(Boolean).length;
+    echoPrefixWordsRef.current = Math.max(0, heardWords - cleanWords);
+  }, []);
+
+  /**
+   * The user started talking right after TTS finished (inside the echo window). Tell the native
+   * recognizer this utterance is real speech so it does not discard it as speaker echo.
+   */
+  const unlockUserUtterance = useCallback(() => {
+    if (bargeInUnlockedRef.current) return;
+    bargeInUnlockedRef.current = true;
+    void stopSpeaking(true);
+  }, [stopSpeaking]);
 
   const flashInterruptedBadge = useCallback((holdMs = 2400) => {
     setJustInterrupted(true);
@@ -520,6 +549,11 @@ export function useLocalVoice({
   }, []);
 
   const performMidSpeechBargeIn = useCallback(() => {
+    const currentMsg = activeStreamMsgIdRef.current;
+    if (currentMsg && currentMsg !== "__next__") {
+      staleSpeechMsgIdsRef.current.add(currentMsg);
+    }
+    activeStreamMsgIdRef.current = null;
     activeTurnSuppressedRef.current = true;
     bargeInUnlockedRef.current = true;
     void stopSpeaking(true);
@@ -534,6 +568,7 @@ export function useLocalVoice({
       if (activeTurnSuppressedRef.current) return;
       const cleaned = cleanSpeechTextClient(rawChunk);
       if (!cleaned) return;
+      const chunkEpoch = ttsEpochRef.current;
 
       bargeInUnlockedRef.current = false;
       browserTouchedTtsRef.current = true;
@@ -548,9 +583,10 @@ export function useLocalVoice({
           language: languageRef.current,
           interrupt,
           rate: 1.04,
+          epoch: chunkEpoch,
         });
         if (handledNatively) {
-          if (!activeTurnSuppressedRef.current) {
+          if (!activeTurnSuppressedRef.current && chunkEpoch === ttsEpochRef.current) {
             setIsSpeaking(true);
             isSpeakingRef.current = true;
           }
@@ -561,7 +597,7 @@ export function useLocalVoice({
       }
 
       if (typeof window !== "undefined" && "speechSynthesis" in window) {
-        if (activeTurnSuppressedRef.current) return;
+        if (activeTurnSuppressedRef.current || chunkEpoch !== ttsEpochRef.current) return;
         if (interrupt) {
           window.speechSynthesis.cancel();
         }
@@ -604,6 +640,7 @@ export function useLocalVoice({
   );
 
   const prepareTurnForSpeech = useCallback((assistantMessageId?: string) => {
+    ttsEpochRef.current += 1;
     spokenCursorRef.current = 0;
     firstClauseInTurnRef.current = true;
     activeTurnSuppressedRef.current = false;
@@ -623,6 +660,9 @@ export function useLocalVoice({
       }
 
       if (activeStreamMsgIdRef.current === null) {
+        return;
+      }
+      if (messageId && staleSpeechMsgIdsRef.current.has(messageId)) {
         return;
       }
       if (activeStreamMsgIdRef.current === "__next__" && messageId) {
@@ -721,6 +761,7 @@ export function useLocalVoice({
 
   const speakMessageOnce = useCallback(
     async (fullText: string) => {
+      ttsEpochRef.current += 1;
       activeTurnSuppressedRef.current = false;
       bargeInUnlockedRef.current = false;
       spokenTurnHistoryRef.current = "";
@@ -764,8 +805,14 @@ export function useLocalVoice({
       if (!transcript) return;
 
       let finalUserText = transcript;
+      const userInterrupted = bargeInUnlockedRef.current;
+      const heardCleanPartial = lastCleanPartialRef.current;
+      const echoPrefixWords = echoPrefixWordsRef.current;
+      lastCleanPartialRef.current = "";
+      echoPrefixWordsRef.current = 0;
+
       const overlappedTts =
-        bargeInUnlockedRef.current ||
+        userInterrupted ||
         browserTouchedTtsRef.current ||
         isWithinTtsEchoWindow(1650);
 
@@ -777,11 +824,25 @@ export function useLocalVoice({
           true
         );
         if (analysis.isEcho || !analysis.cleanUserText) {
-          bargeInUnlockedRef.current = false;
-          browserTouchedTtsRef.current = false;
-          return;
+          // The user already interrupted with real words (seen in partials). Don't throw their
+          // sentence away just because the final transcript still carries TTS echo.
+          const tailAfterEcho = transcript
+            .split(/\s+/)
+            .slice(echoPrefixWords)
+            .join(" ")
+            .trim();
+          const recovered = userInterrupted && heardCleanPartial
+            ? tailAfterEcho || heardCleanPartial
+            : "";
+          if (!recovered) {
+            bargeInUnlockedRef.current = false;
+            browserTouchedTtsRef.current = false;
+            return;
+          }
+          finalUserText = recovered;
+        } else {
+          finalUserText = analysis.cleanUserText;
         }
-        finalUserText = analysis.cleanUserText;
       }
 
       if (isEndVoiceCallCommand(finalUserText)) {
@@ -936,13 +997,21 @@ export function useLocalVoice({
               return;
             }
             displayClean = analysis.cleanUserText;
-            if (analysis.shouldBargeIn && (isSpeakingRef.current || isStreamingRef.current)) {
-              performMidSpeechBargeIn();
+            if (analysis.shouldBargeIn) {
+              if (isSpeakingRef.current || isStreamingRef.current) {
+                performMidSpeechBargeIn();
+              } else {
+                bargeInUnlockedRef.current = true;
+              }
+            }
+            if (bargeInUnlockedRef.current) {
+              noteCleanPartial(clean, displayClean);
             }
           } else if (isStreamingRef.current) {
             const toks = expandRawWordToTokens(clean);
             if (toks.length >= 2 || STRICT_STOP_INTERJECTIONS.has(toks[0] ?? "")) {
               performMidSpeechBargeIn();
+              noteCleanPartial(clean, clean);
             }
           }
 
@@ -1001,6 +1070,7 @@ export function useLocalVoice({
       checkPermissions,
       dispatchUserUtterance,
       isWithinTtsEchoWindow,
+      noteCleanPartial,
       performMidSpeechBargeIn,
       stopSpeaking,
       windowLabel,
@@ -1154,8 +1224,16 @@ export function useLocalVoice({
             if (analysis.isEcho) {
               return;
             }
-            if (analysis.shouldBargeIn && (isSpeakingRef.current || isStreamingRef.current)) {
-              performMidSpeechBargeIn();
+            if (analysis.shouldBargeIn) {
+              if (isSpeakingRef.current || isStreamingRef.current) {
+                performMidSpeechBargeIn();
+              } else {
+                // TTS just ended and the user is already talking: keep this utterance.
+                unlockUserUtterance();
+              }
+            }
+            if (bargeInUnlockedRef.current) {
+              noteCleanPartial(text, analysis.cleanUserText);
             }
             setLiveTranscript(analysis.cleanUserText);
             return;
@@ -1166,6 +1244,7 @@ export function useLocalVoice({
             const { flatTokens } = tokenizeWithWordMap(text);
             if (flatTokens.length >= 2 || STRICT_STOP_INTERJECTIONS.has(flatTokens[0] ?? "")) {
               performMidSpeechBargeIn();
+              noteCleanPartial(text, text);
             }
           }
 
@@ -1229,7 +1308,9 @@ export function useLocalVoice({
     checkPermissions,
     dispatchUserUtterance,
     isWithinTtsEchoWindow,
+    noteCleanPartial,
     performMidSpeechBargeIn,
+    unlockUserUtterance,
     windowLabel,
   ]);
 

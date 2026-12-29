@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
-import { normalizeWhisperTranscript } from "../lib/whisperText";
+import { joinSpokenFileNames, normalizeWhisperTranscript } from "../lib/whisperText";
 import type {
   SpeechModelProgress,
   SpeechSetupNeed,
@@ -19,6 +19,11 @@ interface UseLocalVoiceOptions {
   isStreaming: boolean;
   isCapturingScreen?: boolean;
   hasStreamingText?: boolean;
+  /**
+   * A request is being prepared (screen read, local screen command) but no reply streams yet.
+   * "Stop", "wait" and ending the call must cancel it too.
+   */
+  isTurnPending?: boolean;
   onFinalTranscript: (transcript: string) => void | Promise<void>;
   onInterruptStream?: () => void;
 }
@@ -34,6 +39,16 @@ interface BrowserSpeechRecognition extends EventTarget {
   onerror: ((event: any) => void) | null;
   onend: (() => void) | null;
 }
+
+/**
+ * After a new turn starts, the previous reply's words still count as the app's own voice for
+ * this long. Audio of it that was still playing, or still being transcribed, at the turn change
+ * must not come back as something the user said.
+ */
+const PREVIOUS_TURN_ECHO_MS = 4000;
+
+/** Replies that must never be read aloud again. Ids are small, but the list is still capped. */
+const STALE_SPEECH_ID_LIMIT = 200;
 
 const STRICT_STOP_INTERJECTIONS = new Set([
   "wait",
@@ -447,12 +462,26 @@ function isConfidentUserSpeech(text: string, spokenReferenceRaw: string, minToke
   return inRef / n <= 0.5;
 }
 
+/**
+ * Raises a window's TTS epoch and returns it. The native side keeps ONE epoch for the whole app
+ * (a stop raises it, older speak requests are dropped), but the main window and the quick bar
+ * each run this hook. Plain per-window counters drift apart, and the window that lags behind then
+ * has all of its speech silently dropped. Tying epochs to the wall clock keeps them comparable:
+ * a turn started in either window outranks any earlier stop from the other one. Strictly
+ * increasing per window even within one millisecond; integers far below 2^53, so they fit u64.
+ */
+function bumpTtsEpoch(epochRef: { current: number }): number {
+  epochRef.current = Math.max(epochRef.current + 1, Date.now());
+  return epochRef.current;
+}
+
 export function useLocalVoice({
   windowLabel,
   languageName,
   isStreaming,
   isCapturingScreen = false,
   hasStreamingText = false,
+  isTurnPending = false,
   onFinalTranscript,
   onInterruptStream,
 }: UseLocalVoiceOptions) {
@@ -490,6 +519,7 @@ export function useLocalVoice({
   const isListeningRef = useRef(isListening);
   const isSpeakingRef = useRef(isSpeaking);
   const isStreamingRef = useRef(isStreaming);
+  const isTurnPendingRef = useRef(false);
   const languageRef = useRef(languageName);
   const onFinalRef = useRef(onFinalTranscript);
   const onInterruptRef = useRef(onInterruptStream);
@@ -501,15 +531,26 @@ export function useLocalVoice({
   const listenerStartInFlightRef = useRef(false);
 
   const spokenTurnHistoryRef = useRef("");
+  // What the previous turn said aloud, kept as an echo reference until `prevSpokenUntilRef`.
+  const prevSpokenTextRef = useRef("");
+  const prevSpokenUntilRef = useRef(0);
   const lastTtsEndedAtRef = useRef(0);
   const bargeInUnlockedRef = useRef(false);
   const activeTurnSuppressedRef = useRef(false);
+  // The reply whose stream is read aloud. Only an id given to prepareTurnForSpeech is ever bound.
   const activeStreamMsgIdRef = useRef<string | null>(null);
+  // The reply the current speech turn belongs to. Unlike the binding above it stays set after
+  // the whole reply has been handed to TTS, so abandonTurn knows whose audio is playing.
+  const turnMsgIdRef = useRef<string | null>(null);
+  // The last stop request sent to the native side. New speech waits for it, so a stop that
+  // arrives late can never cut off the start of the next reply.
+  const pendingStopRef = useRef<Promise<void> | null>(null);
   const spokenCursorRef = useRef(0);
   const firstClauseInTurnRef = useRef(true);
   const interruptedTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   // Bumped on every stop / new turn so in-flight TTS chunks from an interrupted turn are dropped natively.
-  const ttsEpochRef = useRef(1);
+  // Wall-clock based (see bumpTtsEpoch) because the native epoch is shared by both windows.
+  const ttsEpochRef = useRef(Date.now());
   // Assistant messages the user talked over: never resume reading them aloud.
   const staleSpeechMsgIdsRef = useRef<Set<string>>(new Set());
   // Last echo-free text heard while the user was interrupting, plus how many leading
@@ -526,6 +567,7 @@ export function useLocalVoice({
   isListeningRef.current = isListening;
   isSpeakingRef.current = isSpeaking;
   isStreamingRef.current = isStreaming;
+  isTurnPendingRef.current = isTurnPending;
   languageRef.current = languageName;
   onFinalRef.current = onFinalTranscript;
   onInterruptRef.current = onInterruptStream;
@@ -540,13 +582,73 @@ export function useLocalVoice({
     if (isSpeakingRef.current) {
       lastTtsEndedAtRef.current = Date.now();
     }
-    ttsEpochRef.current += 1;
+    bumpTtsEpoch(ttsEpochRef);
     setIsSpeaking(false);
     isSpeakingRef.current = false;
     if (typeof window !== "undefined" && "speechSynthesis" in window) {
       window.speechSynthesis.cancel();
     }
-    await invoke("stop_speaking", { forBargeIn, epoch: ttsEpochRef.current }).catch(() => {});
+    // The native stop silences everything queued, whatever its epoch. Speech for the next turn
+    // waits for this (see enqueueSpeechChunk) so the stop cannot land after it and cut it off.
+    const stopped = invoke("stop_speaking", { forBargeIn, epoch: ttsEpochRef.current }).then(
+      () => {},
+      () => {}
+    );
+    pendingStopRef.current = stopped;
+    await stopped;
+    if (pendingStopRef.current === stopped) {
+      pendingStopRef.current = null;
+    }
+  }, []);
+
+  /**
+   * The text the microphone may hear coming back from the speakers: what this turn has said so
+   * far, plus, for a few seconds after a turn change, what the previous turn said.
+   */
+  const echoReference = useCallback((): string => {
+    const current = spokenTurnHistoryRef.current;
+    const previous = prevSpokenTextRef.current;
+    if (!previous || Date.now() >= prevSpokenUntilRef.current) return current;
+    return `${previous} ${current}`.trim();
+  }, []);
+
+  /** Starts a fresh spoken history for a new turn, keeping the old one briefly as echo reference. */
+  const retireSpokenTurn = useCallback(() => {
+    const spoken = spokenTurnHistoryRef.current.trim();
+    if (spoken) {
+      prevSpokenTextRef.current = spoken;
+      prevSpokenUntilRef.current = Date.now() + PREVIOUS_TURN_ECHO_MS;
+    }
+    spokenTurnHistoryRef.current = "";
+  }, []);
+
+  /** Remembers that a reply must never be read aloud again. */
+  const markSpeechStale = useCallback((messageId: string) => {
+    const stale = staleSpeechMsgIdsRef.current;
+    stale.delete(messageId);
+    stale.add(messageId);
+    while (stale.size > STALE_SPEECH_ID_LIMIT) {
+      const oldest = stale.values().next().value;
+      if (oldest === undefined) break;
+      stale.delete(oldest);
+    }
+  }, []);
+
+  /** Unbinds the reply being read aloud and makes sure it is never picked up again. */
+  const dropBoundReply = useCallback(() => {
+    const bound = activeStreamMsgIdRef.current;
+    if (bound) markSpeechStale(bound);
+    activeStreamMsgIdRef.current = null;
+  }, [markSpeechStale]);
+
+  /**
+   * Forgets what was heard of an utterance that is over (or was never delivered), so an old
+   * partial can never be submitted later as if it were part of a new utterance.
+   */
+  const clearPendingUtterance = useCallback(() => {
+    lastCleanPartialRef.current = "";
+    echoPrefixWordsRef.current = 0;
+    bargeInUnlockedRef.current = false;
   }, []);
 
   /** Records the echo-free part of a partial transcript heard while the user is talking over TTS. */
@@ -580,11 +682,7 @@ export function useLocalVoice({
   }, []);
 
   const performMidSpeechBargeIn = useCallback(() => {
-    const currentMsg = activeStreamMsgIdRef.current;
-    if (currentMsg && currentMsg !== "__next__") {
-      staleSpeechMsgIdsRef.current.add(currentMsg);
-    }
-    activeStreamMsgIdRef.current = null;
+    dropBoundReply();
     activeTurnSuppressedRef.current = true;
     bargeInUnlockedRef.current = true;
     void stopSpeaking(true);
@@ -592,7 +690,7 @@ export function useLocalVoice({
       onInterruptRef.current?.();
     }
     flashInterruptedBadge(2600);
-  }, [flashInterruptedBadge, stopSpeaking]);
+  }, [dropBoundReply, flashInterruptedBadge, stopSpeaking]);
 
   const enqueueSpeechChunk = useCallback(
     async (rawChunk: string, interrupt: boolean) => {
@@ -606,6 +704,14 @@ export function useLocalVoice({
       spokenTurnHistoryRef.current = `${spokenTurnHistoryRef.current} ${cleaned}`
         .trim()
         .slice(-1100);
+
+      // A stop that is still on its way (a new turn stopping the old reply's audio) must reach
+      // the native side before this chunk does, or it would silence this chunk too.
+      const pendingStop = pendingStopRef.current;
+      if (pendingStop) {
+        await pendingStop;
+        if (activeTurnSuppressedRef.current || chunkEpoch !== ttsEpochRef.current) return;
+      }
 
       try {
         const handledNatively = await invoke<boolean>("speak_text", {
@@ -670,35 +776,84 @@ export function useLocalVoice({
     [windowLabel]
   );
 
-  const prepareTurnForSpeech = useCallback((assistantMessageId?: string) => {
-    ttsEpochRef.current += 1;
-    spokenCursorRef.current = 0;
-    firstClauseInTurnRef.current = true;
-    activeTurnSuppressedRef.current = false;
-    bargeInUnlockedRef.current = false;
-    spokenTurnHistoryRef.current = "";
-    activeStreamMsgIdRef.current = assistantMessageId ?? "__next__";
-  }, []);
+  /**
+   * Starts a new speech turn. Only `messageId` (when given) may be read aloud in it; any reply
+   * bound before is dropped for good. Never binds "whatever reply comes next": that used to
+   * latch onto the previous answer and read it out instead of the new one.
+   */
+  const beginSpeechTurn = useCallback(
+    (messageId: string | null) => {
+      const previous = activeStreamMsgIdRef.current;
+      if (previous && previous !== messageId) markSpeechStale(previous);
+      // The previous reply may still be playing: all of it is queued once its stream ends.
+      // Stop it now, or it talks over the new turn and the microphone takes it for the user.
+      if (isSpeakingRef.current) {
+        void stopSpeaking(false);
+      }
+      retireSpokenTurn();
+      bumpTtsEpoch(ttsEpochRef);
+      spokenCursorRef.current = 0;
+      firstClauseInTurnRef.current = true;
+      activeTurnSuppressedRef.current = false;
+      bargeInUnlockedRef.current = false;
+      activeStreamMsgIdRef.current = messageId;
+      turnMsgIdRef.current = messageId;
+    },
+    [markSpeechStale, retireSpokenTurn, stopSpeaking]
+  );
 
+  /** Binds speech to the reply with this id: it is read aloud as it streams in. */
+  const prepareTurnForSpeech = useCallback(
+    (messageId: string) => {
+      beginSpeechTurn(messageId || null);
+    },
+    [beginSpeechTurn]
+  );
+
+  /** Starts a new turn with no reply bound yet; nothing is read until prepareTurnForSpeech. */
   const resetSpeechTurn = useCallback(() => {
-    prepareTurnForSpeech("__next__");
-  }, [prepareTurnForSpeech]);
+    beginSpeechTurn(null);
+  }, [beginSpeechTurn]);
+
+  /**
+   * The user gave up on this reply (Stop, a cancelled request, a new turn that replaces it):
+   * it is never read aloud again, and whatever of it is still playing stops.
+   *
+   * A reply from an earlier turn only gets marked: its audio already stopped when the newer
+   * turn began, and the newer turn must keep speaking.
+   */
+  const abandonTurn = useCallback(
+    (messageId?: string, opts?: { forBargeIn?: boolean }) => {
+      if (messageId) markSpeechStale(messageId);
+      const turnId = turnMsgIdRef.current;
+      if (messageId && turnId !== null && turnId !== messageId) return;
+
+      dropBoundReply();
+      activeTurnSuppressedRef.current = true;
+      // A plain stop unless the caller is handling a barge-in. If audio was still playing (this
+      // window's or the other window's on the shared voice), a plain stop re-locks the recognizer
+      // and flushes the speaker tail, so those last words are never taken as the user's.
+      void stopSpeaking(opts?.forBargeIn === true);
+    },
+    [dropBoundReply, markSpeechStale, stopSpeaking]
+  );
 
   const feedAssistantStream = useCallback(
     (fullText: string, streamDone: boolean, messageId?: string) => {
+      // Only the reply this turn was explicitly bound to is ever read aloud.
+      if (!messageId || activeStreamMsgIdRef.current !== messageId) {
+        return;
+      }
+      if (staleSpeechMsgIdsRef.current.has(messageId)) {
+        activeStreamMsgIdRef.current = null;
+        return;
+      }
       if ((!ttsEnabledRef.current && !isCallActiveRef.current) || activeTurnSuppressedRef.current) {
-        return;
-      }
-
-      if (activeStreamMsgIdRef.current === null) {
-        return;
-      }
-      if (messageId && staleSpeechMsgIdsRef.current.has(messageId)) {
-        return;
-      }
-      if (activeStreamMsgIdRef.current === "__next__" && messageId) {
-        activeStreamMsgIdRef.current = messageId;
-      } else if (messageId && activeStreamMsgIdRef.current !== messageId) {
+        if (streamDone) {
+          // This reply finished while speech was off or silenced. Turning speech on later must
+          // not read it out as if it were new.
+          dropBoundReply();
+        }
         return;
       }
 
@@ -717,7 +872,7 @@ export function useLocalVoice({
           if (closeFence === -1) {
             if (streamDone) {
               spokenCursorRef.current = fullText.length;
-              activeStreamMsgIdRef.current = null;
+              dropBoundReply();
             }
             return;
           }
@@ -782,39 +937,30 @@ export function useLocalVoice({
             void enqueueSpeechChunk(tail, shouldInterrupt);
           }
           spokenCursorRef.current = fullText.length;
-          if (activeStreamMsgIdRef.current && activeStreamMsgIdRef.current !== "__next__") {
-            // Fully handed to TTS: never read this reply again on a later turn.
-            staleSpeechMsgIdsRef.current.add(activeStreamMsgIdRef.current);
-          }
-          activeStreamMsgIdRef.current = null;
+          // Fully handed to TTS: never read this reply again on a later turn.
+          dropBoundReply();
         }
         break;
       }
 
       // The reply ended exactly on a sentence boundary, so the loop above consumed everything
       // without reaching the tail branch. Close the turn the same way.
-      if (
-        streamDone &&
-        spokenCursorRef.current >= fullText.length &&
-        activeStreamMsgIdRef.current &&
-        activeStreamMsgIdRef.current !== "__next__"
-      ) {
-        staleSpeechMsgIdsRef.current.add(activeStreamMsgIdRef.current);
-        activeStreamMsgIdRef.current = null;
+      if (streamDone && spokenCursorRef.current >= fullText.length && activeStreamMsgIdRef.current) {
+        dropBoundReply();
       }
     },
-    [enqueueSpeechChunk]
+    [dropBoundReply, enqueueSpeechChunk]
   );
 
   const speakMessageOnce = useCallback(
     async (fullText: string) => {
-      ttsEpochRef.current += 1;
+      bumpTtsEpoch(ttsEpochRef);
       activeTurnSuppressedRef.current = false;
       bargeInUnlockedRef.current = false;
-      spokenTurnHistoryRef.current = "";
+      retireSpokenTurn();
       await enqueueSpeechChunk(fullText, true);
     },
-    [enqueueSpeechChunk]
+    [enqueueSpeechChunk, retireSpokenTurn]
   );
 
   const checkPermissions = useCallback(
@@ -869,6 +1015,8 @@ export function useLocalVoice({
       const echoPrefixWords = echoPrefixWordsRef.current;
       lastCleanPartialRef.current = "";
       echoPrefixWordsRef.current = 0;
+      // Taken before this utterance starts a new turn, which retires the current spoken text.
+      const spokenReference = echoReference();
 
       const overlappedTts =
         userInterrupted ||
@@ -879,7 +1027,7 @@ export function useLocalVoice({
       if (overlappedTts) {
         const analysis = analyzeTranscriptAgainstEcho(
           transcript,
-          spokenTurnHistoryRef.current,
+          spokenReference,
           isSpeakingRef.current,
           true
         );
@@ -895,7 +1043,7 @@ export function useLocalVoice({
             ? tailAfterEcho || heardCleanPartial
             : "";
           const recovered =
-            candidate && isConfidentUserSpeech(candidate, spokenTurnHistoryRef.current, 2)
+            candidate && isConfidentUserSpeech(candidate, spokenReference, 2)
               ? candidate
               : "";
           if (!recovered) {
@@ -921,7 +1069,7 @@ export function useLocalVoice({
         !isPauseOnlyInterjection(finalUserText) &&
         !isConfidentUserSpeech(
           finalUserText,
-          spokenTurnHistoryRef.current,
+          spokenReference,
           echoCancelledRef.current ? 1 : 3
         )
       ) {
@@ -931,6 +1079,7 @@ export function useLocalVoice({
       }
 
       if (isEndVoiceCallCommand(finalUserText)) {
+        clearPendingUtterance();
         setIsCallActive(false);
         isCallActiveRef.current = false;
         setIsMuted(false);
@@ -939,7 +1088,7 @@ export function useLocalVoice({
         isListeningRef.current = false;
         setLiveTranscript("");
         setMicLevel(0);
-        if (isStreamingRef.current) {
+        if (isStreamingRef.current || isTurnPendingRef.current) {
           onInterruptRef.current?.();
         }
         browserRecRef.current?.abort();
@@ -955,11 +1104,13 @@ export function useLocalVoice({
       // If the user only said "wait", "hold on", "pause", or "stop", keep the assistant paused
       // and wait quietly in Listening mode for their next prompt instead of sending "hold on" to the LLM.
       if (isPauseOnlyInterjection(finalUserText)) {
+        // The paused reply never resumes, not even when speech is switched off and on again.
+        dropBoundReply();
         activeTurnSuppressedRef.current = true;
         if (isSpeakingRef.current) {
           void stopSpeaking(false);
         }
-        if (isStreamingRef.current) {
+        if (isStreamingRef.current || isTurnPendingRef.current) {
           onInterruptRef.current?.();
         }
         setLiveTranscript("");
@@ -971,14 +1122,18 @@ export function useLocalVoice({
         performMidSpeechBargeIn();
       }
 
-      prepareTurnForSpeech("__next__");
-      void onFinalRef.current(finalUserText);
+      // A new turn with nothing bound: the caller binds its own reply with prepareTurnForSpeech.
+      beginSpeechTurn(null);
+      void onFinalRef.current(joinSpokenFileNames(finalUserText));
     },
     [
+      beginSpeechTurn,
+      clearPendingUtterance,
+      dropBoundReply,
+      echoReference,
       flashInterruptedBadge,
       isWithinTtsEchoWindow,
       performMidSpeechBargeIn,
-      prepareTurnForSpeech,
       stopSpeaking,
     ]
   );
@@ -992,6 +1147,11 @@ export function useLocalVoice({
         setVoiceError(null);
 
         if (interruptCurrentOutput) {
+          // The reply being generated is cut off below, so it must not start being read out
+          // once voice is on. Unbound before the await, which lets the page feed it in.
+          if (isStreamingRef.current) {
+            dropBoundReply();
+          }
           await stopSpeaking(false);
           if (isStreamingRef.current) {
             onInterruptRef.current?.();
@@ -1084,6 +1244,8 @@ export function useLocalVoice({
           setLiveTranscript("");
           if (finalTxt) {
             dispatchUserUtterance(finalTxt);
+          } else {
+            clearPendingUtterance();
           }
         };
 
@@ -1107,7 +1269,7 @@ export function useLocalVoice({
           ) {
             const analysis = analyzeTranscriptAgainstEcho(
               clean,
-              spokenTurnHistoryRef.current,
+              echoReference(),
               isSpeakingRef.current,
               false
             );
@@ -1186,7 +1348,10 @@ export function useLocalVoice({
     },
     [
       checkPermissions,
+      clearPendingUtterance,
       dispatchUserUtterance,
+      dropBoundReply,
+      echoReference,
       isWithinTtsEchoWindow,
       noteCleanPartial,
       performMidSpeechBargeIn,
@@ -1201,6 +1366,13 @@ export function useLocalVoice({
     setIsMuted(false);
     isMutedRef.current = false;
 
+    // A reply that finished while voice was off stays silent: starting a call must not read
+    // out the previous answer as if it were new. (A reply still streaming is handled by
+    // ensureMicRunning, which cuts it off.)
+    if (!isStreamingRef.current) {
+      dropBoundReply();
+    }
+
     setIsCallActive(true);
     isCallActiveRef.current = true;
     const ok = await ensureMicRunning(true);
@@ -1208,7 +1380,7 @@ export function useLocalVoice({
       setIsCallActive(false);
       isCallActiveRef.current = false;
     }
-  }, [ensureMicRunning]);
+  }, [dropBoundReply, ensureMicRunning]);
 
   const endCall = useCallback(async () => {
     voiceStartGenRef.current += 1;
@@ -1222,7 +1394,7 @@ export function useLocalVoice({
     setLiveTranscript("");
     setMicLevel(0);
     activeTurnSuppressedRef.current = true;
-    bargeInUnlockedRef.current = false;
+    clearPendingUtterance();
     echoCancelledRef.current = false;
 
     if (browserSilenceTimerRef.current) {
@@ -1236,7 +1408,7 @@ export function useLocalVoice({
     }
     await invoke("cancel_voice_listening").catch(() => {});
     await stopSpeaking(false);
-  }, [stopSpeaking]);
+  }, [clearPendingUtterance, stopSpeaking]);
 
   const commitUtteranceNow = useCallback(async () => {
     if (!isListeningRef.current) return;
@@ -1250,17 +1422,21 @@ export function useLocalVoice({
       setLiveTranscript("");
       if (txt) {
         dispatchUserUtterance(txt);
+      } else {
+        clearPendingUtterance();
       }
       return;
     }
     await invoke("stop_voice_listening").catch(() => {});
-  }, [dispatchUserUtterance]);
+  }, [clearPendingUtterance, dispatchUserUtterance]);
 
   const toggleMute = useCallback(async () => {
     if (!isCallActiveRef.current) return;
     const nextMuted = !isMutedRef.current;
     setIsMuted(nextMuted);
     isMutedRef.current = nextMuted;
+    // Whatever was half-heard before muting (or before unmuting) is not part of what comes next.
+    clearPendingUtterance();
 
     if (nextMuted) {
       setIsListening(false);
@@ -1275,7 +1451,7 @@ export function useLocalVoice({
     } else {
       await ensureMicRunning(false);
     }
-  }, [ensureMicRunning]);
+  }, [clearPendingUtterance, ensureMicRunning]);
 
   const toggleListening = useCallback(async () => {
     if (!isCallActiveRef.current) {
@@ -1304,10 +1480,13 @@ export function useLocalVoice({
       }
       if (!next) {
         void stopSpeaking(false);
+      } else if (!isStreamingRef.current) {
+        // Turning Read aloud on reads the next reply, never the one already on screen.
+        dropBoundReply();
       }
       return next;
     });
-  }, [stopSpeaking, storageKeyTts]);
+  }, [dropBoundReply, stopSpeaking, storageKeyTts]);
 
   const toggleHandsFree = useCallback(async () => {
     if (isCallActiveRef.current) {
@@ -1377,16 +1556,22 @@ export function useLocalVoice({
           text = normalizeWhisperTranscript(text, e.payload.voicedMs ?? 0);
           recordedDuringTts = e.payload.duringTts === true && e.payload.userUnlocked !== true;
           if (!text) {
-            if (isFinal) setLiveTranscript("");
+            if (isFinal) {
+              // The utterance ended with nothing usable in it. Forget its partials, or the next
+              // utterance could fall back to them and send the user's old words again.
+              setLiveTranscript("");
+              clearPendingUtterance();
+            }
             return;
           }
         }
 
         if (!isFinal) {
           if (isWithinTtsEchoWindow(1600) || bargeInUnlockedRef.current || recordedDuringTts) {
+            const spokenReference = echoReference();
             const analysis = analyzeTranscriptAgainstEcho(
               text,
-              spokenTurnHistoryRef.current,
+              spokenReference,
               isSpeakingRef.current,
               false
             );
@@ -1399,7 +1584,7 @@ export function useLocalVoice({
               } else if (
                 isConfidentUserSpeech(
                   analysis.cleanUserText,
-                  spokenTurnHistoryRef.current,
+                  spokenReference,
                   echoCancelledRef.current ? 1 : 3
                 )
               ) {
@@ -1433,6 +1618,8 @@ export function useLocalVoice({
         const trimmed = text.trim();
         if (trimmed.length > 0) {
           dispatchUserUtterance(trimmed, recordedDuringTts);
+        } else {
+          clearPendingUtterance();
         }
       });
       if (disposed) return unTranscript();
@@ -1491,7 +1678,9 @@ export function useLocalVoice({
     };
   }, [
     checkPermissions,
+    clearPendingUtterance,
     dispatchUserUtterance,
+    echoReference,
     isWithinTtsEchoWindow,
     noteCleanPartial,
     performMidSpeechBargeIn,
@@ -1551,6 +1740,7 @@ export function useLocalVoice({
     stopSpeaking,
     prepareTurnForSpeech,
     resetSpeechTurn,
+    abandonTurn,
     feedAssistantStream,
     speakMessageOnce,
   };

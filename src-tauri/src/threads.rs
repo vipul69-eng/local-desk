@@ -1,8 +1,12 @@
 use chrono::Utc;
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use tauri::{AppHandle, Manager};
 use tokio::fs;
+
+/// Numbers the temporary files of conversation saves (see write_thread_atomic).
+static SAVE_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
 #[serde(rename_all = "camelCase")]
@@ -10,6 +14,19 @@ pub struct StoredToolStep {
     pub step_id: String,
     pub label: String,
     pub status: String,
+}
+
+/// Reads a flag that may be missing, `null` or a boolean. Older files have no flags at all,
+/// and a `null` must not make a whole conversation fail to load.
+pub(crate) fn flag_or_false<'de, D>(deserializer: D) -> Result<bool, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    Ok(Option::<bool>::deserialize(deserializer)?.unwrap_or(false))
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -20,6 +37,19 @@ pub struct StoredChatMessage {
     pub content: String,
     #[serde(default)]
     pub tool_steps: Option<Vec<StoredToolStep>>,
+    /// The user cut this reply off; its text is partial.
+    #[serde(default, deserialize_with = "flag_or_false", skip_serializing_if = "is_false")]
+    pub interrupted: bool,
+    /// No reply came because the request failed.
+    #[serde(default, deserialize_with = "flag_or_false", skip_serializing_if = "is_false")]
+    pub failed: bool,
+    /// Written by the app itself after it handled a screen command, not by the model. Kept so a
+    /// conversation continued in the main window still leaves it out of what the model reads.
+    #[serde(default, deserialize_with = "flag_or_false", skip_serializing_if = "is_false")]
+    pub local_action: bool,
+    /// The app that was on screen when the user asked this.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub screen_app: Option<String>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -135,16 +165,21 @@ async fn write_thread_atomic(dir: &Path, thread: &StoredChatThread) -> Result<()
         .await
         .map_err(|e| format!("Failed creating chats directory: {e}"))?;
     let final_path = thread_path(dir, &thread.id);
-    let tmp_path = dir.join(format!("{}.json.tmp", thread.id));
+    // Each save writes its own temporary file: two saves of one conversation can overlap
+    // (the quick bar handing off while the main window saves), and a shared name would let one
+    // rename the other's half-written file.
+    let save_no = SAVE_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let tmp_path = dir.join(format!("{}.json.{save_no}.tmp", thread.id));
 
     let payload = serde_json::to_string_pretty(thread)
         .map_err(|e| format!("Failed serializing conversation: {e}"))?;
     fs::write(&tmp_path, payload)
         .await
         .map_err(|e| format!("Failed writing conversation file: {e}"))?;
-    fs::rename(&tmp_path, &final_path)
-        .await
-        .map_err(|e| format!("Failed finalizing conversation save: {e}"))?;
+    if let Err(e) = fs::rename(&tmp_path, &final_path).await {
+        let _ = fs::remove_file(&tmp_path).await;
+        return Err(format!("Failed finalizing conversation save: {e}"));
+    }
     Ok(())
 }
 

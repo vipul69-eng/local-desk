@@ -4,7 +4,7 @@ use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 use tauri::{AppHandle, Emitter};
 
-/// How long the Whisper engine stays loaded after voice is switched off.
+/// How long the Whisper model stays in memory after voice is switched off.
 const WHISPER_IDLE_STOP_SECS: u64 = 120;
 
 #[derive(Serialize, Clone, Debug)]
@@ -154,8 +154,8 @@ pub fn stop_all_voice_sync() {
 // ---------------- WHISPER SPEECH-TO-TEXT ----------------
 //
 // With Whisper selected, the native layer only records: it cuts the microphone signal into
-// utterances and passes the audio here. This section sends it to the local Whisper engine
-// (`whisper.rs`) and emits the same `voice-transcript` events the system recognizer does.
+// utterances and passes the audio here. This section transcribes it with Whisper, which is
+// built into the app (`whisper.rs`), and emits the same `voice-transcript` events the system recognizer does.
 
 /// Whisper is the speech-to-text engine on macOS. The operating system's recognizer is used
 /// only if a developer asks for it explicitly with `LOCAL_DESK_STT_ENGINE=system`; the app never
@@ -273,11 +273,10 @@ async fn transcribe_partial(app: AppHandle, audio: CapturedAudio, listen_gen: u6
     let language = current_stt_language();
     let code = crate::whisper::language_code(&language);
 
-    let Ok(addr) = crate::whisper::ensure_engine(&app, &language).await else {
+    let Ok(engine) = crate::whisper::ensure_engine(&app, &language).await else {
         return;
     };
-    let Ok(text) = crate::whisper::transcribe(&app, &addr, &audio.samples, code, true).await
-    else {
+    let Ok(text) = crate::whisper::transcribe(&engine, &audio.samples, code, true).await else {
         return;
     };
 
@@ -305,17 +304,17 @@ async fn transcribe_final(app: AppHandle, audio: CapturedAudio, listen_gen: u64)
     let code = crate::whisper::language_code(&language);
 
     let mut outcome: Result<String, String> =
-        Err("The speech recognition engine is not running.".to_string());
+        Err("The speech recognition model is not loaded.".to_string());
     for attempt in 0..2 {
         outcome = match crate::whisper::ensure_engine(&app, &language).await {
-            Ok(addr) => crate::whisper::transcribe(&app, &addr, &audio.samples, code, false).await,
+            Ok(engine) => crate::whisper::transcribe(&engine, &audio.samples, code, false).await,
             Err(e) => Err(e),
         };
         if outcome.is_ok() {
             break;
         }
         if attempt == 0 {
-            // The engine may have hung or ended. Start a fresh one and try once more.
+            // Reload the model and try once more.
             crate::whisper::stop_engine();
         }
     }

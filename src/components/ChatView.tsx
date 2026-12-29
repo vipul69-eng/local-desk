@@ -6,6 +6,7 @@ import { openPath } from "@tauri-apps/plugin-opener";
 import { LANGUAGE_OPTIONS } from "../hooks/useLocalAi";
 import { AttachmentIcon } from "./AttachmentIcon";
 import { useLocalVoice } from "../hooks/useLocalVoice";
+import { SpeechSetupBanner } from "./SpeechSetupBanner";
 import { VoiceLiveBar } from "./VoiceLiveBar";
 import type {
   AssistantModeId,
@@ -722,6 +723,22 @@ function handleSubmit() {
           </div>
         </div>
       )}
+
+      <SpeechSetupBanner
+        need={voice.speechSetup}
+        progress={voice.speechModelProgress}
+        modelBytes={voice.speechModelBytes}
+        onDownload={() => {
+          void voice.downloadSpeechModel().then((ready) => {
+            // The user was starting voice chat when the download was offered; carry on.
+            if (ready) void voice.startCall();
+          });
+        }}
+        onCancelDownload={() => void voice.cancelSpeechModelDownload()}
+        onDismiss={voice.dismissSpeechSetup}
+        secondaryButtonClassName="top-pill-btn"
+        style={{ margin: "8px 14px 0" }}
+      />
 
       <VoiceLiveBar
         phase={voice.phase}

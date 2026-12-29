@@ -4,13 +4,11 @@ import type {
   ElementActivationResult,
   LogicalRect,
   MonitorLogicalBounds,
+  ScreenAgentAction,
   UiInspectionResult,
 } from "../types";
 import {
-  CLICK_MIN_SCORE,
-  CLICK_SOFT_MIN_SCORE,
   GUIDE_MIN_SCORE,
-  SHOW_MIN_SCORE,
   centerDistance,
   describePosition,
   displayLabel,
@@ -27,26 +25,35 @@ import {
 } from "../lib/screenActions";
 
 /**
- * Lets the user point at and press things on their screen by name:
+ * The quick bar's side of acting on the user's screen.
  *
- *   "show me Export"   → highlights it, clicks nothing
- *   "click it"         → presses whatever is highlighted
- *   "click Export"     → finds it and presses it straight away
+ * Understanding what the user wants is the assistant's job: it is given the controls on screen
+ * and tools to point at them and press them (`screen_tools.rs`), so "take me to billing" or
+ * "open the second tab" need no fixed wording. This hook does three smaller things around that:
  *
- * Clicks only ever come from the user's own words. The assistant's replies can move the
- * highlight (`guideFromAssistantReply`) but can never press anything.
+ *   • Follow-ups about what is already outlined, which need no model and should be instant:
+ *       "click it", "yes" (when a click was offered), "the other one", "never mind".
+ *   • A shortcut for the plainest requests: "click Export" / "show me Export" when exactly one
+ *     control carries that name.
+ *   • Showing what the assistant did (`applyAgentAction`): outlining the control it pointed at
+ *     or pressed, and remembering it so "click it" refers to it.
  */
 
 /** A spoken "click it" refers to the highlight for this long after it appeared. */
 const PENDING_CLICK_WINDOW_MS = 60_000;
-/** A bare "yes" only counts as "click it" this soon after the app offered to click. */
-const CONFIRM_WINDOW_MS = 30_000;
+/**
+ * A bare "yes" only counts as "click it" this soon after a click was offered. Long enough for
+ * the assistant to finish asking the question aloud first.
+ */
+const CONFIRM_WINDOW_MS = 45_000;
 /** How long a highlight stays on screen when nothing else happens. */
 const HIGHLIGHT_LINGER_MS = 20_000;
 /** How long the "clicked" pulse stays visible. */
 const CLICKED_LINGER_MS = 1_300;
-/** An exact label match from Accessibility alone is good enough; otherwise also read screen text. */
+/** How closely a re-found element's label must match the one that was outlined. */
 const EXACT_ENOUGH_SCORE = 0.97;
+/** The shortcut for "click X" / "show me X" only applies to a near-exact, unique label. */
+const SHORTCUT_MIN_SCORE = 0.9;
 /** A re-found element further away than this is treated as a different element. */
 const MAX_REFIND_DRIFT_PX = 600;
 
@@ -184,7 +191,12 @@ export function useScreenActions() {
   );
 
   const setPending = useCallback(
-    (spot: TargetSpot, ui: UiInspectionResult, offeredClick: boolean, alternatives: TargetSpot[]) => {
+    (
+      spot: TargetSpot,
+      ui: UiInspectionResult,
+      offeredClick: boolean,
+      alternatives: TargetSpot[] = []
+    ) => {
       pendingRef.current = {
         ...spot,
         pid: ui.app.pid,
@@ -193,45 +205,6 @@ export function useScreenActions() {
         offeredClick,
         alternatives,
       };
-    },
-    []
-  );
-
-  /**
-   * Finds on-screen elements named `target`. Starts with the Accessibility tree (fast, exact
-   * geometry); unless that already gives an exact label match, also reads the visible text.
-   */
-  const findOnScreen = useCallback(
-    async (
-      target: string,
-      roleHint: string | null
-    ): Promise<{ ui: UiInspectionResult; matches: ElementMatch[] } | null> => {
-      let ui: UiInspectionResult | null = null;
-      let matches: ElementMatch[] = [];
-
-      try {
-        ui = await invoke<UiInspectionResult>("inspect_active_ui", { includeText: false });
-        matches = rankElements(ui.elements, target, roleHint);
-      } catch {
-        ui = null;
-      }
-
-      if (!ui || !matches[0] || matches[0].score < EXACT_ENOUGH_SCORE) {
-        try {
-          const withText = await invoke<UiInspectionResult>("inspect_active_ui", {
-            includeText: true,
-          });
-          const textMatches = rankElements(withText.elements, target, roleHint);
-          if (!ui || (textMatches[0] && (!matches[0] || textMatches[0].rank >= matches[0].rank))) {
-            ui = withText;
-            matches = textMatches;
-          }
-        } catch {
-          // Screen text is unavailable (for example no Screen Recording permission); keep what we have.
-        }
-      }
-
-      return ui ? { ui, matches } : null;
     },
     []
   );
@@ -417,118 +390,49 @@ export function useScreenActions() {
         if (intent.kind === "click-pending") {
           const target = intent.explicit ? livePending : pending;
           if (!target) {
-            // "Click it" with nothing highlighted deserves a direct answer. "Open it" or
-            // "select that" is more likely part of the conversation with the assistant.
-            return intent.saidClick ? handled(screenReplies.nothingHighlighted()) : NOT_HANDLED;
+            // Nothing is outlined, so "it" is something from the conversation. The assistant
+            // has that context and can work out what is meant.
+            return NOT_HANDLED;
           }
           return await pressPending(target, runId);
         }
 
-        // "show me X" / "click X"
-        const found = await findOnScreen(intent.target, intent.roleHint);
-        if (runIdRef.current !== runId) return handled("");
-        if (!found) {
-          return intent.kind === "click" && intent.saidClick
-            ? handled(screenReplies.screenUnreadable())
-            : NOT_HANDLED;
-        }
+        // "show me X" / "click X". Handled here only in the plain case: the user used a
+        // direct verb and exactly one control on screen carries that name. That is instant
+        // and needs no model. Everything else — "open", "go to", "take me to", a near miss,
+        // several matches, or a name that is nowhere on screen — goes to the assistant, which
+        // sees the whole list of controls and has tools to point at them and press them.
+        if (intent.kind === "click" && intent.soft) return NOT_HANDLED;
 
-        const { ui, matches } = found;
-        const best = matches[0];
+        let ui: UiInspectionResult;
+        try {
+          ui = await invoke<UiInspectionResult>("inspect_active_ui", { includeText: false });
+        } catch {
+          return NOT_HANDLED;
+        }
+        if (runIdRef.current !== runId) return handled("");
+
+        const sure = topCandidates(
+          rankElements(ui.elements, intent.target, intent.roleHint),
+          SHORTCUT_MIN_SCORE
+        );
+        if (sure.length !== 1) return NOT_HANDLED;
+        const spot = toSpot(sure[0]);
 
         if (intent.kind === "show") {
-          const candidates = topCandidates(matches, SHOW_MIN_SCORE);
-          if (candidates.length === 0) return NOT_HANDLED;
-
-          const first = toSpot(candidates[0]);
-          const where = describePosition(first.rect, ui.monitor);
-          setPending(first, ui, true, candidates.slice(1).map(toSpot));
-          await showOverlay(
-            first,
-            ui.monitor,
-            "guide",
-            candidates.length > 1 ? screenHints.offerClickOrNext : screenHints.offerClick,
-            HIGHLIGHT_LINGER_MS
-          );
-
-          if (candidates.length > 1) {
-            return handled(
-              screenReplies.highlightedOneOfMany(candidates.length, intent.target, where)
-            );
-          }
+          setPending(spot, ui, true);
+          await showOverlay(spot, ui.monitor, "guide", screenHints.offerClick, HIGHLIGHT_LINGER_MS);
           return handled(
-            candidates[0].score < GUIDE_MIN_SCORE
-              ? screenReplies.closestMatch(first.label, where)
-              : screenReplies.highlighted(first.label, where)
+            screenReplies.highlighted(spot.label, describePosition(spot.rect, ui.monitor))
           );
         }
 
-        // intent.kind === "click"
-        if (intent.soft) {
-          // "Open Settings", "go to Reports": often just conversation. Only a near-exact label
-          // counts, and even then it is pointed out and offered, never pressed outright.
-          const offered = topCandidates(matches, CLICK_SOFT_MIN_SCORE);
-          if (offered.length === 0) return NOT_HANDLED;
-
-          const first = toSpot(offered[0]);
-          const where = describePosition(first.rect, ui.monitor);
-          setPending(first, ui, true, offered.slice(1).map(toSpot));
-          await showOverlay(
-            first,
-            ui.monitor,
-            "confirm",
-            offered.length > 1 ? screenHints.offerClickOrNext : screenHints.confirmSpot,
-            HIGHLIGHT_LINGER_MS
-          );
-          return handled(
-            offered.length > 1
-              ? screenReplies.ambiguousClick(offered.length, intent.target, where)
-              : screenReplies.highlighted(first.label, where)
-          );
-        }
-
-        const confident = topCandidates(matches, CLICK_MIN_SCORE);
-
-        if (confident.length === 1) {
-          return await pressSpot(toSpot(confident[0]), ui.app.pid, ui.monitor, runId);
-        }
-
-        if (confident.length > 1) {
-          // Several controls carry this label. Point at one and let the user choose.
-          const first = toSpot(confident[0]);
-          setPending(first, ui, true, confident.slice(1).map(toSpot));
-          await showOverlay(
-            first,
-            ui.monitor,
-            "confirm",
-            screenHints.offerClickOrNext,
-            HIGHLIGHT_LINGER_MS
-          );
-          return handled(
-            screenReplies.ambiguousClick(
-              confident.length,
-              intent.target,
-              describePosition(first.rect, ui.monitor)
-            )
-          );
-        }
-
-        // Nothing matched well enough to click outright: show the closest thing and ask.
-        if (best && best.score >= SHOW_MIN_SCORE) {
-          const first = toSpot(best);
-          setPending(first, ui, true, []);
-          await showOverlay(first, ui.monitor, "confirm", screenHints.confirmSpot, HIGHLIGHT_LINGER_MS);
-          return handled(
-            screenReplies.unsureMatch(first.label, describePosition(first.rect, ui.monitor))
-          );
-        }
-
-        return intent.saidClick ? handled(screenReplies.notFound(intent.target)) : NOT_HANDLED;
+        return await pressSpot(spot, ui.app.pid, ui.monitor, runId);
       } finally {
         busyRef.current = false;
       }
     },
-    [clear, findOnScreen, pressPending, pressSpot, setPending, showOverlay]
+    [clear, pressPending, pressSpot, setPending, showOverlay]
   );
 
   /**
@@ -581,6 +485,57 @@ export function useScreenActions() {
     [setPending, showOverlay]
   );
 
+  /**
+   * Shows what the assistant just did on screen with its tools, and remembers the control so
+   * the user can follow up with "click it".
+   */
+  const applyAgentAction = useCallback(
+    async (action: ScreenAgentAction): Promise<void> => {
+      // Anything slower that is still in flight must not draw over this.
+      runIdRef.current += 1;
+
+      const spot: TargetSpot = {
+        label: action.label,
+        role: action.role,
+        rect: action.rect,
+        elementBounds: action.elementBounds,
+        source: action.source === "ocr" ? "ocr" : "ax",
+      };
+      const remember = (offeredClick: boolean) => {
+        pendingRef.current = {
+          ...spot,
+          pid: action.pid,
+          monitor: action.monitor,
+          shownAtMs: Date.now(),
+          offeredClick,
+          alternatives: [],
+        };
+      };
+
+      if (action.kind === "clicked") {
+        pendingRef.current = null;
+        await showOverlay(spot, action.monitor, "pilot", screenHints.clicked, CLICKED_LINGER_MS);
+        return;
+      }
+      if (action.kind === "failed") {
+        remember(false);
+        await showOverlay(spot, action.monitor, "confirm", screenHints.failed, HIGHLIGHT_LINGER_MS);
+        return;
+      }
+      if (action.kind === "confirm") {
+        // The assistant wanted to press something that sends, pays for or deletes, and the
+        // user had not asked for that by name. It is only outlined; a plain "yes" from the
+        // user now presses it, through the same checked path as "click it".
+        remember(true);
+        await showOverlay(spot, action.monitor, "confirm", screenHints.confirmSpot, HIGHLIGHT_LINGER_MS);
+        return;
+      }
+      remember(false);
+      await showOverlay(spot, action.monitor, "guide", screenHints.offerClick, HIGHLIGHT_LINGER_MS);
+    },
+    [showOverlay]
+  );
+
   useEffect(() => {
     return () => {
       if (clearTimerRef.current) clearTimeout(clearTimerRef.current);
@@ -591,5 +546,5 @@ export function useScreenActions() {
     };
   }, []);
 
-  return { handleUtterance, guideFromAssistantReply, clear };
+  return { handleUtterance, guideFromAssistantReply, applyAgentAction, clear };
 }

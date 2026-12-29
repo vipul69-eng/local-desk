@@ -13,13 +13,16 @@ const FOLD_ABOVE = 3;
 /**
  * What the assistant did while answering (searched, clicked, typed, scrolled…), as a short
  * list: a spinner on the step in progress, a tick on the finished ones.
+ *
+ * Once the reply is no longer being written, a step that never finished (the user stopped the
+ * reply, or it failed) can no longer be in progress, so it gets a quiet dash instead of a
+ * spinner that would turn forever. That also covers chats saved with such a step.
  */
 export function ActivitySteps({ steps, active }: ActivityStepsProps) {
   const [expanded, setExpanded] = useState(false);
   if (steps.length === 0) return null;
 
-  const allDone = steps.every((step) => step.status === "done");
-  const foldable = !active && allDone && steps.length > FOLD_ABOVE;
+  const foldable = !active && steps.length > FOLD_ABOVE;
   const shown = foldable && !expanded ? steps.slice(-1) : steps;
 
   return (
@@ -37,10 +40,13 @@ export function ActivitySteps({ steps, active }: ActivityStepsProps) {
       <ol className="activity-steps-list">
         {shown.map((step) => {
           const done = step.status === "done";
+          const stopped = !done && !active;
+          const stateClass = done ? "is-done" : stopped ? "is-stopped" : "is-running";
           return (
             <li
               key={step.stepId}
-              className={`activity-step ${done ? "is-done" : "is-running"}`}
+              className={`activity-step ${stateClass}`}
+              title={stopped ? "Stopped before it finished" : undefined}
             >
               <span className="activity-step-mark" aria-hidden="true">
                 {done ? (
@@ -53,11 +59,21 @@ export function ActivitySteps({ steps, active }: ActivityStepsProps) {
                       strokeLinejoin="round"
                     />
                   </svg>
+                ) : stopped ? (
+                  <svg width="10" height="10" viewBox="0 0 12 12" fill="none">
+                    <path
+                      d="M3.5 6h5"
+                      stroke="currentColor"
+                      strokeWidth="1.8"
+                      strokeLinecap="round"
+                    />
+                  </svg>
                 ) : (
                   <span className="activity-step-spinner" />
                 )}
               </span>
               <span className="activity-step-label">{step.label}</span>
+              {stopped && <span className="activity-step-sr"> (stopped)</span>}
             </li>
           );
         })}

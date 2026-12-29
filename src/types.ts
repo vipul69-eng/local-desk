@@ -70,9 +70,31 @@ export interface UiChatMessage {
   toolSteps?: ToolStep[];
   /**
    * Written by the app itself after carrying out a screen command ("show me…", "click…"),
-   * not by the model. Shown in the chat but left out of what is sent to the model.
+   * not by the model. Shown in the chat, and sent to the model only as a note on the next
+   * user message, never as the model's own words.
    */
   localAction?: boolean;
+  /** Assistant reply the user cut off (Stop, a new question, talking over it). Keeps its partial text. */
+  interrupted?: boolean;
+  /** User message whose reply never came because the request failed. */
+  failed?: boolean;
+  /** User message that came from the microphone rather than the keyboard. */
+  fromVoice?: boolean;
+  /** When the message was added, in milliseconds since the epoch. */
+  createdAt?: number;
+}
+
+/**
+ * One message as sent to `send_chat_stream`. `note` is context the app writes itself (turns it
+ * handled on its own, steps the assistant took last time); the backend shows it to the model as
+ * an app note, never as the user's words, and never feeds it to safety checks.
+ */
+export interface ApiChatMessage {
+  role: "user" | "assistant";
+  content: string;
+  images: string[];
+  interrupted?: boolean;
+  note?: string;
 }
 
 export interface StoredChatThread {

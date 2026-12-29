@@ -480,6 +480,8 @@ export function useLocalVoice({
   const [speechSetup, setSpeechSetup] = useState<SpeechSetupNeed | null>(null);
   const [speechModelProgress, setSpeechModelProgress] = useState<SpeechModelProgress | null>(null);
   const [speechModelBytes, setSpeechModelBytes] = useState(0);
+  /** Bumped when voice is switched off, so a start that was waiting on the download gives up. */
+  const voiceStartGenRef = useRef(0);
 
   const statusRef = useRef<VoiceStatus | null>(null);
   const ttsEnabledRef = useRef(ttsEnabled);
@@ -1011,8 +1013,29 @@ export function useLocalVoice({
               return false;
             }
             if (!st.whisperModelReady) {
-              setSpeechSetup("model-missing");
-              return false;
+              // First use: fetch the speech model now (checked against a pinned checksum by the
+              // backend), then carry on starting voice. Progress and a Cancel button are shown.
+              const startGen = voiceStartGenRef.current;
+              setSpeechSetup(null);
+              setSpeechModelProgress({
+                downloaded: 0,
+                total: st.whisperModelBytes ?? 0,
+                status: "downloading",
+              });
+              try {
+                await invoke("download_speech_model", { language: languageRef.current });
+              } catch (err) {
+                const message = String(err);
+                if (!/cancel/i.test(message)) {
+                  setSpeechSetup("model-missing");
+                  setVoiceError(message);
+                }
+                return false;
+              } finally {
+                setSpeechModelProgress(null);
+              }
+              // Voice was switched off while the model downloaded.
+              if (voiceStartGenRef.current !== startGen) return false;
             }
             setSpeechSetup(null);
           } else if (!st.speechPermission) {
@@ -1188,6 +1211,7 @@ export function useLocalVoice({
   }, [ensureMicRunning]);
 
   const endCall = useCallback(async () => {
+    voiceStartGenRef.current += 1;
     setIsCallActive(false);
     isCallActiveRef.current = false;
     setIsMuted(false);

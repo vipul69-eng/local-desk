@@ -10,10 +10,6 @@ import type {
   VoiceTtsStatePayload,
 } from "../types";
 
-interface VoiceBargeInPayload {
-  windowLabel: string;
-}
-
 interface UseLocalVoiceOptions {
   windowLabel: "main" | "quick-bar";
   languageName: string;
@@ -36,30 +32,33 @@ interface BrowserSpeechRecognition extends EventTarget {
   onend: (() => void) | null;
 }
 
-const CONVERSATIONAL_CUE_WORDS = new Set([
+const STRICT_STOP_INTERJECTIONS = new Set([
   "wait",
   "stop",
   "pause",
   "hold",
+  "hang",
   "cancel",
   "quiet",
   "actually",
-  "listen",
-  "no",
-  "nope",
-  "yes",
-  "yeah",
-  "yep",
-  "okay",
-  "ok",
-  "next",
-  "back",
-  "skip",
-  "done",
-  "why",
-  "how",
-  "where",
-  "what",
+  "hey",
+]);
+
+const TWO_WORD_BARGE_IN_PHRASES = new Set([
+  "hold on",
+  "hang on",
+  "wait a",
+  "one second",
+  "one sec",
+  "one moment",
+  "excuse me",
+  "stop speaking",
+  "stop talking",
+  "be quiet",
+  "no wait",
+  "wait what",
+  "hey stop",
+  "hey wait",
 ]);
 
 const CONTRACTION_MAP: Record<string, string[]> = {
@@ -114,7 +113,7 @@ function cleanSpeechTextClient(raw: string): string {
     .replace(/\[([^\]]+)\]\([^)]+\)/g, "$1")
     .replace(/\[[^\]]*(?:\.pdf|\.docx|p\.\s*\d+|page\s+\d+)[^\]]*\]/gi, "")
     .replace(/https?:\/\/\S+/g, "")
-    .replace(/[*_`~#>]/g, " ")
+    .replace(/[*_`~#>|]/g, " ")
     .replace(/\s+/g, " ")
     .trim();
 }
@@ -146,7 +145,8 @@ function tokenizeWithWordMap(rawText: string): {
   tokenToWordIdx: number[];
 } {
   const entries: WordTokenEntry[] = [];
-  const flatTokens: string[] = [];
+  const flatTokens: string[];
+  flatTokens = [];
   const tokenToWordIdx: number[] = [];
 
   for (const rawWord of rawText.trim().split(/\s+/).filter(Boolean)) {
@@ -202,68 +202,79 @@ function tokensRoughlyMatch(a: string, b: string): boolean {
   return false;
 }
 
-function isQuietVoiceCommand(raw: string): boolean {
+/** Ends the entire live voice call session. */
+function isEndVoiceCallCommand(raw: string): boolean {
   const command = raw
     .trim()
     .toLowerCase()
     .replace(/[.!?…]+$/g, "")
     .replace(/[,\s]+/g, " ");
-  return /^(?:(?:please|hey local desk|local desk) )?(?:quiet|be quiet|stop speaking|stop talking|end call|end voice(?: chat)?|turn (?:the )?voice(?: mode)? off|turn off voice(?: mode)?|disable voice(?: mode)?|no more voice)$/.test(
+  return /^(?:(?:please|hey local desk|local desk) )?(?:end call|end voice(?: chat| mode)?|turn (?:the )?voice(?: mode| chat)? off|turn off voice(?: mode| chat)?|disable voice(?: mode| chat)?|exit voice(?: mode| chat)?|no more voice)$/.test(
+    command
+  );
+}
+
+/** Pauses assistant TTS/generation and waits silently for the user's next spoken prompt. */
+function isPauseOnlyInterjection(raw: string): boolean {
+  const command = raw
+    .trim()
+    .toLowerCase()
+    .replace(/[.!?…]+$/g, "")
+    .replace(/[,\s]+/g, " ");
+  return /^(?:(?:please|hey|okay|ok) )?(?:wait|wait a (?:sec|second|minute|moment)|hold on|hang on|one (?:sec|second|moment)|just a (?:sec|second|moment)|pause|stop|stop speaking|stop talking|quiet|be quiet)$/.test(
     command
   );
 }
 
 /**
- * Measures the longest sequential (ordered) prefix of `heardTokens` that aligns with
- * a contiguous window inside `refTokens` (allowing at most 1 minor STT drop/substitution per 4 words).
+ * Seller's semi-global sequence alignment:
+ * Returns `rowMin[i]` (for 0 <= i <= pattern.length), the minimum edit distance
+ * to align `pattern[0..i-1]` against ANY contiguous span of `refTokens`.
  */
-function longestOrderedEchoPrefix(heardTokens: string[], refTokens: string[]): number {
-  if (heardTokens.length === 0 || refTokens.length === 0) return 0;
+function computeSequentialEchoProfile(
+  pattern: string[],
+  refTokens: string[],
+  allowTrailingPrefixMatch: boolean
+): Uint16Array {
+  const m = pattern.length;
+  const n = refTokens.length;
+  const rowMin = new Uint16Array(m + 1);
+  if (m === 0) return rowMin;
 
-  let bestConsumed = 0;
-
-  for (let r = 0; r < refTokens.length; r++) {
-    if (!tokensRoughlyMatch(heardTokens[0], refTokens[r])) continue;
-
-    let h = 0;
-    let k = r;
-    let matched = 0;
-    let mismatches = 0;
-
-    while (h < heardTokens.length && k < refTokens.length) {
-      if (tokensRoughlyMatch(heardTokens[h], refTokens[k])) {
-        matched++;
-        h++;
-        k++;
-      } else if (
-        mismatches < Math.floor((matched + 1) / 3) &&
-        h + 1 < heardTokens.length &&
-        k + 1 < refTokens.length &&
-        tokensRoughlyMatch(heardTokens[h + 1], refTokens[k + 1])
-      ) {
-        // 1 substituted word in a longer sequential TTS phrase
-        mismatches++;
-        h++;
-        k++;
-      } else if (
-        mismatches < Math.floor((matched + 1) / 3) &&
-        k + 1 < refTokens.length &&
-        tokensRoughlyMatch(heardTokens[h], refTokens[k + 1])
-      ) {
-        // 1 quiet TTS word skipped by STT
-        mismatches++;
-        k++;
-      } else {
-        break;
-      }
-
-      if (matched >= 2 && matched / h >= 0.75 && h > bestConsumed) {
-        bestConsumed = h;
-      }
-    }
+  if (n === 0) {
+    for (let i = 1; i <= m; i++) rowMin[i] = i;
+    return rowMin;
   }
 
-  return bestConsumed;
+  let prev = new Uint16Array(n + 1);
+  let curr = new Uint16Array(n + 1);
+
+  for (let i = 1; i <= m; i++) {
+    curr[0] = i;
+    let bestInRow = i;
+    const patTok = pattern[i - 1];
+    const isLastPartialTok = allowTrailingPrefixMatch && i === m && patTok.length >= 2;
+
+    for (let j = 1; j <= n; j++) {
+      const refTok = refTokens[j - 1];
+      const matched =
+        tokensRoughlyMatch(patTok, refTok) ||
+        (isLastPartialTok && refTok.startsWith(patTok));
+      const sub = prev[j - 1] + (matched ? 0 : 1);
+      const del = prev[j] + 1;
+      const ins = curr[j - 1] + 1;
+      const val = sub < del ? (sub < ins ? sub : ins) : del < ins ? del : ins;
+      curr[j] = val;
+      if (val < bestInRow) bestInRow = val;
+    }
+
+    rowMin[i] = bestInRow;
+    const swap = prev;
+    prev = curr;
+    curr = swap;
+  }
+
+  return rowMin;
 }
 
 interface EchoAnalysisResult {
@@ -273,72 +284,97 @@ interface EchoAnalysisResult {
 }
 
 /**
- * Distinguishes sequential speaker echo from real user speech (even if the user
- * asks a short question or reuses words the assistant just spoke).
+ * Separates speaker TTS bleed from genuine user speech using ordered sequence alignment
+ * against only the text actually handed to TTS (`spokenReferenceRaw`).
  */
 function analyzeTranscriptAgainstEcho(
   heardRaw: string,
-  assistantReferenceRaw: string,
-  ttsCurrentlyPlaying: boolean
+  spokenReferenceRaw: string,
+  ttsCurrentlyPlaying: boolean,
+  isFinal: boolean
 ): EchoAnalysisResult {
   const trimmed = heardRaw.trim();
   if (!trimmed) {
     return { isEcho: true, shouldBargeIn: false, cleanUserText: "" };
   }
-  if (isQuietVoiceCommand(trimmed)) {
+  if (isEndVoiceCallCommand(trimmed) || isPauseOnlyInterjection(trimmed)) {
+    // Make sure a 1-word "wait"/"stop" wasn't literally spoken by TTS itself
+    const quickToks = expandRawWordToTokens(trimmed);
+    const { flatTokens: refCheck } = tokenizeWithWordMap(spokenReferenceRaw.slice(-1100));
+    if (
+      quickToks.length === 1 &&
+      ttsCurrentlyPlaying &&
+      refCheck.some((rt) => tokensRoughlyMatch(quickToks[0], rt))
+    ) {
+      return { isEcho: true, shouldBargeIn: false, cleanUserText: "" };
+    }
     return { isEcho: false, shouldBargeIn: true, cleanUserText: trimmed };
   }
 
   const { entries, flatTokens: heardTokens, tokenToWordIdx } = tokenizeWithWordMap(trimmed);
-  if (heardTokens.length === 0) {
+  const m = heardTokens.length;
+  if (m === 0) {
     return { isEcho: true, shouldBargeIn: false, cleanUserText: "" };
   }
 
-  const { flatTokens: refTokens } = tokenizeWithWordMap(assistantReferenceRaw.slice(-900));
+  const { flatTokens: refTokens } = tokenizeWithWordMap(spokenReferenceRaw.slice(-1100));
   if (refTokens.length === 0) {
     return {
       isEcho: false,
-      shouldBargeIn:
-        heardTokens.length >= 2 || CONVERSATIONAL_CUE_WORDS.has(heardTokens[0]),
+      shouldBargeIn: isFinal || m >= 2 || STRICT_STOP_INTERJECTIONS.has(heardTokens[0]),
       cleanUserText: trimmed,
     };
   }
 
-  // Single-word check while TTS is actively playing out of speakers
-  if (heardTokens.length === 1) {
+  // 1-word transcript handling
+  if (m === 1) {
     const word = heardTokens[0];
-    const recentTail = refTokens.slice(-14);
-    const inRecentTail = recentTail.some((rt) => tokensRoughlyMatch(word, rt));
+    const inRef = refTokens.some((rt) => tokensRoughlyMatch(word, rt) || (!isFinal && word.length >= 2 && rt.startsWith(word)));
 
-    if (CONVERSATIONAL_CUE_WORDS.has(word) && !inRecentTail) {
+    if (STRICT_STOP_INTERJECTIONS.has(word) && !inRef) {
       return { isEcho: false, shouldBargeIn: true, cleanUserText: trimmed };
     }
-    if (ttsCurrentlyPlaying && inRecentTail) {
+    if (!isFinal && ttsCurrentlyPlaying) {
+      // Wait ~150ms for word 2 during active TTS so a single misheard speaker syllable never self-interrupts
       return { isEcho: true, shouldBargeIn: false, cleanUserText: "" };
     }
-    return {
-      isEcho: false,
-      shouldBargeIn: !ttsCurrentlyPlaying || CONVERSATIONAL_CUE_WORDS.has(word),
-      cleanUserText: trimmed,
-    };
+    if (inRef && ttsCurrentlyPlaying) {
+      return { isEcho: true, shouldBargeIn: false, cleanUserText: "" };
+    }
+    return { isEcho: false, shouldBargeIn: !ttsCurrentlyPlaying, cleanUserText: trimmed };
   }
 
-  // Check if the entire heard phrase is a sequential ordered run from TTS output
-  const prefixTokens = longestOrderedEchoPrefix(heardTokens, refTokens);
-  if (prefixTokens >= heardTokens.length) {
+  // 1. Whole-utterance sequential alignment check
+  const rowMin = computeSequentialEchoProfile(heardTokens, refTokens, !isFinal);
+  const maxWholeEchoEdits = Math.floor(m * 0.35);
+  if (rowMin[m] <= maxWholeEchoEdits) {
     return { isEcho: true, shouldBargeIn: false, cleanUserText: "" };
   }
 
-  // Strip a leading TTS bleed prefix only when it's a clear >=3-token sequential run
-  // (or followed immediately by an interruption cue word like "wait" / "no" / "stop"),
-  // so user sentences like "Click the Downloads tab" never lose their opening verb.
+  // For a 2-word partial while TTS is actively playing out of speakers, if 1 of the 2 words
+  // matches TTS, wait ~150ms for word 3 unless it's an explicit 2-word interruption phrase.
+  if (!isFinal && ttsCurrentlyPlaying && m === 2 && rowMin[2] <= 1) {
+    const twoWordPhrase = `${heardTokens[0]} ${heardTokens[1]}`;
+    if (!TWO_WORD_BARGE_IN_PHRASES.has(twoWordPhrase)) {
+      return { isEcho: true, shouldBargeIn: false, cleanUserText: "" };
+    }
+  }
+
+  // 2. Prefix-echo + user-tail split: find the longest leading TTS echo prefix ending on a matched token
+  let echoPrefixTokens = 0;
+  for (let p = 1; p < m; p++) {
+    if (rowMin[p] === rowMin[p - 1] && rowMin[p] <= Math.floor(p * 0.30)) {
+      echoPrefixTokens = p;
+    }
+  }
+
   let stripWordCount = 0;
-  const nextTokAfterPrefix = heardTokens[prefixTokens] ?? "";
+  const nextTok = heardTokens[echoPrefixTokens] ?? "";
   if (
-    prefixTokens >= 3 ||
-    (prefixTokens >= 1 && CONVERSATIONAL_CUE_WORDS.has(nextTokAfterPrefix))
+    echoPrefixTokens >= 2 ||
+    (echoPrefixTokens === 1 && STRICT_STOP_INTERJECTIONS.has(nextTok))
   ) {
-    const lastEchoWordIdx = tokenToWordIdx[prefixTokens - 1] ?? -1;
+    const lastEchoWordIdx = tokenToWordIdx[echoPrefixTokens - 1] ?? -1;
     stripWordCount = lastEchoWordIdx + 1;
   }
 
@@ -348,15 +384,40 @@ function analyzeTranscriptAgainstEcho(
     .join(" ")
     .trim();
   const remTokens = remainingEntries.flatMap((e) => e.tokens);
+  const remLen = remTokens.length;
 
-  if (!cleanUserText || remTokens.length === 0) {
+  if (!cleanUserText || remLen === 0) {
     return { isEcho: true, shouldBargeIn: false, cleanUserText: "" };
   }
 
-  // Verify the remaining slice isn't itself another sequential TTS echo chunk
-  const remEchoLen = longestOrderedEchoPrefix(remTokens, refTokens);
-  if (remTokens.length >= 2 && remEchoLen >= remTokens.length) {
-    return { isEcho: true, shouldBargeIn: false, cleanUserText: "" };
+  // If we stripped a leading TTS echo prefix during a partial transcript while TTS is still playing,
+  // don't trigger barge-in on a single trailing syllable (could be TTS mid-word); wait for 2+ user words.
+  if (!isFinal && ttsCurrentlyPlaying && stripWordCount > 0) {
+    if (remLen === 1) {
+      const only = remTokens[0];
+      const inRef = refTokens.some((rt) => tokensRoughlyMatch(only, rt) || (only.length >= 2 && rt.startsWith(only)));
+      if (!STRICT_STOP_INTERJECTIONS.has(only) || inRef) {
+        return { isEcho: true, shouldBargeIn: false, cleanUserText: "" };
+      }
+    } else if (remLen === 2) {
+      const twoWord = `${remTokens[0]} ${remTokens[1]}`;
+      const remProfile = computeSequentialEchoProfile(remTokens, refTokens, true);
+      if (
+        remProfile[2] <= 1 &&
+        !TWO_WORD_BARGE_IN_PHRASES.has(twoWord) &&
+        !STRICT_STOP_INTERJECTIONS.has(remTokens[0])
+      ) {
+        return { isEcho: true, shouldBargeIn: false, cleanUserText: "" };
+      }
+    }
+  }
+
+  // Verify the remaining user tail isn't itself another sequential TTS echo span
+  if (remLen >= 2) {
+    const remProfile = computeSequentialEchoProfile(remTokens, refTokens, !isFinal);
+    if (remProfile[remLen] <= Math.floor(remLen * 0.35)) {
+      return { isEcho: true, shouldBargeIn: false, cleanUserText: "" };
+    }
   }
 
   return {
@@ -413,7 +474,6 @@ export function useLocalVoice({
   const listenerStartInFlightRef = useRef(false);
 
   const spokenTurnHistoryRef = useRef("");
-  const latestStreamTextRef = useRef("");
   const lastTtsEndedAtRef = useRef(0);
   const bargeInUnlockedRef = useRef(false);
   const activeTurnSuppressedRef = useRef(false);
@@ -432,11 +492,7 @@ export function useLocalVoice({
   onFinalRef.current = onFinalTranscript;
   onInterruptRef.current = onInterruptStream;
 
-  const getAssistantReferencePool = useCallback(() => {
-    return `${spokenTurnHistoryRef.current} ${latestStreamTextRef.current}`.trim();
-  }, []);
-
-  const isWithinTtsEchoWindow = useCallback((msAfterEnd = 850) => {
+  const isWithinTtsEchoWindow = useCallback((msAfterEnd = 1600) => {
     if (isSpeakingRef.current) return true;
     const elapsed = Date.now() - lastTtsEndedAtRef.current;
     return lastTtsEndedAtRef.current > 0 && elapsed < msAfterEnd;
@@ -454,41 +510,25 @@ export function useLocalVoice({
     await invoke("stop_speaking", { forBargeIn }).catch(() => {});
   }, []);
 
-  const flashInterruptedBadge = useCallback(() => {
+  const flashInterruptedBadge = useCallback((holdMs = 2400) => {
     setJustInterrupted(true);
     if (interruptedTimerRef.current) {
       clearTimeout(interruptedTimerRef.current);
     }
     interruptedTimerRef.current = setTimeout(() => {
       setJustInterrupted(false);
-    }, 1800);
+    }, holdMs);
   }, []);
 
-  const performMidSpeechBargeIn = useCallback(
-    (alreadyStoppedNatively = false) => {
-      activeTurnSuppressedRef.current = true;
-      bargeInUnlockedRef.current = true;
-
-      if (alreadyStoppedNatively) {
-        if (isSpeakingRef.current) {
-          lastTtsEndedAtRef.current = Date.now();
-        }
-        setIsSpeaking(false);
-        isSpeakingRef.current = false;
-        if (typeof window !== "undefined" && "speechSynthesis" in window) {
-          window.speechSynthesis.cancel();
-        }
-      } else {
-        void stopSpeaking(true);
-      }
-
-      if (isStreamingRef.current) {
-        onInterruptRef.current?.();
-      }
-      flashInterruptedBadge();
-    },
-    [flashInterruptedBadge, stopSpeaking]
-  );
+  const performMidSpeechBargeIn = useCallback(() => {
+    activeTurnSuppressedRef.current = true;
+    bargeInUnlockedRef.current = true;
+    void stopSpeaking(true);
+    if (isStreamingRef.current) {
+      onInterruptRef.current?.();
+    }
+    flashInterruptedBadge(2600);
+  }, [flashInterruptedBadge, stopSpeaking]);
 
   const enqueueSpeechChunk = useCallback(
     async (rawChunk: string, interrupt: boolean) => {
@@ -500,7 +540,7 @@ export function useLocalVoice({
       browserTouchedTtsRef.current = true;
       spokenTurnHistoryRef.current = `${spokenTurnHistoryRef.current} ${cleaned}`
         .trim()
-        .slice(-900);
+        .slice(-1100);
 
       try {
         const handledNatively = await invoke<boolean>("speak_text", {
@@ -529,6 +569,7 @@ export function useLocalVoice({
         const utter = new SpeechSynthesisUtterance(cleaned);
         utter.lang = mapLanguageToBcp47(languageRef.current);
         utter.rate = 1.03;
+        utter.volume = 0.85;
         utter.onstart = () => {
           browserTouchedTtsRef.current = true;
           setIsSpeaking(true);
@@ -569,7 +610,6 @@ export function useLocalVoice({
     activeTurnSuppressedRef.current = false;
     bargeInUnlockedRef.current = false;
     spokenTurnHistoryRef.current = "";
-    latestStreamTextRef.current = "";
     activeStreamMsgIdRef.current = assistantMessageId ?? "__next__";
   }, []);
 
@@ -579,8 +619,6 @@ export function useLocalVoice({
 
   const feedAssistantStream = useCallback(
     (fullText: string, streamDone: boolean, messageId?: string) => {
-      latestStreamTextRef.current = cleanSpeechTextClient(fullText).slice(-900);
-
       if ((!ttsEnabledRef.current && !isCallActiveRef.current) || activeTurnSuppressedRef.current) {
         return;
       }
@@ -687,7 +725,6 @@ export function useLocalVoice({
       activeTurnSuppressedRef.current = false;
       bargeInUnlockedRef.current = false;
       spokenTurnHistoryRef.current = "";
-      latestStreamTextRef.current = cleanSpeechTextClient(fullText).slice(-900);
       await enqueueSpeechChunk(fullText, true);
     },
     [enqueueSpeechChunk]
@@ -727,7 +764,28 @@ export function useLocalVoice({
       const transcript = rawTranscript.trim();
       if (!transcript) return;
 
-      if (isQuietVoiceCommand(transcript)) {
+      let finalUserText = transcript;
+      const overlappedTts =
+        bargeInUnlockedRef.current ||
+        browserTouchedTtsRef.current ||
+        isWithinTtsEchoWindow(1650);
+
+      if (overlappedTts) {
+        const analysis = analyzeTranscriptAgainstEcho(
+          transcript,
+          spokenTurnHistoryRef.current,
+          isSpeakingRef.current,
+          true
+        );
+        if (analysis.isEcho || !analysis.cleanUserText) {
+          bargeInUnlockedRef.current = false;
+          browserTouchedTtsRef.current = false;
+          return;
+        }
+        finalUserText = analysis.cleanUserText;
+      }
+
+      if (isEndVoiceCallCommand(finalUserText)) {
         setIsCallActive(false);
         isCallActiveRef.current = false;
         setIsMuted(false);
@@ -746,38 +804,33 @@ export function useLocalVoice({
         return;
       }
 
-      let finalUserText = transcript;
-      const overlappedTts =
-        bargeInUnlockedRef.current ||
-        browserTouchedTtsRef.current ||
-        isWithinTtsEchoWindow(900);
-
-      if (overlappedTts) {
-        const analysis = analyzeTranscriptAgainstEcho(
-          transcript,
-          getAssistantReferencePool(),
-          isSpeakingRef.current
-        );
-        if (analysis.isEcho || !analysis.cleanUserText) {
-          bargeInUnlockedRef.current = false;
-          browserTouchedTtsRef.current = false;
-          return;
-        }
-        finalUserText = analysis.cleanUserText;
-      }
-
       bargeInUnlockedRef.current = false;
       browserTouchedTtsRef.current = false;
 
+      // If the user only said "wait", "hold on", "pause", or "stop", keep the assistant paused
+      // and wait quietly in Listening mode for their next prompt instead of sending "hold on" to the LLM.
+      if (isPauseOnlyInterjection(finalUserText)) {
+        activeTurnSuppressedRef.current = true;
+        if (isSpeakingRef.current) {
+          void stopSpeaking(false);
+        }
+        if (isStreamingRef.current) {
+          onInterruptRef.current?.();
+        }
+        setLiveTranscript("");
+        flashInterruptedBadge(3500);
+        return;
+      }
+
       if (isSpeakingRef.current || isStreamingRef.current) {
-        performMidSpeechBargeIn(false);
+        performMidSpeechBargeIn();
       }
 
       prepareTurnForSpeech("__next__");
       void onFinalRef.current(finalUserText);
     },
     [
-      getAssistantReferencePool,
+      flashInterruptedBadge,
       isWithinTtsEchoWindow,
       performMidSpeechBargeIn,
       prepareTurnForSpeech,
@@ -872,22 +925,26 @@ export function useLocalVoice({
           if (
             isSpeakingRef.current ||
             browserTouchedTtsRef.current ||
-            isWithinTtsEchoWindow(850)
+            isWithinTtsEchoWindow(1600)
           ) {
             const analysis = analyzeTranscriptAgainstEcho(
               clean,
-              getAssistantReferencePool(),
-              isSpeakingRef.current
+              spokenTurnHistoryRef.current,
+              isSpeakingRef.current,
+              false
             );
             if (analysis.isEcho) {
               return;
             }
             displayClean = analysis.cleanUserText;
             if (analysis.shouldBargeIn && (isSpeakingRef.current || isStreamingRef.current)) {
-              performMidSpeechBargeIn(false);
+              performMidSpeechBargeIn();
             }
           } else if (isStreamingRef.current) {
-            performMidSpeechBargeIn(false);
+            const toks = expandRawWordToTokens(clean);
+            if (toks.length >= 2 || STRICT_STOP_INTERJECTIONS.has(toks[0] ?? "")) {
+              performMidSpeechBargeIn();
+            }
           }
 
           browserAccumTextRef.current = displayClean;
@@ -944,7 +1001,6 @@ export function useLocalVoice({
     [
       checkPermissions,
       dispatchUserUtterance,
-      getAssistantReferencePool,
       isWithinTtsEchoWindow,
       performMidSpeechBargeIn,
       stopSpeaking,
@@ -1094,36 +1150,34 @@ export function useLocalVoice({
     void checkPermissions(false);
 
     async function setupListeners() {
-      const unBargeIn = await listen<VoiceBargeInPayload>("voice-barge-in", (e) => {
-        if (disposed || e.payload.windowLabel !== windowLabel) return;
-        performMidSpeechBargeIn(true);
-      });
-      if (disposed) return unBargeIn();
-      unsubs.push(unBargeIn);
-
       const unTranscript = await listen<VoiceTranscriptPayload>("voice-transcript", (e) => {
         if (disposed || e.payload.windowLabel !== windowLabel) return;
         const { text, isFinal } = e.payload;
 
         if (!isFinal) {
-          if (isWithinTtsEchoWindow(850) || bargeInUnlockedRef.current) {
+          if (isWithinTtsEchoWindow(1600) || bargeInUnlockedRef.current) {
             const analysis = analyzeTranscriptAgainstEcho(
               text,
-              getAssistantReferencePool(),
-              isSpeakingRef.current
+              spokenTurnHistoryRef.current,
+              isSpeakingRef.current,
+              false
             );
             if (analysis.isEcho) {
               return;
             }
             if (analysis.shouldBargeIn && (isSpeakingRef.current || isStreamingRef.current)) {
-              performMidSpeechBargeIn(false);
+              performMidSpeechBargeIn();
             }
             setLiveTranscript(analysis.cleanUserText);
             return;
           }
 
-          if (isStreamingRef.current && text.trim().length > 0) {
-            performMidSpeechBargeIn(false);
+          // Stream is generating before TTS starts: interrupt on 2+ words or an explicit stop word
+          if (isStreamingRef.current) {
+            const { flatTokens } = tokenizeWithWordMap(text);
+            if (flatTokens.length >= 2 || STRICT_STOP_INTERJECTIONS.has(flatTokens[0] ?? "")) {
+              performMidSpeechBargeIn();
+            }
           }
 
           setLiveTranscript(text);
@@ -1185,7 +1239,6 @@ export function useLocalVoice({
   }, [
     checkPermissions,
     dispatchUserUtterance,
-    getAssistantReferencePool,
     isWithinTtsEchoWindow,
     performMidSpeechBargeIn,
     windowLabel,

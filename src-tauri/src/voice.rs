@@ -9,6 +9,8 @@ pub struct VoiceStatus {
     pub native_tts_supported: bool,
     pub mic_permission: bool,
     pub speech_permission: bool,
+    pub mic_status: String,
+    pub speech_status: String,
     pub on_device_stt_available: bool,
     pub platform: String,
 }
@@ -104,7 +106,6 @@ pub fn sanitize_text_for_speech(raw: &str) -> String {
         return String::new();
     }
 
-    // 1. Replace fenced code blocks (` ```...``` `) with a brief spoken cue
     let mut without_fences = String::with_capacity(raw.len());
     let mut rest = raw;
     let mut replaced_fence = false;
@@ -118,14 +119,12 @@ pub fn sanitize_text_for_speech(raw: &str) -> String {
             }
             rest = &after_open[close_idx + 3..];
         } else {
-            // Unclosed streaming code fence: ignore trailing code tokens
             rest = "";
             break;
         }
     }
     without_fences.push_str(rest);
 
-    // 2. Convert Markdown links `[label](url)` -> `label`, and strip bracketed doc citations `[report.pdf, p. 4]`
     let mut link_cleaned = String::with_capacity(without_fences.len());
     let chars: Vec<char> = without_fences.chars().collect();
     let mut i = 0usize;
@@ -144,7 +143,6 @@ pub fn sanitize_text_for_speech(raw: &str) -> String {
                     }
                 }
 
-                // Skip RAG citation brackets like `[report.pdf, p. 4]`
                 let lower_inner = inner.to_lowercase();
                 if lower_inner.contains(".pdf")
                     || lower_inner.contains(".docx")
@@ -160,14 +158,12 @@ pub fn sanitize_text_for_speech(raw: &str) -> String {
         i += 1;
     }
 
-    // 3. Clean line-level Markdown markers (headings, bullets, table divider lines, formatting symbols)
     let mut cleaned_lines = Vec::new();
     for line in link_cleaned.lines() {
         let trimmed = line.trim();
         if trimmed.is_empty() {
             continue;
         }
-        // Skip pure Markdown table separator lines (`| --- | --- |`)
         if trimmed
             .chars()
             .all(|c| matches!(c, '|' | '-' | ':' | ' ' | '\t'))
@@ -194,7 +190,6 @@ pub fn sanitize_text_for_speech(raw: &str) -> String {
             })
             .collect();
 
-        // Remove bare http/https URLs
         let words: Vec<&str> = line_no_symbols
             .split_whitespace()
             .filter(|w| !w.starts_with("http://") && !w.starts_with("https://"))
@@ -234,17 +229,21 @@ pub async fn start_voice_listening(
     app: AppHandle,
     window_label: String,
     language: Option<String>,
-    auto_stop_on_silence: Option<bool>,
+    continuous: Option<bool>,
+    interrupt_tts: Option<bool>,
 ) -> Result<(), String> {
     init_voice_bridge(&app);
     if let Ok(mut route) = routing_lock().lock() {
         route.stt_window = window_label;
     }
     let lang = language.unwrap_or_else(|| "English".into());
-    let auto_stop = auto_stop_on_silence.unwrap_or(true);
-    tokio::task::spawn_blocking(move || platform_start_listening(&lang, auto_stop))
-        .await
-        .map_err(|e| format!("Voice listener worker failed: {e}"))?
+    let is_continuous = continuous.unwrap_or(true);
+    let should_interrupt = interrupt_tts.unwrap_or(false);
+    tokio::task::spawn_blocking(move || {
+        platform_start_listening(&lang, is_continuous, should_interrupt)
+    })
+    .await
+    .map_err(|e| format!("Voice listener worker failed: {e}"))?
 }
 
 #[tauri::command]
@@ -261,8 +260,6 @@ pub async fn cancel_voice_listening() -> Result<(), String> {
         .map_err(|e| format!("Failed cancelling voice listener: {e}"))
 }
 
-/// Speaks `text` natively when supported (returning `Ok(true)` on macOS), or returns `Ok(false)`
-/// so the frontend falls back to WebView `speechSynthesis` on platforms without native TTS.
 #[tauri::command]
 pub async fn speak_text(
     app: AppHandle,
@@ -282,7 +279,7 @@ pub async fn speak_text(
     }
     let lang = language.unwrap_or_else(|| "English".into());
     let should_interrupt = interrupt.unwrap_or(false);
-    let rate_mult = rate.unwrap_or(1.0);
+    let rate_mult = rate.unwrap_or(1.03);
 
     tokio::task::spawn_blocking(move || {
         platform_speak(&cleaned, &lang, should_interrupt, rate_mult)
@@ -320,11 +317,14 @@ mod macos_impl {
             out_mic_ok: *mut bool,
             out_speech_ok: *mut bool,
             out_on_device_available: *mut bool,
+            out_mic_auth_code: *mut i32,
+            out_speech_auth_code: *mut i32,
         );
         fn macos_voice_open_settings(kind_utf8: *const c_char) -> bool;
         fn macos_voice_start_listening(
             lang_utf8: *const c_char,
-            auto_stop_on_silence: bool,
+            continuous_mode: bool,
+            interrupt_tts: bool,
             out_error: *mut *mut c_char,
         ) -> bool;
         fn macos_voice_stop_listening();
@@ -340,6 +340,15 @@ mod macos_impl {
     }
 
     static REGISTER_CB_ONCE: Once = Once::new();
+
+    fn auth_code_to_str(code: i32) -> &'static str {
+        match code {
+            3 => "authorized",
+            2 => "denied",
+            1 => "restricted",
+            _ => "not_determined",
+        }
+    }
 
     extern "C" fn handle_macos_voice_event(event_type: i32, text_ptr: *const c_char, level: f32) {
         let Some(app) = APP_HANDLE_CELL.get() else {
@@ -430,12 +439,16 @@ mod macos_impl {
         let mut mic_ok = false;
         let mut speech_ok = false;
         let mut on_device = false;
+        let mut mic_code: i32 = 0;
+        let mut speech_code: i32 = 0;
         unsafe {
             macos_voice_check_status(
                 prompt_if_needed,
                 &mut mic_ok,
                 &mut speech_ok,
                 &mut on_device,
+                &mut mic_code,
+                &mut speech_code,
             );
         }
         VoiceStatus {
@@ -443,6 +456,8 @@ mod macos_impl {
             native_tts_supported: true,
             mic_permission: mic_ok,
             speech_permission: speech_ok,
+            mic_status: auth_code_to_str(mic_code).into(),
+            speech_status: auth_code_to_str(speech_code).into(),
             on_device_stt_available: on_device,
             platform: "macos".into(),
         }
@@ -459,12 +474,16 @@ mod macos_impl {
         }
     }
 
-    pub fn start_listening(lang: &str, auto_stop: bool) -> Result<(), String> {
+    pub fn start_listening(
+        lang: &str,
+        continuous: bool,
+        interrupt_tts: bool,
+    ) -> Result<(), String> {
         register_callback();
         let c_lang = CString::new(lang).unwrap_or_else(|_| CString::new("English").unwrap());
         let mut err_ptr: *mut c_char = std::ptr::null_mut();
         let ok = unsafe {
-            macos_voice_start_listening(c_lang.as_ptr(), auto_stop, &mut err_ptr)
+            macos_voice_start_listening(c_lang.as_ptr(), continuous, interrupt_tts, &mut err_ptr)
         };
         if ok {
             Ok(())
@@ -529,8 +548,12 @@ fn platform_open_settings(kind: Option<&str>) -> Result<(), String> {
 }
 
 #[cfg(target_os = "macos")]
-fn platform_start_listening(lang: &str, auto_stop: bool) -> Result<(), String> {
-    macos_impl::start_listening(lang, auto_stop)
+fn platform_start_listening(
+    lang: &str,
+    continuous: bool,
+    interrupt_tts: bool,
+) -> Result<(), String> {
+    macos_impl::start_listening(lang, continuous, interrupt_tts)
 }
 
 #[cfg(target_os = "macos")]
@@ -565,6 +588,8 @@ fn platform_check_status(_prompt_if_needed: bool) -> VoiceStatus {
         native_tts_supported: false,
         mic_permission: true,
         speech_permission: true,
+        mic_status: "authorized".into(),
+        speech_status: "authorized".into(),
         on_device_stt_available: false,
         platform: std::env::consts::OS.into(),
     }
@@ -595,7 +620,11 @@ fn platform_open_settings(kind: Option<&str>) -> Result<(), String> {
 }
 
 #[cfg(not(target_os = "macos"))]
-fn platform_start_listening(_lang: &str, _auto_stop: bool) -> Result<(), String> {
+fn platform_start_listening(
+    _lang: &str,
+    _continuous: bool,
+    _interrupt_tts: bool,
+) -> Result<(), String> {
     Err("Native OS speech capture is macOS-only; frontend Web Speech fallback should be used.".into())
 }
 
@@ -612,8 +641,6 @@ fn platform_speak(_text: &str, _lang: &str, _interrupt: bool, _rate: f32) -> boo
 
 #[cfg(not(target_os = "macos"))]
 fn platform_stop_speaking() {}
-
-// ---------------- UNIT TESTS ----------------
 
 #[cfg(test)]
 mod tests {

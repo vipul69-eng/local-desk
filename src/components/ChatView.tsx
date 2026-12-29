@@ -737,6 +737,28 @@ function handleSubmit() {
         onToggleMute={() => void voice.toggleMute()}
         onEndCall={() => void voice.endCall()}
       />
+
+      {voice.voiceError && (
+        <div
+          className="quickbar-error"
+          style={{
+            margin: "8px 14px 0",
+            display: "flex",
+            alignItems: "center",
+            justifyContent: "space-between",
+            gap: "10px",
+          }}
+        >
+          <span>{voice.voiceError}</span>
+          <button
+            type="button"
+            className="btn-copy-subtle"
+            onClick={() => voice.setVoiceError(null)}
+          >
+            Dismiss
+          </button>
+        </div>
+      )}
       
       <textarea
         ref={textareaRef}

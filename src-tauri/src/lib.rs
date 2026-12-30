@@ -2047,12 +2047,16 @@ async fn delete_chat_thread(
     state: State<'_, AppState>,
     thread_id: String,
 ) -> Result<(), String> {
+    tools::clear_pending_confirmation(&thread_id);
     rag::delete_thread_index(&app, &state.rag_cache, &thread_id).await;
     threads::delete_thread(&app, &thread_id).await
 }
 
 #[tauri::command]
-async fn clear_chat_memory(_thread_id: Option<String>) -> Result<(), String> {
+async fn clear_chat_memory(thread_id: Option<String>) -> Result<(), String> {
+    if let Some(tid) = thread_id.as_deref() {
+        tools::clear_pending_confirmation(tid);
+    }
     Ok(())
 }
 
@@ -3141,6 +3145,13 @@ pub fn build_app() -> tauri::App {
             voice::stop_speaking,
             whisper::download_speech_model,
             whisper::cancel_speech_model_download,
+            get_searxng_url,
+            set_searxng_url,
+            tools::get_assistant_config,
+            tools::update_assistant_preferences,
+            tools::approve_terminal_command,
+            tools::cancel_terminal_command,
+            tools::reveal_in_file_manager,
         ])
         .build(tauri::generate_context!())
         .expect("error while building tauri application")

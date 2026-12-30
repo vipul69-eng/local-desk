@@ -3,20 +3,27 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import type {
   AppBootstrap,
+  AssistantConfig,
   AssistantModeId,
+  AssistantPreferencesPatch,
   AttachedFile,
+  ChatAttachmentsChangedPayload,
+  ChatFilesLocatedPayload,
   ChatStreamPayload,
   ChatThreadSummary,
   DownloadProgressPayload,
   FriendlyError,
   LanguageOption,
+  LocatedFileChip,
   ServerStatus,
   SidecarStatusPayload,
   StoredChatThread,
+  TerminalConfirmationPayload,
+  TerminalConfirmationResolvedPayload,
+  TerminalExecutionResult,
   TimerUpdatePayload,
   ToolActivityPayload,
   UiChatMessage,
-  ChatAttachmentsChangedPayload
 } from "../types";
 import { buildHistoryForApi, isVoiceContinuation } from "../lib/chatHistory";
 
@@ -81,14 +88,49 @@ function toFriendlyError(raw: string): FriendlyError {
   };
 }
 
-/** A reply with nothing to show: no text, no steps, no images. */
+/** A reply with nothing to show: no text, no steps, no images, no action cards or file chips. */
 function isEmptyReply(message: UiChatMessage): boolean {
   return (
     message.role === "assistant" &&
     message.content.trim().length === 0 &&
     (message.toolSteps?.length ?? 0) === 0 &&
-    (message.images?.length ?? 0) === 0
+    (message.images?.length ?? 0) === 0 &&
+    !message.terminalConfirmation &&
+    (message.locatedFiles?.length ?? 0) === 0
   );
+}
+
+function mergeLocatedFiles(
+  existing: LocatedFileChip[] | undefined,
+  incoming: LocatedFileChip[]
+): LocatedFileChip[] {
+  const byPath = new Map<string, LocatedFileChip>();
+  for (const item of existing ?? []) {
+    byPath.set(item.path, item);
+  }
+  for (const item of incoming) {
+    byPath.set(item.path, item);
+  }
+  return Array.from(byPath.values()).slice(0, 8);
+}
+
+/** Marks stale pending/running terminal confirmations as expired when reopening an older saved thread. */
+function normalizeLoadedMessages(loaded: UiChatMessage[]): UiChatMessage[] {
+  const now = Date.now();
+  return loaded.map((m) => {
+    const tc = m.terminalConfirmation;
+    if (!tc) return m;
+    if (tc.status === "running" || (tc.status === "pending" && now > tc.expiresAtMs)) {
+      return {
+        ...m,
+        terminalConfirmation: {
+          ...tc,
+          status: "expired",
+        },
+      };
+    }
+    return m;
+  });
 }
 
 /**
@@ -156,8 +198,8 @@ export function useLocalAi() {
 
   const [serverStatus, setServerStatus] = useState<ServerStatus>("stopped");
   const [allowOnlineTools, setAllowOnlineTools] = useState(true);
-  const [assistantMode, setAssistantMode] = useState<AssistantModeId>("everyday");
-  const [language, setLanguage] = useState<LanguageOption>(LANGUAGE_OPTIONS[0]);
+  const [assistantMode, setAssistantModeState] = useState<AssistantModeId>("everyday");
+  const [language, setLanguageState] = useState<LanguageOption>(LANGUAGE_OPTIONS[0]);
   const [userName, setUserName] = useState<string>(() => {
     try {
       return localStorage.getItem("local_desk_local_user") ?? "";
@@ -186,7 +228,7 @@ export function useLocalAi() {
   // either order. Writes to one conversation are therefore chained here and reach the backend
   // one at a time, in the order they were asked for: an older snapshot never lands after a newer
   // one, and a save still in flight never brings back a conversation that was just deleted.
-  const threadWritesRef = useRef<Map<string, Promise<void>>>(new Map());
+  const threadWritesRef = useRef>>(new Map());
   // Conversations deleted in this session. A save asked for after the delete is dropped.
   const deletedThreadIdsRef = useRef<Set<string>>(new Set());
   const [timers, setTimers] = useState<TimerUpdatePayload[]>([]);
@@ -201,12 +243,27 @@ export function useLocalAi() {
     []
   );
 
-  const saveUserProfile = useCallback((name: string) => {
-    const clean = name.trim();
-    setUserName(clean);
+  const applyConfigToState = useCallback((cfg: AssistantConfig) => {
+    setAllowOnlineTools(cfg.allowOnlineTools);
+    if (
+      cfg.assistantMode === "everyday" ||
+      cfg.assistantMode === "quick" ||
+      cfg.assistantMode === "detailed" ||
+      cfg.assistantMode === "writing"
+    ) {
+      setAssistantModeState(cfg.assistantMode);
+    }
+    const matchedLang = LANGUAGE_OPTIONS.find(
+      (opt) => opt.code === (cfg.languageCode ?? "").toUpperCase()
+    );
+    if (matchedLang) {
+      setLanguageState(matchedLang);
+    }
+    const cleanName = (cfg.userName ?? "").trim();
+    setUserName(cleanName);
     try {
-      if (clean) {
-        localStorage.setItem("local_desk_local_user", clean);
+      if (cleanName) {
+        localStorage.setItem("local_desk_local_user", cleanName);
       } else {
         localStorage.removeItem("local_desk_local_user");
       }
@@ -214,6 +271,52 @@ export function useLocalAi() {
       // Ignore localStorage failures
     }
   }, []);
+
+  const persistPreferencesPatch = useCallback((patch: AssistantPreferencesPatch) => {
+    void invoke<AssistantConfig>("update_assistant_preferences", { patch }).catch(() => {});
+  }, []);
+
+  const setAssistantMode = useCallback(
+    (mode: AssistantModeId) => {
+      setAssistantModeState(mode);
+      persistPreferencesPatch({ assistantMode: mode });
+    },
+    [persistPreferencesPatch]
+  );
+
+  const setLanguage = useCallback(
+    (opt: LanguageOption) => {
+      setLanguageState(opt);
+      persistPreferencesPatch({ languageCode: opt.code });
+    },
+    [persistPreferencesPatch]
+  );
+
+  const toggleOnlineTools = useCallback(() => {
+    setAllowOnlineTools((prev) => {
+      const next = !prev;
+      persistPreferencesPatch({ allowOnlineTools: next });
+      return next;
+    });
+  }, [persistPreferencesPatch]);
+
+  const saveUserProfile = useCallback(
+    (name: string) => {
+      const clean = name.trim();
+      setUserName(clean);
+      try {
+        if (clean) {
+          localStorage.setItem("local_desk_local_user", clean);
+        } else {
+          localStorage.removeItem("local_desk_local_user");
+        }
+      } catch {
+        // Ignore localStorage failures
+      }
+      persistPreferencesPatch({ userName: clean });
+    },
+    [persistPreferencesPatch]
+  );
 
   const upsertThreadSummary = useCallback((summary: ChatThreadSummary) => {
     setThreads((prev) => {
@@ -248,13 +351,17 @@ export function useLocalAi() {
   const persistSnapshot = useCallback(
     async (meta: ThreadMeta, snapshot: UiChatMessage[]) => {
       const nonEmpty = snapshot.filter(
-        (m) => m.content.trim().length > 0 || (m.toolSteps && m.toolSteps.length > 0)
+        (m) =>
+          m.content.trim().length > 0 ||
+          (m.toolSteps && m.toolSteps.length > 0) ||
+          Boolean(m.terminalConfirmation) ||
+          Boolean(m.locatedFiles && m.locatedFiles.length > 0)
       );
       if (nonEmpty.length === 0) return;
 
       // Strip base64 vision data URLs before persisting so thread JSON files stay lightweight.
-      // Everything else is kept, including the interrupted / failed / localAction / screenApp
-      // flags, so a reopened conversation is sent to the model the same way as before.
+      // Everything else is kept, including interrupted / failed / localAction / screenApp /
+      // locatedFiles / terminalConfirmation states.
       const lightweightMessages: UiChatMessage[] = nonEmpty.map(
         ({ images: _images, ...rest }) => rest
       );
@@ -359,6 +466,16 @@ export function useLocalAi() {
       }
       unlisteners.push(unSidecar);
 
+      const unCfg = await listen<AssistantConfig>("assistant-config-updated", (e) => {
+        if (disposed) return;
+        applyConfigToState(e.payload);
+      });
+      if (disposed) {
+        unCfg();
+        return;
+      }
+      unlisteners.push(unCfg);
+
       const unTool = await listen<ToolActivityPayload>("chat-tool-activity", (e) => {
         if (disposed) return;
         const { request_id, step_id, label, status } = e.payload;
@@ -376,8 +493,6 @@ export function useLocalAi() {
           if (!known) return;
         }
 
-        
-
         updateMessages((prev) =>
           prev.map((m) => {
             if (m.id !== request_id) return m;
@@ -392,8 +507,6 @@ export function useLocalAi() {
           })
         );
       });
-
-      
       if (disposed) {
         unTool();
         return;
@@ -447,6 +560,103 @@ export function useLocalAi() {
         return;
       }
       unlisteners.push(unAttach);
+
+      const unFiles = await listen<ChatFilesLocatedPayload>("chat-files-located", (e) => {
+        if (disposed) return;
+        const { threadId, requestId, files } = e.payload;
+        if (threadId !== activeThreadMetaRef.current.id || files.length === 0) return;
+
+        updateMessages((prev) =>
+          prev.map((m) =>
+            m.id === requestId
+              ? { ...m, locatedFiles: mergeLocatedFiles(m.locatedFiles, files) }
+              : m
+          )
+        );
+      });
+      if (disposed) {
+        unFiles();
+        return;
+      }
+      unlisteners.push(unFiles);
+
+      const unConfirmReq = await listen<TerminalConfirmationPayload>(
+        "terminal-confirmation-requested",
+        (e) => {
+          if (disposed) return;
+          const p = e.payload;
+          if (p.threadId !== activeThreadMetaRef.current.id) return;
+
+          updateMessages((prev) =>
+            prev.map((m) => {
+              if (m.id === p.requestId) {
+                return {
+                  ...m,
+                  terminalConfirmation: {
+                    confirmationId: p.confirmationId,
+                    threadId: p.threadId,
+                    command: p.command,
+                    workingDir: p.workingDir,
+                    displayWorkingDir: p.displayWorkingDir,
+                    reason: p.reason,
+                    expiresAtMs: p.expiresAtMs,
+                    status: "pending",
+                  },
+                };
+              }
+              if (m.terminalConfirmation?.status === "pending") {
+                return {
+                  ...m,
+                  terminalConfirmation: {
+                    ...m.terminalConfirmation,
+                    status: "superseded",
+                  },
+                };
+              }
+              return m;
+            })
+          );
+        }
+      );
+      if (disposed) {
+        unConfirmReq();
+        return;
+      }
+      unlisteners.push(unConfirmReq);
+
+      const unConfirmRes = await listen<TerminalConfirmationResolvedPayload>(
+        "terminal-confirmation-resolved",
+        (e) => {
+          if (disposed) return;
+          const p = e.payload;
+          if (p.threadId !== activeThreadMetaRef.current.id) return;
+
+          const next = updateMessages((prev) =>
+            prev.map((m) => {
+              if (m.terminalConfirmation?.confirmationId !== p.confirmationId) return m;
+              return {
+                ...m,
+                terminalConfirmation: {
+                  ...m.terminalConfirmation,
+                  status: p.status,
+                  exitCode: p.exitCode ?? m.terminalConfirmation.exitCode,
+                  output: p.output ?? m.terminalConfirmation.output,
+                  error: p.error ?? m.terminalConfirmation.error,
+                },
+              };
+            })
+          );
+
+          if (!isStreamingRef.current) {
+            void persistSnapshot(activeThreadMetaRef.current, next);
+          }
+        }
+      );
+      if (disposed) {
+        unConfirmRes();
+        return;
+      }
+      unlisteners.push(unConfirmRes);
 
       const unChat = await listen<ChatStreamPayload>("chat-stream", (e) => {
         if (disposed) return;
@@ -510,7 +720,7 @@ export function useLocalAi() {
             createdAt: loaded.createdAt,
           };
           setActiveThreadId(loaded.id);
-          updateMessages(() => loaded.messages);
+          updateMessages(() => normalizeLoadedMessages(loaded.messages));
         } catch {
           // Ignore if thread was empty
         }
@@ -520,10 +730,12 @@ export function useLocalAi() {
         return;
       }
       unlisteners.push(unOpenThread);
+
       try {
-        const [boot, savedThreads] = await Promise.all([
+        const [boot, savedThreads, savedCfg] = await Promise.all([
           invoke<AppBootstrap>("get_initial_state"),
           invoke<ChatThreadSummary[]>("list_chat_threads").catch(() => []),
+          invoke<AssistantConfig>("get_assistant_config").catch(() => null),
         ]);
         if (disposed) return;
         setModelReady(boot.model_ready);
@@ -531,6 +743,20 @@ export function useLocalAi() {
         setDownloadedBytes(boot.downloaded_bytes);
         setServerStatus(boot.server_status);
         setThreads(savedThreads);
+        if (savedCfg) {
+          let legacyName = "";
+          try {
+            legacyName = (localStorage.getItem("local_desk_local_user") ?? "").trim();
+          } catch {
+            legacyName = "";
+          }
+          if (!savedCfg.userName && legacyName) {
+            applyConfigToState({ ...savedCfg, userName: legacyName });
+            persistPreferencesPatch({ userName: legacyName });
+          } else {
+            applyConfigToState(savedCfg);
+          }
+        }
         if (boot.last_error) setError(toFriendlyError(boot.last_error));
       } catch (err) {
         if (!disposed) setError(toFriendlyError(String(err)));
@@ -544,7 +770,14 @@ export function useLocalAi() {
       disposed = true;
       unlisteners.forEach((fn) => fn());
     };
-  }, [finishStream, persistSnapshot, stopAndSaveActive, updateMessages]);
+  }, [
+    applyConfigToState,
+    finishStream,
+    persistPreferencesPatch,
+    persistSnapshot,
+    stopAndSaveActive,
+    updateMessages,
+  ]);
 
   const startOrResumeDownload = useCallback(async () => {
     setError(null);
@@ -618,7 +851,7 @@ export function useLocalAi() {
           createdAt: loaded.createdAt,
         };
         setActiveThreadId(loaded.id);
-        updateMessages(() => loaded.messages);
+        updateMessages(() => normalizeLoadedMessages(loaded.messages));
       } catch (err) {
         if (loadSeq !== threadLoadSeqRef.current) return;
         setError(toFriendlyError(String(err)));
@@ -825,16 +1058,139 @@ export function useLocalAi() {
     ]
   );
 
+  const approveTerminalConfirmation = useCallback(
+    async (confirmationId: string) => {
+      const meta = activeThreadMetaRef.current;
+      updateMessages((prev) =>
+        prev.map((m) =>
+          m.terminalConfirmation?.confirmationId === confirmationId
+            ? {
+                ...m,
+                terminalConfirmation: {
+                  ...m.terminalConfirmation,
+                  status: "running",
+                  error: null,
+                },
+              }
+            : m
+        )
+      );
+
+      try {
+        const res = await invoke<TerminalExecutionResult>("approve_terminal_command", {
+          threadId: meta.id,
+          confirmationId,
+        });
+        const ok = !res.timedOut && !res.permissionDenied && res.exitCode === 0;
+        const auditLine = ok
+          ? `Approved and ran \`${res.command}\` in ${res.displayWorkingDir} (exit 0).`
+          : `Approved \`${res.command}\` in ${res.displayWorkingDir} (${
+              res.timedOut
+                ? "timed out"
+                : res.permissionDenied
+                ? "permission denied"
+                : `exit ${res.exitCode ?? "error"}`
+            }).`;
+
+        const next = updateMessages((prev) => [
+          ...prev.map((m) =>
+            m.terminalConfirmation?.confirmationId === confirmationId
+              ? {
+                  ...m,
+                  terminalConfirmation: {
+                    ...m.terminalConfirmation,
+                    status: (ok ? "approved" : "failed") as "approved" | "failed",
+                    exitCode: res.exitCode,
+                    output: res.output,
+                    error: res.timedOut
+                      ? res.output
+                      : res.permissionDenied
+                      ? "Blocked by OS privacy permissions."
+                      : null,
+                  },
+                }
+              : m
+          ),
+          {
+            id: crypto.randomUUID(),
+            role: "assistant" as const,
+            content: auditLine,
+            localAction: true,
+            createdAt: Date.now(),
+          },
+        ]);
+        void persistSnapshot(meta, next);
+      } catch (err) {
+        const errText = String(err);
+        const isExpired = errText.toLowerCase().includes("expired");
+        const next = updateMessages((prev) =>
+          prev.map((m) =>
+            m.terminalConfirmation?.confirmationId === confirmationId
+              ? {
+                  ...m,
+                  terminalConfirmation: {
+                    ...m.terminalConfirmation,
+                    status: isExpired ? "expired" : "failed",
+                    error: errText,
+                  },
+                }
+              : m
+          )
+        );
+        void persistSnapshot(meta, next);
+      }
+    },
+    [persistSnapshot, updateMessages]
+  );
+
+  const cancelTerminalConfirmation = useCallback(
+    async (confirmationId: string) => {
+      const meta = activeThreadMetaRef.current;
+      let cancelledCmd = "";
+      messagesRef.current.forEach((m) => {
+        if (m.terminalConfirmation?.confirmationId === confirmationId) {
+          cancelledCmd = m.terminalConfirmation.command;
+        }
+      });
+
+      await invoke("cancel_terminal_command", {
+        threadId: meta.id,
+        confirmationId,
+      }).catch(() => {});
+
+      const next = updateMessages((prev) => [
+        ...prev.map((m) =>
+          m.terminalConfirmation?.confirmationId === confirmationId
+            ? {
+                ...m,
+                terminalConfirmation: {
+                  ...m.terminalConfirmation,
+                  status: "cancelled" as const,
+                },
+              }
+            : m
+        ),
+        {
+          id: crypto.randomUUID(),
+          role: "assistant" as const,
+          content: cancelledCmd
+            ? `Cancelled terminal command \`${cancelledCmd}\`.`
+            : "Cancelled terminal command.",
+          localAction: true,
+          createdAt: Date.now(),
+        },
+      ]);
+      void persistSnapshot(meta, next);
+    },
+    [persistSnapshot, updateMessages]
+  );
+
   const stopGeneration = useCallback(async () => {
     await stopAndSaveActive();
   }, [stopAndSaveActive]);
 
   const dismissTimer = useCallback((id: number) => {
     setTimers((prev) => prev.filter((t) => t.id !== id));
-  }, []);
-
-  const toggleOnlineTools = useCallback(() => {
-    setAllowOnlineTools((prev) => !prev);
   }, []);
 
   const reportClientError = useCallback((summary: string, detail?: string) => {
@@ -873,6 +1229,8 @@ export function useLocalAi() {
     renameThread,
     deleteThread,
     sendMessage,
+    approveTerminalConfirmation,
+    cancelTerminalConfirmation,
     stopGeneration,
     dismissTimer,
     toggleOnlineTools,

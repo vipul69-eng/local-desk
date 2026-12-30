@@ -371,12 +371,22 @@ const activeToolLabel = rawToolLabel ? formatSafeToolBadgeLabel(rawToolLabel) : 
         setIndexingStatus(`Getting ${p.fileName} ready... ${pct}%`);
       } else if (p.stage === "ready") {
         setIndexingStatus(null);
+        void refreshAttachments(p.threadId).catch(() => {});
       } else if (p.stage === "error") {
         setIndexingStatus(`Couldn't add "${p.fileName}". Please check the file and try again.`);
       }
     }).then((fn) => {
       if (disposed) fn();
       else unlistenProgressFn = fn;
+    });
+
+    let unlistenAttachFn: (() => void) | null = null;
+    listen<{ threadId: string }>("chat-attachments-changed", (e) => {
+      if (disposed || e.payload.threadId !== activeThreadIdRef.current) return;
+      void refreshAttachments(e.payload.threadId).catch(() => {});
+    }).then((fn) => {
+      if (disposed) fn();
+      else unlistenAttachFn = fn;
     });
 
     getCurrentWebview()

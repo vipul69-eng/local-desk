@@ -24,6 +24,7 @@ import type {
   UiChatMessage,
 } from "../types";
 import { ChatSidebar } from "./ChatSidebar";
+import { LocatedFilesBar, TerminalConfirmationCard } from "./ActionCards";
 import {formatSafeToolBadgeLabel} from '../lib/toolHygiene'
 import { MarkdownMessage } from "./MarkdownMessage";
 
@@ -1501,6 +1502,16 @@ const activeToolLabel = rawToolLabel ? formatSafeToolBadgeLabel(rawToolLabel) : 
                           m.content
                         ) : m.content ? (
                           <MarkdownMessage content={m.content} />
+                    {m.role === "assistant" && m.terminalConfirmation && (
+  <TerminalConfirmationCard
+    confirmation={m.terminalConfirmation}
+    onApprove={onApproveTerminalConfirmation}
+    onCancel={onCancelTerminalConfirmation}
+  />
+)}
+{m.role === "assistant" && m.locatedFiles && m.locatedFiles.length > 0 && (
+  <LocatedFilesBar files={m.locatedFiles} />
+)}
                         ) : isStreamingHere &&
                           !m.toolSteps?.some((step) => step.status !== "done") ? (
                           <TypingDots />

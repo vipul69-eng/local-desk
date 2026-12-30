@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { joinSpokenFileNames, normalizeWhisperTranscript } from "../lib/whisperText";
+import { sanitizeSpeechTextClient } from "../lib/toolHygiene";
 import type {
   SpeechModelProgress,
   SpeechSetupNeed,
@@ -162,14 +163,7 @@ function mapLanguageToBcp47(languageName: string): string {
 }
 
 function cleanSpeechTextClient(raw: string): string {
-  return raw
-    .replace(/```[\s\S]*?```/g, " See the code snippet in chat. ")
-    .replace(/\[([^\]]+)\]\([^)]+\)/g, "$1")
-    .replace(/\[[^\]]*(?:\.pdf|\.docx|p\.\s*\d+|page\s+\d+)[^\]]*\]/gi, "")
-    .replace(/https?:\/\/\S+/g, "")
-    .replace(/[*_`~#>|]/g, " ")
-    .replace(/\s+/g, " ")
-    .trim();
+  return sanitizeSpeechTextClient(raw);
 }
 
 function expandRawWordToTokens(rawWord: string): string[] {

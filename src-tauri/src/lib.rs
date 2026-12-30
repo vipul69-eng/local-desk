@@ -489,6 +489,7 @@ impl StopSignal {
 /// replaced it takes or clears it, hiding the bar clears it, and it expires after
 /// `APPROVAL_WINDOW_SECS`. Otherwise a cut-off "yes" ("yes" … "send it") would clear the answer
 /// its own continuation needs, and a slow, stopped request could clear a newer question.
+/// The earlier "show me" request is cleared on the same terms: this turn got no screen session.
 struct ApprovalSlotGuard {
     armed: bool,
     cancel: Arc<AtomicBool>,
@@ -497,6 +498,7 @@ impl Drop for ApprovalSlotGuard {
     fn drop(&mut self) {
         if self.armed && !self.cancel.load(Ordering::SeqCst) {
             screen_tools::forget_pending_approval();
+            screen_tools::forget_show_request();
         }
     }
 }
@@ -1930,10 +1932,12 @@ async fn stop_chat_stream(
 }
 
 /// The quick bar handled the user's turn itself (or the user turned the offer down), so a
-/// question the assistant asked earlier may no longer be answered by a later "yes".
+/// question the assistant asked earlier may no longer be answered by a later "yes", and a later
+/// short pick no longer follows a "show me" request. The turn got no screen session.
 #[tauri::command]
 fn forget_screen_approval() {
     screen_tools::forget_pending_approval();
+    screen_tools::forget_show_request();
 }
 
 #[tauri::command]
@@ -2102,9 +2106,17 @@ async fn send_chat_stream(
 
     // Registered before anything waits, so a stop sent right after this request finds it, and
     // the older replies from the same window stop at once. The other window is left alone.
-    let registered = {
+    //
+    // From the registration on, an older quick-bar request that is still winding down may no
+    // longer click anything. Only the quick bar can act on the screen, so only its requests
+    // count. The serial is taken under the same lock as the registration, so the newest
+    // registered request always holds the newest serial; taken after the lock, two sends close
+    // together could leave the newer one with a stale serial and every screen tool "Stopped".
+    let (registered, request_serial) = {
         let mut requests = lock_chat_requests(&state.chat_requests);
-        requests.register(&request_id, window.label())
+        let registered = requests.register(&request_id, window.label());
+        let serial = (is_quick_bar && registered.is_some()).then(screen_tools::begin_request);
+        (registered, serial)
     };
     let Some(own_cancel) = registered else {
         // Stopped before it started. An open screen question is left to the request that
@@ -2122,14 +2134,6 @@ async fn send_chat_stream(
         shutdown: state.chat_cancel.clone(),
     };
 
-    // From here on an older quick-bar request that is still winding down may no longer click
-    // anything. Only the quick bar can act on the screen, so only its requests count.
-    let request_serial = if is_quick_bar {
-        Some(screen_tools::begin_request())
-    } else {
-        None
-    };
-
     // The assistant may point at and press things on screen only in a quick-bar turn about the
     // screen, only while the user has "See screen" switched on, and only while the bar (and its
     // Stop button) is showing. Checked here, not just in the UI. A hide after the registration
@@ -2142,9 +2146,11 @@ async fn send_chat_stream(
     // Whatever the user says next either answers the assistant's open question or moves on from
     // it. A quick-bar turn that cannot act clears the question now; one that can hands it to its
     // screen session, and clears it if it fails before the session exists. One that is stopped
-    // first leaves it to the request that replaced it.
+    // first leaves it to the request that replaced it. The same goes for an earlier "show me"
+    // request: a later short pick may count as one only right after it.
     if is_quick_bar && !screen_actions_allowed {
         screen_tools::forget_pending_approval();
+        screen_tools::forget_show_request();
     }
     let mut approval_guard = ApprovalSlotGuard {
         armed: screen_actions_allowed,
@@ -2266,7 +2272,7 @@ async fn send_chat_stream(
             system_prompt.push_str(
                 "- To point at something on the screen, call `screen_highlight` with its id from the newest list of controls. That is the only way to point at something: naming or quoting a label in your reply does not highlight anything.\n",
             );
-            system_prompt.push_str(screen_tools::SYSTEM_RULES);
+            // `screen_tools::SYSTEM_RULES` come last, after the voice section.
         } else {
             system_prompt.push_str(
                 "- You cannot click, type, scroll or highlight anything in this conversation; never claim that you clicked, opened or highlighted something. Tell the user which control to use and describe in words where it is (for example \"the Export button at the top right of the window\").\n",
@@ -2283,7 +2289,18 @@ async fn send_chat_stream(
 
     if voice_mode.unwrap_or(false) {
         system_prompt.push_str("\n\n=== LIVE CONCURRENT VOICE CALL MODE ===\n");
-        if screen_context.is_some() {
+        if screen_session.is_some() {
+            // Speech starts with the first words, so words before a tool call would be heard
+            // as a promise ("Sure, scrolling down") before anything was done, and a small model
+            // that has started talking tends to finish in words instead of acting.
+            system_prompt.push_str(
+                "You are in a real-time two-way voice conversation while seeing the user's active screen, and your reply streams directly into Text-to-Speech.\n\
+- When the user asks you to do something on the screen, call the tool first. Say nothing before the tool call: no opening clause, no announcement.\n\
+- After the tool result, say one short sentence about what happened.\n\
+- When the user only asks a question, answer in 1 or 2 short spoken sentences (about 35 words), using exact visible labels from the CURRENT snapshot.\n\
+- Avoid Markdown tables, raw URLs, or symbol clutter.",
+            );
+        } else if screen_context.is_some() {
             system_prompt.push_str(
                 "You are in a real-time two-way voice conversation while seeing the user's active screen, and your reply streams directly into Text-to-Speech.\n\
 - Start with a natural, direct opening clause so speech begins right away.\n\
@@ -2299,6 +2316,13 @@ async fn send_chat_stream(
             );
         }
     }
+
+    // The screen rules go last, after the voice section and after the digest of older turns,
+    // so the final instruction the model reads before the conversation is to act with its
+    // tools. They are counted in the fixed cost below and appended once the history is fitted.
+    let screen_rules_block = screen_session
+        .is_some()
+        .then(|| format!("\n\n=== SCREEN ACTIONS ===\n{}", screen_tools::SYSTEM_RULES));
 
     let model_dir = models_base_dir(&app)?.join(&profile.model_id);
     let vision_ready = match mmproj_weight_path(&model_dir, &profile) {
@@ -2339,6 +2363,7 @@ async fn send_chat_stream(
         })
         .unwrap_or(0);
     let fixed_tokens = est_tokens(&system_prompt)
+        + screen_rules_block.as_deref().map(est_tokens).unwrap_or(0)
         + est_tokens(&tools_json)
         + screen_turn_grounding.as_deref().map(est_tokens).unwrap_or(0)
         + latest_images * IMAGE_TOKEN_ESTIMATE;
@@ -2361,6 +2386,9 @@ async fn send_chat_stream(
     if let Some(digest) = fitted.digest.as_deref() {
         system_prompt.push_str("\n\n");
         system_prompt.push_str(digest);
+    }
+    if let Some(rules) = screen_rules_block.as_deref() {
+        system_prompt.push_str(rules);
     }
     let clean_history = fitted.kept;
 
@@ -2397,7 +2425,7 @@ async fn send_chat_stream(
                 .unwrap_or_default();
             match screen_turn_grounding.as_deref() {
                 Some(grounding) => format!(
-                    "{note_prefix}{grounding}\nUser question about the current screen:\n{base_q}"
+                    "{note_prefix}{grounding}\nUser request about the current screen:\n{base_q}"
                 ),
                 None => format!("{note_prefix}{base_q}"),
             }
@@ -2441,6 +2469,12 @@ async fn send_chat_stream(
     } else {
         MAX_TOOL_ROUNDS
     };
+    // The user's newest words ask to act on the screen: the first round must call a tool, so
+    // the reply cannot be words alone. Decided once; the user's words do not change.
+    let wants_action = screen_session
+        .as_ref()
+        .map(|session| screen_tools::wants_action(session))
+        .unwrap_or(false);
 
     for round in 0..=max_tool_rounds {
         if stop.is_set() {
@@ -2453,11 +2487,16 @@ async fn send_chat_stream(
             tool_defs.extend(screen_tools::tool_definitions());
         }
         let allow_tools_this_round = round < max_tool_rounds;
+        // Only round 0 is forced; later rounds report the result in words. Should the engine
+        // refuse "required" before streaming, round 1 sends the same messages with "auto", so
+        // the fallback happens at most once.
+        let require_tool = round == 0 && allow_tools_this_round && wants_action;
+        let tool_choice = if require_tool { "required" } else { "auto" };
         let body = if allow_tools_this_round {
             serde_json::json!({
                 "messages": api_messages,
                 "tools": tool_defs,
-                "tool_choice": "auto",
+                "tool_choice": tool_choice,
                 "stream": true,
                 "temperature": 0.15,
                 "top_p": 0.95
@@ -2490,6 +2529,17 @@ async fn send_chat_stream(
 
         if !resp.status().is_success() {
             let status = resp.status();
+            if require_tool {
+                // This engine (or its chat template) may not take "required". Nothing was
+                // shown yet, so the next round asks again with "auto". Only the status code is
+                // logged, never the body: it may quote the conversation.
+                eprintln!(
+                    "[chat] tool_choice \"required\" refused (HTTP {}); retrying with \"auto\"",
+                    status.as_u16()
+                );
+                drop(resp);
+                continue;
+            }
             let err_body = resp.text().await.unwrap_or_default();
             return Err(format!("Assistant engine error ({status}): {err_body}"));
         }
@@ -2501,6 +2551,8 @@ async fn send_chat_stream(
         let mut tool_calls_map: BTreeMap<usize, ToolCallAccum> = BTreeMap::new();
         // Set when the engine stopped this reply because it ran out of room.
         let mut hit_length_limit = false;
+        // Set when the engine reported an error for a forced round before anything was shown.
+        let mut required_refused = false;
 
         'sse: loop {
             let next = tokio::select! {
@@ -2540,6 +2592,16 @@ async fn send_chat_stream(
                     continue;
                 };
                 if let Some(message) = stream_error_message(&parsed) {
+                    // An engine that reports a refused "required" inside the stream rather than
+                    // as an HTTP status: retried with "auto" like above, as long as nothing of
+                    // this round has been shown or started.
+                    if require_tool && assistant_text.is_empty() && tool_calls_map.is_empty() {
+                        eprintln!(
+                            "[chat] tool_choice \"required\" refused in stream; retrying with \"auto\""
+                        );
+                        required_refused = true;
+                        break 'sse;
+                    }
                     return Err(format!("Assistant engine error: {message}"));
                 }
                 if parsed["choices"][0]["finish_reason"].as_str() == Some("length") {
@@ -2585,6 +2647,11 @@ async fn send_chat_stream(
             }
         }
 
+        if required_refused {
+            // Nothing of this round was shown, so the text the sanitizer held back goes too.
+            continue;
+        }
+
         let tail = sanitizer.flush();
         if !tail.is_empty() {
             assistant_text.push_str(&tail);
@@ -2606,7 +2673,32 @@ async fn send_chat_stream(
 
         if hit_length_limit {
             // The engine ran out of room part-way through this reply, so the arguments of its
-            // tool calls may be cut off. None of them run; the reply ends with the text so far.
+            // tool calls may be cut off. None of them run. The user sees a step and hears a
+            // short notice, instead of a reply after which nothing happens on screen.
+            let _ = app.emit(
+                "chat-tool-activity",
+                ToolActivityPayload {
+                    request_id: request_id.clone(),
+                    step_id: format!("length_limit_r{round}"),
+                    label: "Next step not taken: out of room".into(),
+                    status: "done".into(),
+                },
+            );
+            let notice = "I ran out of room before I could do the next step, so it was not done.";
+            let delta = if assistant_text.trim().is_empty() {
+                notice.to_string()
+            } else {
+                format!(" {notice}")
+            };
+            let _ = app.emit(
+                "chat-stream",
+                ChatStreamPayload {
+                    request_id: request_id.clone(),
+                    delta,
+                    done: false,
+                    error: None,
+                },
+            );
             emit_chat_done(&app, &request_id);
             return Ok(());
         }

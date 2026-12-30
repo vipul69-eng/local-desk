@@ -190,71 +190,6 @@ export interface QuickBarShownPayload {
   error?: string | null;
 }
 
-export interface LogicalRect {
-  x: number;
-  y: number;
-  width: number;
-  height: number;
-}
-
-export interface NormalizedRect {
-  x: number;
-  y: number;
-  width: number;
-  height: number;
-}
-
-export interface FrontmostAppMetadata {
-  name: string;
-  pid: number;
-  bundleId?: string;
-  windowTitle?: string;
-  windowBounds?: LogicalRect;
-}
-
-export interface UiElement {
-  id: number;
-  role: string;
-  label: string;
-  bounds: LogicalRect;
-  normBounds: NormalizedRect;
-  source: "ax" | "ocr";
-  focused?: boolean;
-  isSecure?: boolean;
-}
-
-export interface UiInspectionResult {
-  app: FrontmostAppMetadata;
-  monitor: MonitorLogicalBounds;
-  elements: UiElement[];
-  accessibilityTrusted: boolean;
-  usedOcrFallback: boolean;
-  axElementCount: number;
-  uiSignature: string;
-  inspectedAtMs: number;
-}
-
-export type OverlayStyle = "guide" | "pilot" | "confirm" | string;
-
-export interface OverlayTargetPayload {
-  monitorBounds: MonitorLogicalBounds;
-  rect?: LogicalRect | null;
-  label?: string | null;
-  stepText?: string | null;
-  style: OverlayStyle;
-  updatedAtMs: number;
-}
-
-export interface SetOfMarkCapturePayload {
-  imageDataUrl: string;
-  imageWidth: number;
-  imageHeight: number;
-  compactIndex: string;
-  taggedCount: number;
-  ui: UiInspectionResult;
-  capturedAtMs: number;
-}
-
 export type VoicePhase =
   | "idle"
   | "listening"
@@ -307,38 +242,6 @@ export interface SpeechModelProgress {
   message?: string | null;
 }
 
-/**
- * Something the assistant did on the user's screen with its `screen_click` /
- * `screen_highlight` tools. Sent by the backend so the quick bar can outline the control and
- * remember it for a follow-up such as "click it".
- */
-/**
- * The assistant did something on screen that has no control to outline: typed, pressed a key,
- * scrolled or opened an app. "confirm" means it stopped to ask the user before pressing a key.
- */
-export interface ScreenAgentStep {
-  requestId: string;
-  kind: "typed" | "key" | "scrolled" | "opened" | "confirm";
-}
-
-export interface ScreenAgentAction {
-  requestId: string;
-  /**
-   * "highlight": pointed at, not pressed. "confirm": the assistant wanted to press a control
-   * that sends, pays for or deletes something and the user has to say yes first.
-   * "clicked" / "failed": outcome of a press.
-   */
-  kind: "highlight" | "confirm" | "clicked" | "failed";
-  label: string;
-  role: string;
-  rect: LogicalRect;
-  elementBounds: LogicalRect;
-  source: string;
-  pid: number;
-  monitor: MonitorLogicalBounds;
-  reason?: string;
-}
-
 export interface VoiceLevelPayload {
   windowLabel: string;
   level: number;
@@ -352,20 +255,4 @@ export interface VoiceTtsStatePayload {
 export interface VoiceErrorPayload {
   windowLabel: string;
   message: string;
-}
-
-/** Result of pressing an on-screen element after the user asked for it ("click it"). */
-export interface ElementActivationResult {
-  ok: boolean;
-  method: "accessibility_press" | "mouse_click" | "press_unconfirmed" | "none" | string;
-  reason?:
-    | "accessibility_permission"
-    | "covered_by_local_desk"
-    | "covered_by_other_window"
-    | "disabled"
-    | "invalid_target"
-    | "unsupported_platform"
-    | "not_allowed"
-    | "failed"
-    | string;
 }

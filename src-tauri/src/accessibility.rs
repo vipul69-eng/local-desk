@@ -1,18 +1,15 @@
 use crate::ocr::OcrBox;
 use crate::screen::{
-    capture_monitor_for_text, capture_monitor_raw, resolve_active_monitor_bounds,
-    MonitorLogicalBounds, ResolvedMonitor,
+    capture_monitor_for_text, capture_monitor_raw, MonitorLogicalBounds, ResolvedMonitor,
 };
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::collections::{HashMap, HashSet};
-use tauri::AppHandle;
+use std::collections::HashMap;
 
 const MAX_INTERACTIVE_ELEMENTS: usize = 75;
-/// Element cap when the caller also asked for on-screen text ("show me / click <label>").
-/// The app matches labels against the whole list; the assistant's screen tools show the model
-/// only the most relevant part of it (see `screen_tools`), so it can be larger.
+/// Element cap when the caller also asked for on-screen text during screen explanation.
+/// The explanation context includes only the most relevant controls, so this cap can be larger.
 const MAX_ELEMENTS_WITH_TEXT: usize = 240;
 const MIN_AX_ELEMENTS_BEFORE_OCR: usize = 5;
 const MAX_LABEL_CHARS: usize = 76;
@@ -89,39 +86,6 @@ struct RawUiCandidate {
     is_secure: bool,
 }
 
-/// Outcome of pressing an on-screen element on the user's explicit request.
-#[derive(Serialize, Clone, Debug)]
-#[serde(rename_all = "camelCase")]
-pub struct ElementActivationResult {
-    pub ok: bool,
-    /// "accessibility_press" | "mouse_click" | "press_unconfirmed" | "none"
-    pub method: String,
-    /// Why it failed: "accessibility_permission" | "covered_by_local_desk" |
-    /// "covered_by_other_window" | "disabled" | "invalid_target" | "unsupported_platform" |
-    /// "not_allowed" | "failed"
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub reason: Option<String>,
-}
-
-impl ElementActivationResult {
-    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
-    fn done(method: &str) -> Self {
-        Self {
-            ok: true,
-            method: method.to_string(),
-            reason: None,
-        }
-    }
-
-    fn failed(reason: &str) -> Self {
-        Self {
-            ok: false,
-            method: "none".to_string(),
-            reason: Some(reason.to_string()),
-        }
-    }
-}
-
 struct PlatformAxSnapshot {
     accessibility_trusted: bool,
     monitor_logical: MonitorLogicalBounds,
@@ -131,82 +95,16 @@ struct PlatformAxSnapshot {
 
 // ---------------- TAURI COMMAND & CORE PIPELINE ----------------
 
-/// Lists the controls in the frontmost window. With `include_text`, on-screen text found by OCR
-/// is always merged in (not only when Accessibility exposes too little), so anything the user can
-/// read can be pointed at by name.
-#[tauri::command]
-pub async fn inspect_active_ui(
-    app: AppHandle,
-    include_text: Option<bool>,
-) -> Result<UiInspectionResult, String> {
-    let target_mon = resolve_active_monitor_bounds(&app)?;
-    let include_text = include_text.unwrap_or(false);
-    tokio::task::spawn_blocking(move || inspect_monitor_inner(&target_mon, None, include_text))
-        .await
-        .map_err(|e| format!("UI inspection worker failed: {e}"))?
-}
-
-/// Presses the control at `rect` (global logical points, as reported by `inspect_active_ui`) in
-/// the app with process id `pid`. This is the path for a click the user asked for directly
-/// ("click it", "click Export"). The assistant's own clicks go through `screen_tools`, which
-/// applies its own checks before calling `activate_element_blocking`.
-#[tauri::command]
-pub async fn activate_screen_element(
-    window: tauri::WebviewWindow,
-    state: tauri::State<'_, crate::AppState>,
-    pid: u32,
-    rect: LogicalRect,
-) -> Result<ElementActivationResult, String> {
-    // Enforced here as well as in the UI: only the quick bar may press things, and only while
-    // the user has "See screen" switched on.
-    let see_screen_on = state
-        .quick_bar_see_screen
-        .load(std::sync::atomic::Ordering::SeqCst);
-    if window.label() != crate::QUICK_BAR_LABEL || !see_screen_on {
-        return Ok(ElementActivationResult::failed("not_allowed"));
-    }
-
-    let result = tokio::task::spawn_blocking(move || platform_activate_element(pid, rect))
-        .await
-        .map_err(|e| format!("Element activation worker failed: {e}"))?;
-    // Local audit trail. Coordinates only: labels may contain what is on the user's screen.
-    eprintln!(
-        "[screen-action] activate pid={} at=({:.0},{:.0}) size={:.0}x{:.0} ok={} method={} reason={}",
-        pid,
-        rect.x,
-        rect.y,
-        rect.width,
-        rect.height,
-        result.ok,
-        result.method,
-        result.reason.as_deref().unwrap_or("-")
-    );
-    Ok(result)
-}
-
 /// Blocking. Lists the controls of the frontmost window on `target_mon`.
 pub(crate) fn inspect_monitor_blocking(
     target_mon: &ResolvedMonitor,
     include_text: bool,
 ) -> Result<UiInspectionResult, String> {
-    inspect_monitor_inner(target_mon, None, include_text)
-}
-
-/// Blocking. Presses the control at `rect`. The caller decides whether that is allowed.
-pub(crate) fn activate_element_blocking(pid: u32, rect: LogicalRect) -> ElementActivationResult {
-    platform_activate_element(pid, rect)
-}
-
-pub(crate) fn inspect_monitor_with_capture(
-    target_mon: &ResolvedMonitor,
-    pre_captured: Option<&crate::screen::RawScreenCapture>,
-) -> Result<UiInspectionResult, String> {
-    inspect_monitor_inner(target_mon, pre_captured, false)
+    inspect_monitor_inner(target_mon, include_text)
 }
 
 fn inspect_monitor_inner(
     target_mon: &ResolvedMonitor,
-    pre_captured: Option<&crate::screen::RawScreenCapture>,
     include_text: bool,
 ) -> Result<UiInspectionResult, String> {
     let snapshot = platform_inspect_active_ui(target_mon)?;
@@ -220,40 +118,38 @@ fn inspect_monitor_inner(
     );
     let ax_element_count = ax_filtered.len();
 
-    let (final_candidates, used_ocr_fallback) = if include_text
-        || ax_element_count < MIN_AX_ELEMENTS_BEFORE_OCR
-    {
-        match build_ocr_fallback_candidates_from_opt(
-            target_mon,
-            &monitor,
-            app_meta.window_bounds.as_ref(),
-            pre_captured,
-            include_text,
-        ) {
-            Ok((ocr_candidates, captured_app_name)) => {
-                if (app_meta.name.is_empty() || app_meta.name == "Desktop")
-                    && !captured_app_name.is_empty()
-                {
-                    app_meta.name = captured_app_name;
+    let (final_candidates, used_ocr_fallback) =
+        if include_text || ax_element_count < MIN_AX_ELEMENTS_BEFORE_OCR {
+            match build_ocr_fallback_candidates_from_opt(
+                target_mon,
+                &monitor,
+                app_meta.window_bounds.as_ref(),
+                include_text,
+            ) {
+                Ok((ocr_candidates, captured_app_name)) => {
+                    if (app_meta.name.is_empty() || app_meta.name == "Desktop")
+                        && !captured_app_name.is_empty()
+                    {
+                        app_meta.name = captured_app_name;
+                    }
+                    if ocr_candidates.is_empty() {
+                        (ax_filtered, false)
+                    } else {
+                        let mut combined = ax_filtered;
+                        combined.extend(ocr_candidates);
+                        let merged = filter_and_dedupe_candidates(
+                            combined,
+                            &monitor,
+                            app_meta.window_bounds.as_ref(),
+                        );
+                        (merged, true)
+                    }
                 }
-                if ocr_candidates.is_empty() {
-                    (ax_filtered, false)
-                } else {
-                    let mut combined = ax_filtered;
-                    combined.extend(ocr_candidates);
-                    let merged = filter_and_dedupe_candidates(
-                        combined,
-                        &monitor,
-                        app_meta.window_bounds.as_ref(),
-                    );
-                    (merged, true)
-                }
+                Err(_) => (ax_filtered, false),
             }
-            Err(_) => (ax_filtered, false),
-        }
-    } else {
-        (ax_filtered, false)
-    };
+        } else {
+            (ax_filtered, false)
+        };
 
     let elements = cap_order_and_number_elements(
         final_candidates,
@@ -277,42 +173,6 @@ fn inspect_monitor_inner(
         ui_signature,
         inspected_at_ms: Utc::now().timestamp_millis(),
     })
-}
-
-/// `[12] button "Export" | [14] input "Filename"`, controls first. Lines of text read from the
-/// screen follow in their own section, so a model never mistakes a heading or a sentence for a
-/// button: `TEXT ON SCREEN (not controls): [3] text "Welcome back"`.
-pub fn format_elements_compact_index(elements: &[UiElement]) -> String {
-    let entry = |el: &UiElement| {
-        let clean_label = el
-            .label
-            .replace('"', "'")
-            .replace('|', "/")
-            .split_whitespace()
-            .collect::<Vec<_>>()
-            .join(" ");
-        format!("[{}] {} \"{}\"", el.id, el.role, clean_label)
-    };
-    let controls: Vec<String> = elements
-        .iter()
-        .filter(|el| el.role != "text")
-        .map(|el| entry(el))
-        .collect();
-    let text: Vec<String> = elements
-        .iter()
-        .filter(|el| el.role == "text")
-        .map(|el| entry(el))
-        .collect();
-
-    let mut out = controls.join(" | ");
-    if !text.is_empty() {
-        if !out.is_empty() {
-            out.push('\n');
-        }
-        out.push_str("TEXT ON SCREEN (not controls): ");
-        out.push_str(&text.join(" | "));
-    }
-    out
 }
 
 /// How useful an element is in a list given to the model, from what it is rather than where it
@@ -339,7 +199,10 @@ fn sanitize_and_truncate_label(raw: &str, max_chars: usize) -> String {
         .chars()
         .filter(|&c| {
             !c.is_control()
-                && !matches!(c, '\u{200B}' | '\u{200C}' | '\u{200D}' | '\u{FEFF}' | '\u{FFFC}')
+                && !matches!(
+                    c,
+                    '\u{200B}' | '\u{200C}' | '\u{200D}' | '\u{FEFF}' | '\u{FFFC}'
+                )
         })
         .collect();
 
@@ -450,14 +313,14 @@ fn role_relevance(role: &str) -> f32 {
 fn candidate_quality(c: &RawUiCandidate) -> i32 {
     let source_bonus = if c.source == "ax" { 20 } else { 0 };
     let focus_bonus = if c.focused { 15 } else { 0 };
-    let label_bonus = if !c.label.is_empty()
-        && default_label_for_role(&c.role) != Some(c.label.as_str())
-    {
-        12
-    } else {
-        0
-    };
-    source_bonus + focus_bonus + label_bonus + role_specificity(&c.role) * 4 - (c.depth.min(20) as i32)
+    let label_bonus =
+        if !c.label.is_empty() && default_label_for_role(&c.role) != Some(c.label.as_str()) {
+            12
+        } else {
+            0
+        };
+    source_bonus + focus_bonus + label_bonus + role_specificity(&c.role) * 4
+        - (c.depth.min(20) as i32)
 }
 
 fn filter_and_dedupe_candidates(
@@ -518,7 +381,9 @@ fn filter_and_dedupe_candidates(
         for existing in &mut kept {
             let (iou, containment) = rect_iou_and_containment(&cand.bounds, &existing.bounds);
             let min_a = rect_area(&cand.bounds).min(rect_area(&existing.bounds));
-            let max_a = rect_area(&cand.bounds).max(rect_area(&existing.bounds)).max(1.0);
+            let max_a = rect_area(&cand.bounds)
+                .max(rect_area(&existing.bounds))
+                .max(1.0);
             let size_ratio = min_a / max_a;
 
             let is_duplicate = iou >= 0.78
@@ -545,10 +410,7 @@ fn filter_and_dedupe_candidates(
     kept
 }
 
-fn base_relevance_score(
-    c: &RawUiCandidate,
-    window_bounds: Option<&LogicalRect>,
-) -> f32 {
+fn base_relevance_score(c: &RawUiCandidate, window_bounds: Option<&LogicalRect>) -> f32 {
     let mut score = 0.0f32;
     if c.focused {
         score += 35.0;
@@ -677,20 +539,12 @@ fn build_ocr_fallback_candidates_from_opt(
     target_mon: &ResolvedMonitor,
     monitor: &MonitorLogicalBounds,
     window_bounds: Option<&LogicalRect>,
-    pre_captured: Option<&crate::screen::RawScreenCapture>,
     prefer_hi_res_text: bool,
 ) -> Result<(Vec<RawUiCandidate>, String), String> {
-    let owned_shot;
-    let shot = match pre_captured {
-        Some(existing) => existing,
-        None => {
-            owned_shot = if prefer_hi_res_text {
-                capture_monitor_for_text(target_mon)?
-            } else {
-                capture_monitor_raw(target_mon)?
-            };
-            &owned_shot
-        }
+    let shot = if prefer_hi_res_text {
+        capture_monitor_for_text(target_mon)?
+    } else {
+        capture_monitor_raw(target_mon)?
     };
 
     // The capture picks its display on its own. If it took a different display than the one
@@ -881,12 +735,12 @@ fn compute_ui_signature(app: &FrontmostAppMetadata, elements: &[UiElement]) -> S
 #[cfg(target_os = "macos")]
 mod macos_ax {
     use super::{
-        ElementActivationResult, FrontmostAppMetadata, LogicalRect, MonitorLogicalBounds,
-        PlatformAxSnapshot, RawUiCandidate, ResolvedMonitor,
+        FrontmostAppMetadata, LogicalRect, MonitorLogicalBounds, PlatformAxSnapshot,
+        RawUiCandidate, ResolvedMonitor,
     };
     use serde::Deserialize;
-    use std::ffi::{CStr, CString};
-    use std::os::raw::{c_char, c_int};
+    use std::ffi::CStr;
+    use std::os::raw::c_char;
 
     extern "C" {
         fn macos_ax_inspect_active_ui(
@@ -896,213 +750,6 @@ mod macos_ax {
             mon_h: f64,
         ) -> *mut c_char;
         fn macos_ax_free_string(ptr: *mut c_char);
-        fn macos_ax_activate_element(pid: c_int, x: f64, y: f64, w: f64, h: f64) -> c_int;
-        fn macos_ax_type_text(pid: c_int, utf8_text: *const c_char) -> c_int;
-        fn macos_ax_press_key(pid: c_int, keycode: c_int, modifiers: c_int, repeat: c_int)
-            -> c_int;
-        fn macos_ax_scroll(
-            pid: c_int,
-            x: f64,
-            y: f64,
-            has_point: c_int,
-            pages_down: f64,
-            pages_right: f64,
-        ) -> c_int;
-        fn macos_ax_mouse_click(
-            pid: c_int,
-            x: f64,
-            y: f64,
-            w: f64,
-            h: f64,
-            right_button: c_int,
-            click_count: c_int,
-        ) -> c_int;
-        fn macos_open_application(
-            name_utf8: *const c_char,
-            out_name: *mut *mut c_char,
-            out_pid: *mut c_int,
-            out_partial: *mut c_int,
-        ) -> c_int;
-        fn macos_ax_open_element(
-            pid: c_int,
-            x: f64,
-            y: f64,
-            w: f64,
-            h: f64,
-            allow_risky: c_int,
-        ) -> c_int;
-    }
-
-    fn input_result(code: c_int) -> Result<(), &'static str> {
-        match code {
-            1 | 2 => Ok(()),
-            -1 => Err("accessibility_permission"),
-            -2 => Err("covered_by_local_desk"),
-            -3 => Err("invalid_target"),
-            -5 => Err("covered_by_other_window"),
-            -6 => Err("not_frontmost"),
-            -7 => Err("secure_field"),
-            _ => Err("failed"),
-        }
-    }
-
-    pub fn type_text(pid: u32, text: &str) -> Result<(), &'static str> {
-        let Ok(pid) = c_int::try_from(pid) else {
-            return Err("invalid_target");
-        };
-        let Ok(c_text) = CString::new(text) else {
-            return Err("invalid_target");
-        };
-        input_result(unsafe { macos_ax_type_text(pid, c_text.as_ptr()) })
-    }
-
-    pub fn press_key(pid: u32, keycode: u16, modifiers: u8, repeat: u8) -> Result<(), &'static str> {
-        let Ok(pid) = c_int::try_from(pid) else {
-            return Err("invalid_target");
-        };
-        input_result(unsafe {
-            macos_ax_press_key(
-                pid,
-                c_int::from(keycode),
-                c_int::from(modifiers),
-                c_int::from(repeat),
-            )
-        })
-    }
-
-    pub fn scroll(
-        pid: u32,
-        at: Option<(f64, f64)>,
-        pages_down: f64,
-        pages_right: f64,
-    ) -> Result<(), &'static str> {
-        let Ok(pid) = c_int::try_from(pid) else {
-            return Err("invalid_target");
-        };
-        let (x, y) = at.unwrap_or((0.0, 0.0));
-        input_result(unsafe {
-            macos_ax_scroll(
-                pid,
-                x,
-                y,
-                c_int::from(at.is_some()),
-                pages_down,
-                pages_right,
-            )
-        })
-    }
-
-    pub fn mouse_click(
-        pid: u32,
-        rect: LogicalRect,
-        right_button: bool,
-        click_count: u8,
-    ) -> ElementActivationResult {
-        let Ok(pid) = c_int::try_from(pid) else {
-            return ElementActivationResult::failed("invalid_target");
-        };
-        let code = unsafe {
-            macos_ax_mouse_click(
-                pid,
-                rect.x,
-                rect.y,
-                rect.width,
-                rect.height,
-                c_int::from(right_button),
-                c_int::from(click_count),
-            )
-        };
-        match input_result(code) {
-            Ok(()) => ElementActivationResult::done("mouse_click"),
-            Err(reason) => ElementActivationResult::failed(reason),
-        }
-    }
-
-    /// Opens the file, folder or item at `rect`. `Ok` says how: "ax_open" or "double_click".
-    pub fn open_element(
-        pid: u32,
-        rect: LogicalRect,
-        allow_risky: bool,
-    ) -> Result<&'static str, &'static str> {
-        let Ok(pid) = c_int::try_from(pid) else {
-            return Err("invalid_target");
-        };
-        let code = unsafe {
-            macos_ax_open_element(
-                pid,
-                rect.x,
-                rect.y,
-                rect.width,
-                rect.height,
-                c_int::from(allow_risky),
-            )
-        };
-        match code {
-            3 => Ok("ax_open"),
-            2 => Ok("double_click"),
-            // An application, installer, disk image or script: not opened without the user's yes.
-            -9 => Err("needs_confirmation"),
-            -1 => Err("accessibility_permission"),
-            -2 => Err("covered_by_local_desk"),
-            -3 => Err("invalid_target"),
-            -4 => Err("disabled"),
-            -5 => Err("covered_by_other_window"),
-            -6 => Err("not_frontmost"),
-            _ => Err("failed"),
-        }
-    }
-
-    pub fn open_application(name: &str) -> Result<super::OpenedApp, super::OpenAppError> {
-        let Ok(c_name) = CString::new(name) else {
-            return Err(super::OpenAppError::NotFound);
-        };
-        let mut out_name: *mut c_char = std::ptr::null_mut();
-        let mut out_pid: c_int = 0;
-        let mut out_partial: c_int = 0;
-        let code = unsafe {
-            macos_open_application(c_name.as_ptr(), &mut out_name, &mut out_pid, &mut out_partial)
-        };
-        let reported = if out_name.is_null() {
-            String::new()
-        } else {
-            unsafe {
-                let s = CStr::from_ptr(out_name).to_string_lossy().into_owned();
-                macos_ax_free_string(out_name);
-                s
-            }
-        };
-        match code {
-            1 => Ok(super::OpenedApp {
-                name: if reported.is_empty() {
-                    name.to_string()
-                } else {
-                    reported
-                },
-                pid: u32::try_from(out_pid).unwrap_or(0),
-                partial: out_partial != 0,
-            }),
-            -8 => Err(super::OpenAppError::Ambiguous(reported)),
-            _ => Err(super::OpenAppError::NotFound),
-        }
-    }
-
-    pub fn activate(pid: u32, rect: LogicalRect) -> ElementActivationResult {
-        let Ok(pid) = c_int::try_from(pid) else {
-            return ElementActivationResult::failed("invalid_target");
-        };
-        let code =
-            unsafe { macos_ax_activate_element(pid, rect.x, rect.y, rect.width, rect.height) };
-        match code {
-            1 => ElementActivationResult::done("accessibility_press"),
-            2 => ElementActivationResult::done("mouse_click"),
-            3 => ElementActivationResult::done("press_unconfirmed"),
-            -1 => ElementActivationResult::failed("accessibility_permission"),
-            -2 => ElementActivationResult::failed("covered_by_local_desk"),
-            -3 => ElementActivationResult::failed("invalid_target"),
-            -4 => ElementActivationResult::failed("disabled"),
-            -5 => ElementActivationResult::failed("covered_by_other_window"),
-            _ => ElementActivationResult::failed("failed"),
-        }
     }
 
     #[derive(Deserialize)]
@@ -1205,138 +852,6 @@ mod macos_ax {
 #[cfg(target_os = "macos")]
 fn platform_inspect_active_ui(target: &ResolvedMonitor) -> Result<PlatformAxSnapshot, String> {
     macos_ax::inspect(target)
-}
-
-#[cfg(target_os = "macos")]
-fn platform_activate_element(pid: u32, rect: LogicalRect) -> ElementActivationResult {
-    macos_ax::activate(pid, rect)
-}
-
-/// Clicking is implemented on macOS only; elsewhere the app can still highlight the element.
-#[cfg(not(target_os = "macos"))]
-fn platform_activate_element(_pid: u32, _rect: LogicalRect) -> ElementActivationResult {
-    ElementActivationResult::failed("unsupported_platform")
-}
-
-// ---------------- KEYBOARD, SCROLLING, APP SWITCHING (assistant's screen tools) ----------------
-//
-// All blocking, macOS only for now. The caller (`screen_tools`) decides whether an action is
-// allowed; these only carry it out. An `Err` is a short reason code, never screen content.
-
-/// An application that was opened or brought to the front.
-pub(crate) struct OpenedApp {
-    pub name: String,
-    pub pid: u32,
-    /// The name asked for was not an exact match; `name` is the closest installed app.
-    pub partial: bool,
-}
-
-pub(crate) enum OpenAppError {
-    NotFound,
-    /// Several applications match; the string lists their names.
-    Ambiguous(String),
-}
-
-/// Types text into whatever `pid` has focused. Refuses password fields ("secure_field").
-pub(crate) fn type_text_blocking(pid: u32, text: &str) -> Result<(), &'static str> {
-    #[cfg(target_os = "macos")]
-    {
-        macos_ax::type_text(pid, text)
-    }
-    #[cfg(not(target_os = "macos"))]
-    {
-        let _ = (pid, text);
-        Err("unsupported_platform")
-    }
-}
-
-/// Presses a key (macOS virtual key code) with modifiers (1 command, 2 shift, 4 option, 8 control).
-pub(crate) fn press_key_blocking(
-    pid: u32,
-    keycode: u16,
-    modifiers: u8,
-    repeat: u8,
-) -> Result<(), &'static str> {
-    #[cfg(target_os = "macos")]
-    {
-        macos_ax::press_key(pid, keycode, modifiers, repeat)
-    }
-    #[cfg(not(target_os = "macos"))]
-    {
-        let _ = (pid, keycode, modifiers, repeat);
-        Err("unsupported_platform")
-    }
-}
-
-/// Scrolls the window of `pid`, by fractions of its height / width. `at` places the pointer at a
-/// point (global logical points) first; without it a free spot in the window is used.
-pub(crate) fn scroll_blocking(
-    pid: u32,
-    at: Option<(f64, f64)>,
-    pages_down: f64,
-    pages_right: f64,
-) -> Result<(), &'static str> {
-    #[cfg(target_os = "macos")]
-    {
-        macos_ax::scroll(pid, at, pages_down, pages_right)
-    }
-    #[cfg(not(target_os = "macos"))]
-    {
-        let _ = (pid, at, pages_down, pages_right);
-        Err("unsupported_platform")
-    }
-}
-
-/// A double click or a right click at the centre of `rect`, always with the pointer.
-pub(crate) fn mouse_click_blocking(
-    pid: u32,
-    rect: LogicalRect,
-    right_button: bool,
-    click_count: u8,
-) -> ElementActivationResult {
-    #[cfg(target_os = "macos")]
-    {
-        macos_ax::mouse_click(pid, rect, right_button, click_count)
-    }
-    #[cfg(not(target_os = "macos"))]
-    {
-        let _ = (pid, rect, right_button, click_count);
-        ElementActivationResult::failed("unsupported_platform")
-    }
-}
-
-/// Opens the file, folder or other item shown at `rect` (global logical points) in the app with
-/// process id `pid`, the way a double click would. Applications, installers, disk images and
-/// scripts are opened only with `allow_risky`; otherwise the reason is "needs_confirmation".
-/// `Ok` says how it was opened: "ax_open" or "double_click". The caller decides whether opening
-/// is allowed at all.
-pub(crate) fn open_element_blocking(
-    pid: u32,
-    rect: LogicalRect,
-    allow_risky: bool,
-) -> Result<&'static str, &'static str> {
-    #[cfg(target_os = "macos")]
-    {
-        macos_ax::open_element(pid, rect, allow_risky)
-    }
-    #[cfg(not(target_os = "macos"))]
-    {
-        let _ = (pid, rect, allow_risky);
-        Err("unsupported_platform")
-    }
-}
-
-/// Opens an installed application by name, or switches to it if it is running.
-pub(crate) fn open_application_blocking(name: &str) -> Result<OpenedApp, OpenAppError> {
-    #[cfg(target_os = "macos")]
-    {
-        macos_ax::open_application(name)
-    }
-    #[cfg(not(target_os = "macos"))]
-    {
-        let _ = name;
-        Err(OpenAppError::NotFound)
-    }
 }
 
 // ---------------- PLATFORM BACKEND: Windows (`UI Automation`) ----------------
@@ -1757,8 +1272,8 @@ mod win_ax {
                                     if (norm_role == "input" || norm_role == "dropdown")
                                         && !is_password
                                     {
-                                        if let Ok(vp) =
-                                            elem.GetCurrentPatternAs::<IUIAutomationValuePattern>(
+                                        if let Ok(vp) = elem
+                                            .GetCurrentPatternAs::<IUIAutomationValuePattern>(
                                                 UIA_ValuePatternId,
                                             )
                                         {
@@ -1775,8 +1290,8 @@ mod win_ax {
                                             }
                                         }
                                     } else if norm_role == "checkbox" && !label.is_empty() {
-                                        if let Ok(tp) =
-                                            elem.GetCurrentPatternAs::<IUIAutomationTogglePattern>(
+                                        if let Ok(tp) = elem
+                                            .GetCurrentPatternAs::<IUIAutomationTogglePattern>(
                                                 UIA_TogglePatternId,
                                             )
                                         {
@@ -2106,31 +1621,20 @@ mod tests {
     }
 
     #[test]
-    fn screen_text_is_listed_apart_from_the_controls() {
+    fn controls_rank_above_screen_text() {
         let elements = vec![
             ui_element(1, "text", "Welcome back", "ocr"),
             ui_element(2, "button", "Export", "ax"),
             ui_element(3, "text", "Say \"hi\" | bye", "ocr"),
             ui_element(4, "link", "https://example.com", "ocr"),
         ];
-        assert_eq!(
-            format_elements_compact_index(&elements),
-            "[2] button \"Export\" | [4] link \"https://example.com\"\nTEXT ON SCREEN (not controls): [1] text \"Welcome back\" | [3] text \"Say 'hi' / bye\""
-        );
-
-        let only_controls = vec![ui_element(1, "button", "Export", "ax")];
-        assert_eq!(format_elements_compact_index(&only_controls), "[1] button \"Export\"");
-
-        let only_text = vec![ui_element(1, "text", "Hello", "ocr")];
-        assert_eq!(
-            format_elements_compact_index(&only_text),
-            "TEXT ON SCREEN (not controls): [1] text \"Hello\""
-        );
-
-        // Controls are worth more in a list than text, and files more than plain rows.
+        let control = listing_relevance(&elements[1]);
+        let link = listing_relevance(&elements[3]);
+        let text = listing_relevance(&elements[0]);
         let file = listing_relevance(&ui_element(1, "file", "report.pdf", "ax"));
         let row = listing_relevance(&ui_element(2, "list_row", "report.pdf", "ax"));
-        let text = listing_relevance(&ui_element(3, "text", "report.pdf", "ocr"));
+        assert!(control > text);
+        assert!(link > text);
         assert!(file >= row && row > text);
     }
 

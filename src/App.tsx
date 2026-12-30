@@ -3,7 +3,6 @@ import { getCurrentWindow } from "@tauri-apps/api/window";
 import { ChatView } from "./components/ChatView";
 import { ModelSetupCard } from "./components/ModalSetupCard";
 import { QuickBarView } from "./components/QuickBarView";
-import { ScreenOverlayView } from "./components/ScreenOverlayView";
 import { useLocalAi } from "./hooks/useLocalAi";
 import "./styles.css";
 
@@ -18,9 +17,7 @@ function getInitialTheme(): Theme {
   } catch {
     // Keep the default light theme when storage is unavailable.
   }
-  if (CURRENT_WINDOW_LABEL !== "screen-overlay") {
-    document.documentElement.dataset.theme = theme;
-  }
+  document.documentElement.dataset.theme = theme;
   return theme;
 }
 
@@ -95,10 +92,6 @@ function MainWindowApp() {
 }
 
 export default function App() {
-  if (CURRENT_WINDOW_LABEL === "screen-overlay") {
-    return <ScreenOverlayView />;
-  }
-
   if (CURRENT_WINDOW_LABEL === "quick-bar") {
     getInitialTheme();
     return <QuickBarView />;

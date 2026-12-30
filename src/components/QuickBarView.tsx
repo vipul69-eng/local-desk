@@ -10,17 +10,12 @@ import {
 } from "@tauri-apps/api/window";
 import {
   useLocalVoice,
-  type VoiceFinalMeta,
   type VoiceInterruptInfo,
 } from "../hooks/useLocalVoice";
-import { isAppEchoTurn, useScreenActions } from "../hooks/useScreenActions";
 import { buildHistoryForApi, isVoiceContinuation } from "../lib/chatHistory";
-import { parseScreenIntent, screenReplies } from "../lib/screenActions";
 import type {
   ChatStreamPayload,
   QuickBarShownPayload,
-  ScreenAgentAction,
-  ScreenAgentStep,
   ScreenCapturePayload,
   ScreenPermissions,
   ScreenTurnContext,
@@ -204,12 +199,7 @@ async function resizeImageToDataUrl(file: File, maxDim = 1280): Promise<string |
   }
 }
 
-/**
- * "No", "never mind", "stop", "cancel": the user is calling off what is in progress, so it must
- * not wait behind a screen command that is still running.
- */
 function isDismissOrStop(text: string): boolean {
-  if (parseScreenIntent(text)?.kind === "dismiss") return true;
   const s = text
     .toLowerCase()
     .replace(/[.!?…,]+/g, " ")
@@ -218,29 +208,6 @@ function isDismissOrStop(text: string): boolean {
   return /^(?:(?:please|ok|okay|hey|no) )?(?:stop|wait|hold on|hang on|pause|cancel|forget it|never ?mind)(?: (?:it|that|this|please))?$/.test(
     s
   );
-}
-
-/** First words that take back or redirect what the assistant is doing ("no, the other one"). */
-const CORRECTION_FIRST_WORDS = new Set([
-  "no",
-  "nope",
-  "wait",
-  "actually",
-  "sorry",
-  "not",
-  "instead",
-  "stop",
-  "cancel",
-]);
-
-/** The user is correcting the request in progress, so it must not finish first. */
-function isCorrection(text: string): boolean {
-  const first = text
-    .toLowerCase()
-    .replace(/[^\p{L}\p{N}' ]+/gu, " ")
-    .trim()
-    .split(/\s+/)[0];
-  return CORRECTION_FIRST_WORDS.has(first ?? "");
 }
 
 /**
@@ -288,46 +255,12 @@ function markRequestFailed(list: UiChatMessage[], assistantId: string): UiChatMe
   return next;
 }
 
-/** A request that is still being prepared (the screen is being read), not yet sent. */
+/** A request that is still being prepared (the screen is being captured), not yet sent. */
 interface PreparingTurn {
   turn: number;
   text: string;
   fromVoice: boolean;
   createdAt: number;
-  /** It is meant to act on the screen (See screen is on), so spoken words queue behind it. */
-  screenActions: boolean;
-}
-
-/** Spoken words waiting for the screen-actions request in progress to finish. */
-interface QueuedVoiceWords {
-  text: string;
-  /** When the latest of these words came in. */
-  lastAt: number;
-}
-
-/** How long a spoken request waits for a screen command that is still running. */
-const LOCAL_COMMAND_WAIT_MS = 8000;
-/**
- * How long spoken words wait for a request that is acting on the screen before they cut it off.
- * Talking while the assistant clicks or scrolls must not cancel the step it is about to take.
- */
-const SCREEN_TURN_QUEUE_MS = 15_000;
-/** How often queued words look whether that request is done. */
-const SCREEN_TURN_POLL_MS = 100;
-
-function sleep(ms: number): Promise<void> {
-  return new Promise<void>((resolve) => setTimeout(resolve, ms));
-}
-
-/** Resolves to true when `promise` has not settled within `ms`. */
-function timedOut(promise: Promise<void>, ms: number): Promise<boolean> {
-  return new Promise<boolean>((resolve) => {
-    const timer = setTimeout(() => resolve(true), ms);
-    void promise.then(() => {
-      clearTimeout(timer);
-      resolve(false);
-    });
-  });
 }
 
 type InterruptSpeech =
@@ -379,39 +312,15 @@ export function QuickBarView() {
   );
   const voiceEndCallRef = useRef<() => Promise<void>>(async () => {});
   const openingSettingsRef = useRef(false);
-  /** A click can move focus to the other app; keep the bar (and its reply) visible until then. */
-  const keepOpenUntilRef = useRef(0);
-  /** The turn whose screen command set keepOpenUntilRef, so an older one cannot reset it. */
-  const keepOpenTurnRef = useRef<number | null>(null);
   /** The turn showing "looking at your screen", so an older one cannot take it down. */
   const capturingTurnRef = useRef<number | null>(null);
-  /** The assistant changed something on screen (click, typing, key, scroll, app) in this reply. */
-  const agentClickedReqRef = useRef<string | null>(null);
   /**
-   * When the assistant last asked the user for a go-ahead ("Should I click Delete all?"). Every
-   * question Rust leaves open for a later "yes" comes with a "confirm" event.
-   */
-  const approvalAskedAtRef = useRef(0);
-  /**
-   * The id of the last request sent with screen tools (allowScreenActions). While it is the
-   * active request, spoken words queue behind it instead of cutting it off.
-   */
-  const screenActionsReqRef = useRef<string | null>(null);
-  /** Spoken words queued behind a screen-actions request; joined if more come in meanwhile. */
-  const queuedVoiceRef = useRef<QueuedVoiceWords | null>(null);
-  /**
-   * Bumped by every new turn and by every stop. Anything a turn was waiting for (a local screen
-   * command, a screen capture) is dropped when it comes back to a different number.
+   * Bumped by every new turn and by every stop. Anything a turn was waiting for (a screen
+   * capture) is dropped when it comes back to a different number.
    */
   const turnSeqRef = useRef(0);
-  /** Bumped only when the user stops or closes, so queued spoken requests are dropped too. */
-  const stopEpochRef = useRef(0);
   const submittingRef = useRef(false);
   const preparingRef = useRef<PreparingTurn | null>(null);
-  /** Settles when the local screen command in progress ("click Export") is finished. */
-  const localInFlightRef = useRef<Promise<void> | null>(null);
-  /** The turn that started the command in `localInFlightRef`. */
-  const localInFlightTurnRef = useRef(0);
   /** The pending "hide the bar if the user has not come back" timer. */
   const blurHideTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const voicePanelOriginalPositionRef = useRef<PhysicalPosition | null>(null);
@@ -420,18 +329,6 @@ export function QuickBarView() {
   /** Spoken fragments from before See screen was switched are never joined with later words. */
   const seeScreenChangedAtRef = useRef(0);
 
-  const {
-    handleUtterance: handleScreenUtterance,
-    applyAgentAction,
-    clear: clearScreenActions,
-    supersede: supersedeScreenActions,
-  } = useScreenActions();
-  const applyAgentActionRef = useRef(applyAgentAction);
-  applyAgentActionRef.current = applyAgentAction;
-  const clearScreenActionsRef = useRef(clearScreenActions);
-  clearScreenActionsRef.current = clearScreenActions;
-  const supersedeScreenActionsRef = useRef(supersedeScreenActions);
-  supersedeScreenActionsRef.current = supersedeScreenActions;
   const inputRef = useRef<HTMLTextAreaElement | null>(null);
   const cardRef = useRef<HTMLDivElement | null>(null);
   const scrollEndRef = useRef<HTMLDivElement | null>(null);
@@ -491,11 +388,8 @@ export function QuickBarView() {
    */
   const interruptActiveStream = useCallback(
     (opts: { speech?: InterruptSpeech } = {}) => {
-      // Anything the turn was still waiting for (a capture, a screen command) is dropped when
-      // it comes back, and spoken requests queued behind it are dropped too.
+      // Anything the turn was still waiting for (a screen capture) is dropped when it comes back.
       turnSeqRef.current += 1;
-      stopEpochRef.current += 1;
-      queuedVoiceRef.current = null;
       const preparing = preparingRef.current;
       preparingRef.current = null;
       const wasSubmitting = submittingRef.current;
@@ -517,20 +411,6 @@ export function QuickBarView() {
           },
         ]);
       }
-      if (wasSubmitting && localInFlightRef.current) {
-        // A screen command the app runs itself ("click Export") is part of the request being
-        // prepared. It must not press anything after Stop, and later spoken requests must not
-        // wait for it. (A newer turn has already superseded a command left over from before.)
-        clearScreenActionsRef.current();
-        localInFlightRef.current = null;
-        // The user's screen command already moved on from any "Should I…?" the assistant left
-        // open, and once stopped it can no longer forget that itself. Forgotten now, before any
-        // newer request can ask its own question. (A spoken "stop" or "end call" comes here
-        // without going through handleStop. Barge-ins and continuations never reach this
-        // block: they cut off only a reply being written, never a local command.)
-        void invoke("forget_screen_approval").catch(() => {});
-      }
-
       const cancelledId = activeReqRef.current;
       activeReqRef.current = null;
       streamingRef.current = false;
@@ -557,188 +437,28 @@ export function QuickBarView() {
     [setSubmitting, updateMessages]
   );
 
-  /** Adds a turn the app answered itself (a screen command), and reads the answer aloud. */
-  const appendLocalExchange = useCallback(
-    (userText: string, replyText: string, fromVoice: boolean) => {
-      const assistantId = crypto.randomUUID();
-      prepareSpeechRef.current(assistantId);
-
-      updateMessages((prev) => [
-        ...dropEmptyReplies(prev, activeReqRef.current),
-        {
-          id: crypto.randomUUID(),
-          role: "user",
-          content: userText,
-          localAction: true,
-          fromVoice,
-          createdAt: Date.now(),
-        },
-        { id: assistantId, role: "assistant", content: replyText, localAction: true },
-      ]);
-      setErrorText(null);
-    },
-    [updateMessages]
-  );
-
   const submitPrompt = useCallback(
-    async (rawPrompt: string, fromVoice: boolean, voiceMeta?: VoiceFinalMeta) => {
+    async (rawPrompt: string, fromVoice: boolean) => {
       let text = rawPrompt.trim();
-      let arrivedAt = Date.now();
-
-      // The microphone picked up the app's own voice: the audio was recorded while it was
-      // speaking (or just after), and the words are what it was saying. They were never the
-      // user's, so they are dropped before anything else: no message, no request, nothing cut
-      // off, no approval forgotten, nothing said back. They are never sent on with the screen
-      // tools taken away either: a real command that repeats the reply's words would then only
-      // be answered in words.
-      if (fromVoice && text && isAppEchoTurn(text, voiceMeta)) return;
-
-      /** A request that acts on the screen is being prepared or answered right now. */
-      const screenTurnBusy = (): boolean =>
-        (streamingRef.current &&
-          activeReqRef.current !== null &&
-          activeReqRef.current === screenActionsReqRef.current) ||
-        (submittingRef.current && preparingRef.current?.screenActions === true);
-
-      // Set when a stuck screen command was given up on: these words replace it at once.
-      let gaveUpOnLocalCommand = false;
+      const arrivedAt = Date.now();
 
       if (!fromVoice) {
         // One typed turn at a time: Enter and the send button do nothing while a request is
-        // being prepared or answered. A background screen refresh does not count.
+        // being prepared or answered.
         if (streamingRef.current || submittingRef.current) return;
-      } else if (localInFlightRef.current && !isDismissOrStop(text)) {
-        // A short screen command ("click Export") is still running. Let it finish first, so a
-        // follow-up like "thanks" does not cancel a click the user asked for. "No", "never
-        // mind" and "stop" go ahead at once and call it off. A command that never finishes (an
-        // app that stopped responding) holds this request back for a few seconds at most; the
-        // turn below then supersedes it, so it can no longer press anything.
-        const stopEpoch = stopEpochRef.current;
-        while (localInFlightRef.current) {
-          const waitingFor: Promise<void> = localInFlightRef.current;
-          const gaveUp: boolean = await timedOut(waitingFor, LOCAL_COMMAND_WAIT_MS);
-          // The user pressed Stop or closed the bar meanwhile: this request goes too.
-          if (stopEpochRef.current !== stopEpoch) return;
-          // Only the stuck command is given up on; a newer one that started meanwhile is waited for.
-          if (gaveUp && localInFlightRef.current === waitingFor) {
-            // The turn below supersedes the stuck command before it can forget a question the
-            // assistant left open, which it had moved on from. Forgotten here, before these
-            // words reach the assistant, so an "ok" now cannot answer that older question.
-            // Not when a newer turn already superseded it: the question is then that turn's.
-            if (localInFlightTurnRef.current === turnSeqRef.current) {
-              void invoke("forget_screen_approval").catch(() => {});
-            }
-            // It can no longer act once the turn below supersedes it. Let go of it now, so
-            // neither these words nor later ones wait for it, and the shortcut does not answer
-            // "one moment" while it is stuck.
-            localInFlightRef.current = null;
-            clearScreenActionsRef.current();
-            gaveUpOnLocalCommand = true;
-            break;
-          }
-        }
       }
 
-      // Nothing to send: no words, no pasted image and no screen to look at.
       const wantsScreen = () =>
         seeScreenRef.current &&
         !permissionMissingRef.current &&
         (fromVoice || !screenDismissedRef.current);
-      let screenWanted = wantsScreen();
-      if (!text && pendingImagesRef.current.length === 0 && !screenWanted) return;
+      if (!text && pendingImagesRef.current.length === 0 && !wantsScreen()) return;
 
       if (fromVoice) {
-        // Talking while the assistant is acting on the screen must not cancel the click or
-        // scroll it is about to make. The new words wait for that request to finish (at most
-        // SCREEN_TURN_QUEUE_MS) and are sent after it. Not for "no", "stop" or a correction,
-        // which cut it off at once, or for the rest of a sentence whose first half is still
-        // being prepared or has had no reply yet, which is joined with it below as before.
-        if (text && !gaveUpOnLocalCommand && !isDismissOrStop(text) && !isCorrection(text)) {
-          const queued = queuedVoiceRef.current;
-          if (queued) {
-            // Words are already waiting for the same request: these follow them.
-            queued.text = `${queued.text} ${text}`.trim();
-            queued.lastAt = arrivedAt;
-            return;
-          }
-          const preparing = preparingRef.current;
-          const continuesPreparing = Boolean(
-            submittingRef.current &&
-              preparing &&
-              preparing.text &&
-              preparing.createdAt >= seeScreenChangedAtRef.current &&
-              isVoiceContinuation(
-                {
-                  id: "",
-                  role: "user",
-                  content: preparing.text,
-                  fromVoice: preparing.fromVoice,
-                  createdAt: preparing.createdAt,
-                },
-                true,
-                arrivedAt
-              )
-          );
-          // The same for a screen request already sent whose reply has not begun: no text, no
-          // step, nothing done on screen. The user was still talking when its first half went,
-          // so it is cut off below and both halves go as one request, as before. Otherwise the
-          // model would act on half a sentence and get the rest later as a new request.
-          const activeId = activeReqRef.current;
-          const shown = messagesRef.current;
-          const activeReply = shown[shown.length - 1];
-          const activeAsk = shown[shown.length - 2];
-          const continuesSent = Boolean(
-            streamingRef.current &&
-              activeId !== null &&
-              activeId === screenActionsReqRef.current &&
-              agentClickedReqRef.current !== activeId &&
-              activeReply &&
-              activeReply.id === activeId &&
-              activeReply.role === "assistant" &&
-              activeReply.content.trim().length === 0 &&
-              (activeReply.toolSteps?.length ?? 0) === 0 &&
-              activeAsk &&
-              isVoiceContinuation(activeAsk, true, arrivedAt) &&
-              !activeAsk.localAction &&
-              (activeAsk.images?.length ?? 0) === 0 &&
-              (activeAsk.createdAt ?? 0) >= seeScreenChangedAtRef.current
-          );
-          if (screenTurnBusy() && !continuesPreparing && !continuesSent) {
-            const mine: QueuedVoiceWords = { text, lastAt: arrivedAt };
-            queuedVoiceRef.current = mine;
-            const queuedAt = arrivedAt;
-            const stopEpoch = stopEpochRef.current;
-            const giveUpAt = Date.now() + SCREEN_TURN_QUEUE_MS;
-            while (screenTurnBusy() && Date.now() < giveUpAt) {
-              await sleep(SCREEN_TURN_POLL_MS);
-              if (queuedVoiceRef.current !== mine || stopEpochRef.current !== stopEpoch) break;
-            }
-            // Stopped, closed, or called off by a correction meanwhile: these words go too.
-            if (queuedVoiceRef.current !== mine || stopEpochRef.current !== stopEpoch) return;
-            if (approvalAskedAtRef.current >= queuedAt) {
-              // The request asked "Should I click Delete all?" after these words were spoken,
-              // so they cannot answer it: a queued "ok" must not approve it. Forgotten before
-              // the words reach the assistant (awaited, so it lands before send_chat_stream).
-              // A question asked before they came in stays, as for any spoken words.
-              await invoke("forget_screen_approval").catch(() => {});
-              if (queuedVoiceRef.current !== mine || stopEpochRef.current !== stopEpoch) return;
-            }
-            queuedVoiceRef.current = null;
-            text = mine.text;
-            arrivedAt = mine.lastAt;
-            // See screen may have been switched meanwhile. If the request is still going after
-            // the longest wait, it is superseded below, the same as for any spoken words.
-            screenWanted = wantsScreen();
-          }
-        } else {
-          // "No", "stop" or a correction also calls off words queued before it.
-          queuedVoiceRef.current = null;
-        }
-
         if (streamingRef.current) {
           // Talking over a reply that is being written cuts it off.
           interruptActiveStream({ speech: "barge-in" });
-        } else if (submittingRef.current && !localInFlightRef.current) {
+        } else if (submittingRef.current) {
           // An earlier request is still being prepared (its screen is being read). The newer
           // words win, and the earlier ones stay in the conversation as what the user said.
           const superseded = preparingRef.current;
@@ -783,7 +503,6 @@ export function QuickBarView() {
         text,
         fromVoice,
         createdAt: arrivedAt,
-        screenActions: screenWanted,
       };
       setInput("");
       // An error from an earlier request does not belong under this one, even while it is
@@ -793,80 +512,13 @@ export function QuickBarView() {
         clearTimeout(blurHideTimerRef.current);
         blurHideTimerRef.current = null;
       }
-      // A slower screen command from an earlier turn must not act or draw after this one.
-      supersedeScreenActionsRef.current();
       if (!fromVoice) {
         // A typed request: the previous reply stops talking. (Spoken ones already cut it off.)
         abandonTurnRef.current(lastAssistantOf(messagesRef.current)?.id);
       }
 
       try {
-        // Follow-ups about what is already outlined ("click it", "yes", "the other one") and
-        // the plainest requests ("click Export" with exactly one Export on screen) are carried
-        // out right here, without waiting for the model. Everything else falls through to the
-        // assistant below, which works out from the user's words what to click, type, scroll
-        // or open.
-        if (text && pendingImagesRef.current.length === 0) {
-          if (screenWanted) {
-            let handledLocally = false;
-            if (parseScreenIntent(text) !== null) {
-              // Show "looking at your screen" while the screen is read, same as a capture.
-              keepOpenTurnRef.current = turn;
-              keepOpenUntilRef.current = Number.POSITIVE_INFINITY;
-              startCaptureIndicator(turn);
-              const localRun = handleScreenUtterance(text, { meta: voiceMeta });
-              const settled = localRun.then(
-                () => undefined,
-                () => undefined
-              );
-              localInFlightRef.current = settled;
-              localInFlightTurnRef.current = turn;
-              try {
-                const outcome = await localRun;
-                handledLocally = outcome.handled;
-                // Handled but not a turn of the user's (a likely echo of the app's own voice,
-                // "one moment", a replaced command): dropped. Nothing is recorded or said, and
-                // an approval the assistant asked for stays.
-                if (outcome.handled && outcome.userTurn && turn === turnSeqRef.current) {
-                  // Whatever the app did or answered itself, an approval the assistant asked
-                  // for earlier is spent. A later "ok" must not press anything. Only for the
-                  // turn that is still current: a stale one (stopped, or overtaken by a newer
-                  // request) must not wipe a question the newer request has just asked.
-                  // interruptActiveStream forgets when it cancels a local command, a request
-                  // that gives up waiting on a stuck one forgets before it goes on, and a newer
-                  // request takes or clears the slot itself.
-                  void invoke("forget_screen_approval").catch(() => {});
-                  if (outcome.reply) appendLocalExchange(text, outcome.reply, fromVoice);
-                }
-              } catch {
-                handledLocally = false;
-              } finally {
-                if (localInFlightRef.current === settled) localInFlightRef.current = null;
-                if (keepOpenTurnRef.current === turn) {
-                  keepOpenTurnRef.current = null;
-                  keepOpenUntilRef.current = handledLocally ? Date.now() + 1500 : 0;
-                }
-                stopCaptureIndicator(turn);
-              }
-            }
-            if (handledLocally) return;
-            // Stopped, or a newer request came in, while the screen was being read.
-            if (turn !== turnSeqRef.current) return;
-          } else if (!seeScreenRef.current) {
-            const intent = parseScreenIntent(text);
-            const wantsClick =
-              intent !== null &&
-              (intent.kind === "click" || intent.kind === "click-pending") &&
-              intent.saidClick;
-            if (wantsClick) {
-              void invoke("forget_screen_approval").catch(() => {});
-              appendLocalExchange(text, screenReplies.needsSeeScreen(), fromVoice);
-              return;
-            }
-          }
-        }
-
-        // Read again: See screen may have been switched off while a screen command ran.
+        // Capture a fresh screen for explanation when See screen is enabled.
         const wantsLiveScreen =
           seeScreenRef.current &&
           !permissionMissingRef.current &&
@@ -956,14 +608,7 @@ export function QuickBarView() {
           toolSteps: [],
         };
 
-        // In a turn about the screen the assistant gets tools to operate it: click, type, press
-        // keys, scroll, switch apps. That depends only on See screen and the snapshot. Words
-        // that sounded like the app's own voice were dropped before they got here; a turn is
-        // never sent with its tools taken away because of a suspected echo.
-        const allowScreenActions = isScreenTurn;
-
-        // The conversation so far, in order. Turns the app answered itself, and steps the
-        // assistant took, travel as app notes rather than as anyone's words.
+        // The conversation so far, in order.
         const prior = dropEmptyReplies(messagesRef.current, null);
         const historyForApi = buildHistoryForApi(
           prior,
@@ -974,10 +619,7 @@ export function QuickBarView() {
         setPendingImages([]);
         pendingImagesRef.current = [];
         prepareSpeechRef.current(assistantId);
-        agentClickedReqRef.current = null;
         activeReqRef.current = assistantId;
-        // Spoken words queue behind this request while it is the active one (see submitPrompt).
-        screenActionsReqRef.current = allowScreenActions ? assistantId : null;
         streamingRef.current = true;
         setIsStreaming(true);
         preparingRef.current = null;
@@ -1002,7 +644,6 @@ export function QuickBarView() {
             userName: storedUserName || null,
             screenContext,
             voiceMode: fromVoice || ttsEnabledLatestRef.current,
-            allowScreenActions,
           });
         } catch (err) {
           // Only the request on screen reports its error. One the user already stopped or
@@ -1021,9 +662,7 @@ export function QuickBarView() {
       }
     },
     [
-      appendLocalExchange,
       applyFreshCapture,
-      handleScreenUtterance,
       interruptActiveStream,
       setSubmitting,
       startCaptureIndicator,
@@ -1048,15 +687,12 @@ export function QuickBarView() {
     isCapturingScreen,
     hasStreamingText,
     isTurnPending: isSubmitting,
-    onFinalTranscript: (transcript: string, meta?: VoiceFinalMeta) => {
-      void submitPrompt(transcript, true, meta);
+    onFinalTranscript: (transcript: string) => {
+      void submitPrompt(transcript, true);
     },
     // The voice hook asks for this when the user talks over a reply, says "stop" or "wait", or
     // ends the call; it has already silenced its own speech. Those cut the request off at once.
-    // A spoken request it accepted ("utterance") comes to submitPrompt right after this, which
-    // decides: never cut off for the app's own echo, and a request acting on the screen is cut
-    // off only by a correction (otherwise the words wait for it). Called with nothing, it cuts
-    // off at once, as before.
+    // A spoken request it accepted ("utterance") comes to submitPrompt right after this.
     onInterruptStream: (info?: VoiceInterruptInfo) => {
       if (info?.kind === "utterance") return;
       interruptActiveStream({ speech: "silenced" });
@@ -1074,17 +710,10 @@ export function QuickBarView() {
 
   /**
    * Ends whatever the bar is doing: the reply being written or the request being prepared,
-   * outlines on screen, an approval the assistant asked for, and this window's voice. Used
-   * whenever the bar is closed, hidden or reset.
+   * and this window's voice. Used whenever the bar is closed, hidden or reset.
    */
   const endTurn = useCallback((): Promise<void> => {
     if (streamingRef.current || submittingRef.current) interruptActiveStream();
-    // Spoken words still waiting for a screen request that has just finished go too.
-    queuedVoiceRef.current = null;
-    clearScreenActionsRef.current();
-    // A "Should I…?" asked in this conversation must not be answered by a "yes" in the next one
-    // (a new chat in place does not hide the bar or send anything that would clear it).
-    void invoke("forget_screen_approval").catch(() => {});
     // cancel_voice_listening and stop_speaking act on the app-wide microphone and voice. End
     // them only when this window has a call or is speaking, or hiding the bar would cut off the
     // main window's call or read-aloud. (Rust's hide paths already stop this window's own voice.)
@@ -1099,11 +728,6 @@ export function QuickBarView() {
     const activeId = activeReqRef.current;
     const lastAssistantId = lastAssistantOf(messagesRef.current)?.id;
     interruptActiveStream();
-    // The user called the request off and nothing replaces it, so a "Should I…?" the assistant
-    // left open must not be answered by a later "yes". (Rust leaves the question alone for a
-    // stopped request, because a barge-in or voice continuation that replaces it needs it; that
-    // path goes through interruptActiveStream, never through here. Esc and X forget in endTurn.)
-    void invoke("forget_screen_approval").catch(() => {});
     // While a request was only being prepared, the previous reply may still be talking.
     if (!activeId || lastAssistantId !== activeId) abandonTurnRef.current(lastAssistantId);
   };
@@ -1294,12 +918,10 @@ export function QuickBarView() {
   useEffect(() => {
     let disposed = false;
     let focusRefreshTimer: ReturnType<typeof setTimeout> | null = null;
-    let voiceScreenRefreshTimer: ReturnType<typeof setTimeout> | null = null;
     const unsubs: Array<() => void> = [];
 
     // Keep Quick Bar open while Live Voice Chat is active so you can navigate other apps!
-    // And while a request is being prepared or answered: it may act on the screen, and the
-    // user must be able to see it and press Stop.
+    // And while a request is being prepared or answered.
     const mayAutoHide = () =>
       !pinnedRef.current &&
       !streamingRef.current &&
@@ -1321,21 +943,10 @@ export function QuickBarView() {
           return;
         }
         if (!document.hasFocus() && mayAutoHide()) {
-          clearScreenActionsRef.current();
           void invoke("hide_quick_bar");
         }
       };
       blurHideTimerRef.current = setTimeout(fire, delayMs);
-    };
-
-    const scheduleVoiceScreenRefresh = () => {
-      if (voiceScreenRefreshTimer) clearTimeout(voiceScreenRefreshTimer);
-      voiceScreenRefreshTimer = setTimeout(() => {
-        voiceScreenRefreshTimer = null;
-        if (!disposed && voiceActiveRef.current && seeScreenRef.current) {
-          void refreshScreenCapture(false);
-        }
-      }, 350);
     };
 
     const onKeyDown = (e: KeyboardEvent) => {
@@ -1376,8 +987,7 @@ export function QuickBarView() {
       unsubs.push(unShown);
 
       // The bar was hidden (hotkey, Esc, closed, or handed over to the main window). Rust has
-      // already stopped this window's requests; nothing here may go on acting or talking with
-      // no bar and no Stop button in sight.
+      // already stopped this window's requests.
       const unHidden = await listen<null>("quick-bar-hidden", () => {
         if (disposed) return;
         void endTurnRef.current();
@@ -1416,15 +1026,7 @@ export function QuickBarView() {
           void voice.checkPermissions(false);
           return;
         }
-        if (Date.now() < keepOpenUntilRef.current) {
-          // Focus left because the app just clicked something for the user. Leave the reply up
-          // for a moment, then tidy away if they have not come back to the bar.
-          scheduleDeferredHide(4500);
-          return;
-        }
-
         if (!focused && mayAutoHide()) {
-          clearScreenActionsRef.current();
           void invoke("hide_quick_bar");
         }
       });
@@ -1435,10 +1037,7 @@ export function QuickBarView() {
         if (disposed) return;
         const { request_id, step_id, label, status } = e.payload;
         const isActive = activeReqRef.current === request_id;
-        // A screen step that was under way when the user cut the reply off still finishes (Rust
-        // never drops one halfway). Its result is recorded on the cut-off reply, so the next
-        // turn's app note says what was really done. A step that ended as "Stopped" (the fixed
-        // label of a screen tool that saw the stop before acting) did nothing.
+        // A late result only completes an activity step already shown in the reply.
         if (!isActive && (status !== "done" || label === "Stopped")) return;
 
         updateMessages((prev) =>
@@ -1458,45 +1057,6 @@ export function QuickBarView() {
       if (disposed) return unTool();
       unsubs.push(unTool);
 
-      // The assistant pointed at or pressed something on screen with its tools.
-      const unAgent = await listen<ScreenAgentAction>("screen-agent-action", (e) => {
-        if (disposed) return;
-        const action = e.payload;
-        // Noted even for a reply no longer shown: forgetting a question too often is safe.
-        if (action.kind === "confirm") approvalAskedAtRef.current = Date.now();
-        if (activeReqRef.current !== action.requestId || !seeScreenRef.current) {
-          // It belongs to a reply the user has since stopped. Take down the outline that was
-          // put up for the click; there is nothing to show for it any more.
-          if (action.kind === "clicked" || action.kind === "failed") {
-            void invoke("clear_overlay").catch(() => {});
-          }
-          return;
-        }
-        if (action.kind === "clicked") agentClickedReqRef.current = action.requestId;
-        void applyAgentActionRef.current(action);
-        if (action.kind === "clicked") scheduleVoiceScreenRefresh();
-      });
-      if (disposed) return unAgent();
-      unsubs.push(unAgent);
-
-      // The assistant typed, pressed a key, scrolled or opened an app.
-      const unStep = await listen<ScreenAgentStep>("screen-agent-step", (e) => {
-        if (disposed) return;
-        const step = e.payload;
-        if (step.kind === "confirm") approvalAskedAtRef.current = Date.now();
-        if (activeReqRef.current !== step.requestId) return;
-        if (step.kind === "confirm") {
-          // It is asking about a key press. An older outline must not turn the user's "yes"
-          // into a click on something else; the answer goes back to the assistant.
-          clearScreenActionsRef.current();
-        } else {
-          agentClickedReqRef.current = step.requestId;
-          scheduleVoiceScreenRefresh();
-        }
-      });
-      if (disposed) return unStep();
-      unsubs.push(unStep);
-
       const unStream = await listen<ChatStreamPayload>("chat-stream", (e) => {
         if (disposed) return;
         const { request_id, delta, done, error } = e.payload;
@@ -1514,14 +1074,7 @@ export function QuickBarView() {
           setIsStreaming(false);
           // A request that ended in an error with nothing said: the question stays unanswered.
           if (error) updateMessages((prev) => markRequestFailed(prev, request_id));
-
-          const agentClicked = agentClickedReqRef.current === request_id;
-          if (agentClicked) {
-            agentClickedReqRef.current = null;
-            // The click may have moved focus to the other app, which normally hides the bar.
-            // Leave the reply up for a while, then tidy away if the user has not come back.
-            scheduleDeferredHide(8000);
-          }
+          scheduleDeferredHide(1500);
         }
       });
       if (disposed) return unStream();
@@ -1536,7 +1089,6 @@ export function QuickBarView() {
         clearTimeout(blurHideTimerRef.current);
         blurHideTimerRef.current = null;
       }
-      if (voiceScreenRefreshTimer) clearTimeout(voiceScreenRefreshTimer);
       window.removeEventListener("keydown", onKeyDown);
       unsubs.forEach((fn) => fn());
     };
@@ -1559,7 +1111,6 @@ export function QuickBarView() {
     void invoke("set_quick_bar_see_screen", { enabled: next }).catch(() => {});
 
     if (!next) {
-      clearScreenActions();
       setScreenCapture(null);
       screenCaptureRef.current = null;
       setPermissionMissing(false);
@@ -2153,7 +1704,7 @@ export function QuickBarView() {
               className="quickbar-input"
               placeholder={
                 activeScreenReady && screenCapture
-                  ? `Ask about ${screenCapture.frontmostApp}, or tell me what to do there`
+                  ? `Ask about ${screenCapture.frontmostApp} or how to use it`
                   : "Ask Local Desk, tap the mic for live voice, or paste a screenshot..."
               }
               value={input}

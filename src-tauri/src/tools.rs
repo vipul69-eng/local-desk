@@ -61,7 +61,7 @@ impl Drop for HiddenWindowGuard {
 /// Always in the prompt, in every mode and window. The history carries earlier turns, some of
 /// them unanswered or cut off; a small model otherwise tends to answer those again instead of
 /// the newest message.
-const CONVERSATION_RULE: &str = "Reply to the user's last message. Earlier messages are context: use them to understand what the last message refers to (for example 'yes', 'that one', 'the second one'). Do not answer an earlier question again unless the last message asks for it. An assistant message that is only '…' or ends with ' …' was cut off or never given; do not finish or repeat it. A line that starts with '(App note' was written by the app, not by the user.";
+const CONVERSATION_RULE: &str = "Reply to the user's last message. Earlier messages are context: use them to understand what the last message refers to (for example 'yes', 'that one', 'the second one'). Do not answer an earlier question again unless the last message asks for it. An assistant message that is only '…' had no words: if an app note after it says what you did, that was done; otherwise that reply was never given. An assistant message that ends with ' …' was cut off. Do not finish or repeat either. A line that starts with '(App note' was written by the app, not by the user.";
 
 pub fn build_system_prompt(
     allow_online: bool,

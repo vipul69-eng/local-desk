@@ -340,14 +340,224 @@ async fn transcribe_final(app: AppHandle, audio: CapturedAudio, listen_gen: u64)
     }
 }
 
-/// Strips Markdown syntax, citations, URLs, and fenced code blocks so spoken TTS reads cleanly.
+fn strip_tagged_blocks(input: &str, open_tag: &str, close_tag: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut rest = input;
+    while let Some(start) = rest.find(open_tag) {
+        out.push_str(&rest[..start]);
+        let after = &rest[start + open_tag.len()..];
+        if let Some(end) = after.find(close_tag) {
+            rest = &after[end + close_tag.len()..];
+        } else {
+            rest = "";
+            break;
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+/// Removes balanced `{ ... }` JSON object payloads containing `"key":` pairs so raw tool JSON is never spoken.
+fn strip_raw_json_objects(input: &str) -> String {
+    let chars: Vec<char> = input.chars().collect();
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0usize;
+
+    while i < chars.len() {
+        if chars[i] == '{' {
+            let mut depth = 0usize;
+            let mut in_str = false;
+            let mut esc = false;
+            let mut end_idx = None;
+
+            for j in i..chars.len() {
+                let c = chars[j];
+                if in_str {
+                    if esc {
+                        esc = false;
+                    } else if c == '\\' {
+                        esc = true;
+                    } else if c == '"' {
+                        in_str = false;
+                    }
+                    continue;
+                }
+                if c == '"' {
+                    in_str = true;
+                } else if c == '{' {
+                    depth += 1;
+                } else if c == '}' {
+                    depth = depth.saturating_sub(1);
+                    if depth == 0 {
+                        end_idx = Some(j);
+                        break;
+                    }
+                }
+            }
+
+            if let Some(close) = end_idx {
+                let candidate: String = chars[i..=close].iter().collect();
+                if candidate.contains("\":") {
+                    i = close + 1;
+                    continue;
+                }
+            } else {
+                // Unclosed streaming JSON payload like `{"needs_confirmation":`
+                let tail: String = chars[i..].iter().collect();
+                if tail.contains("\":") {
+                    break;
+                }
+            }
+        }
+        out.push(chars[i]);
+        i += 1;
+    }
+
+    out
+}
+
+fn looks_like_inline_shell_command(span: &str) -> bool {
+    let trimmed = span.trim();
+    if !trimmed.contains(' ') {
+        return false;
+    }
+    if trimmed.contains(" | ")
+        || trimmed.contains(" && ")
+        || trimmed.contains(" 2>")
+        || trimmed.contains(" --")
+        || trimmed.contains(" -")
+    {
+        return true;
+    }
+    let first = trimmed.split_whitespace().next().unwrap_or("");
+    matches!(
+        first,
+        "ls" | "cd"
+            | "mv"
+            | "cp"
+            | "rm"
+            | "mkdir"
+            | "find"
+            | "fd"
+            | "rg"
+            | "grep"
+            | "mdfind"
+            | "stat"
+            | "du"
+            | "df"
+            | "ps"
+            | "lsof"
+            | "scutil"
+            | "defaults"
+            | "brew"
+            | "system_profiler"
+            | "git"
+            | "open"
+            | "chmod"
+            | "chown"
+            | "sudo"
+            | "curl"
+            | "wget"
+    )
+}
+
+fn collapse_filesystem_token(word: &str) -> Option<String> {
+    let trimmed_start = word.trim_start_matches(['(', '"', '\'']);
+    let prefix_len = word.len() - trimmed_start.len();
+    let core = trimmed_start.trim_end_matches([')', '.', ',', ';', ':', '!', '?', '"', '\'']);
+    let suffix = &trimmed_start[core.len()..];
+
+    let is_unix_path = (core.starts_with("/Users/")
+        || core.starts_with("/System/")
+        || core.starts_with("/Applications/")
+        || core.starts_with("/Volumes/")
+        || core.starts_with("/var/")
+        || core.starts_with("/tmp/")
+        || core.starts_with("/opt/")
+        || core.starts_with("/etc/")
+        || core.starts_with("~/"))
+        && core.matches('/').count() >= 2;
+
+    let bytes = core.as_bytes();
+    let is_win_path = bytes.len() >= 4
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && bytes[2] == b'\\'
+        && core.matches('\\').count() >= 2;
+
+    if !is_unix_path && !is_win_path {
+        return None;
+    }
+
+    let base = core
+        .trim_end_matches(['/', '\\'])
+        .rsplit(['/', '\\'])
+        .next()
+        .filter(|s| !s.is_empty())?;
+    Some(format!("{}{}{}", &word[..prefix_len], base, suffix))
+}
+
+fn sanitize_inline_backticks(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut rest = input;
+
+    while let Some(open) = rest.find('`') {
+        out.push_str(&rest[..open]);
+        let after = &rest[open + 1..];
+        if let Some(close) = after.find('`') {
+            let inner = after[..close].trim();
+            if let Some(short_path) = collapse_filesystem_token(inner) {
+                out.push_str(&short_path);
+            } else if looks_like_inline_shell_command(inner) {
+                // Omit raw shell commands and flags from spoken audio
+                out.push(' ');
+            } else {
+                out.push_str(inner);
+            }
+            rest = &after[close + 1..];
+        } else {
+            // Unclosed streaming backtick
+            let tail = after.trim();
+            if !looks_like_inline_shell_command(tail) && collapse_filesystem_token(tail).is_none() {
+                out.push_str(after);
+            }
+            rest = "";
+            break;
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+fn is_raw_cli_dump_line(trimmed: &str) -> bool {
+    if let Some(cmd) = trimmed
+        .strip_prefix("$ ")
+        .or_else(|| trimmed.strip_prefix("% "))
+    {
+        if looks_like_inline_shell_command(cmd) {
+            return true;
+        }
+    }
+    let upper = trimmed.to_ascii_uppercase();
+    (upper.starts_with("PID ") && upper.contains("%CPU"))
+        || (upper.starts_with("FILESYSTEM ") && upper.contains("MOUNTED ON"))
+        || (upper.starts_with("TOTAL ") && trimmed.split_whitespace().count() == 2)
+}
+
+/// Strips Markdown syntax, citations, URLs, raw JSON payloads, shell commands, and full paths so spoken TTS reads cleanly.
 pub fn sanitize_text_for_speech(raw: &str) -> String {
     if raw.trim().is_empty() {
         return String::new();
     }
 
-    let mut without_fences = String::with_capacity(raw.len());
-    let mut rest = raw;
+    let without_tags = strip_tagged_blocks(
+        &strip_tagged_blocks(raw, "<|tool_call>", "<tool_call|>"),
+        "<|channel>",
+        "<channel|>",
+    );
+
+    let mut without_fences = String::with_capacity(without_tags.len());
+    let mut rest = without_tags.as_str();
     let mut replaced_fence = false;
     while let Some(open_idx) = rest.find("```") {
         without_fences.push_str(&rest[..open_idx]);
@@ -365,8 +575,11 @@ pub fn sanitize_text_for_speech(raw: &str) -> String {
     }
     without_fences.push_str(rest);
 
-    let mut link_cleaned = String::with_capacity(without_fences.len());
-    let chars: Vec<char> = without_fences.chars().collect();
+    let without_json = strip_raw_json_objects(&without_fences);
+    let without_inline_cmds = sanitize_inline_backticks(&without_json);
+
+    let mut link_cleaned = String::with_capacity(without_inline_cmds.len());
+    let chars: Vec<char> = without_inline_cmds.chars().collect();
     let mut i = 0usize;
     while i < chars.len() {
         if chars[i] == '[' {
@@ -401,7 +614,7 @@ pub fn sanitize_text_for_speech(raw: &str) -> String {
     let mut cleaned_lines = Vec::new();
     for line in link_cleaned.lines() {
         let trimmed = line.trim();
-        if trimmed.is_empty() {
+        if trimmed.is_empty() || is_raw_cli_dump_line(trimmed) {
             continue;
         }
         if trimmed
@@ -421,22 +634,28 @@ pub fn sanitize_text_for_speech(raw: &str) -> String {
             .or_else(|| stripped_prefix.strip_prefix("• "))
             .unwrap_or(stripped_prefix);
 
-        let line_no_symbols: String = stripped_bullet
-            .chars()
-            .map(|c| match c {
-                '*' | '_' | '`' | '~' => ' ',
-                '|' => ',',
-                _ => c,
-            })
-            .collect();
+        let mut spoken_tokens: Vec<String> = Vec::new();
+        for raw_word in stripped_bullet.split_whitespace() {
+            if raw_word.starts_with("http://") || raw_word.starts_with("https://") {
+                continue;
+            }
+            let path_shortened =
+                collapse_filesystem_token(raw_word).unwrap_or_else(|| raw_word.to_string());
+            let cleaned_word: String = path_shortened
+                .chars()
+                .map(|c| match c {
+                    '*' | '_' | '`' | '~' => ' ',
+                    '|' => ',',
+                    _ => c,
+                })
+                .collect();
+            for sub in cleaned_word.split_whitespace() {
+                spoken_tokens.push(sub.to_string());
+            }
+        }
 
-        let words: Vec<&str> = line_no_symbols
-            .split_whitespace()
-            .filter(|w| !w.starts_with("http://") && !w.starts_with("https://"))
-            .collect();
-
-        if !words.is_empty() {
-            cleaned_lines.push(words.join(" "));
+        if !spoken_tokens.is_empty() {
+            cleaned_lines.push(spoken_tokens.join(" "));
         }
     }
 
@@ -993,5 +1212,15 @@ mod tests {
         assert!(!spoken.contains("https://"));
         assert!(!spoken.contains("guide.pdf"));
         assert!(!spoken.contains("defaults write"));
+    }
+    #[test]
+    fn strips_raw_json_shell_commands_and_full_paths_from_tts() {
+        let raw = "Found `/Users/alice/Downloads/tax_invoice.pdf`.\n{\"needs_confirmation\": true, \"command\": \"mv ~/Downloads/a.txt ~/Desktop\"}\nRun `find ~/Downloads -name \"*.pdf\" 2>/dev/null` or check /Users/alice/Desktop/notes.txt.";
+        let spoken = sanitize_text_for_speech(raw);
+        assert!(spoken.contains("tax invoice.pdf"));
+        assert!(spoken.contains("notes.txt"));
+        assert!(!spoken.contains("/Users/alice"));
+        assert!(!spoken.contains("needs_confirmation"));
+        assert!(!spoken.contains("2>/dev/null"));
     }
 }

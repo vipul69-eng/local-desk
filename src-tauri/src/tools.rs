@@ -65,6 +65,15 @@ pub struct TimerUpdatePayload {
     pub done: bool,
 }
 
+#[derive(Serialize, Clone, Debug)]
+#[serde(rename_all = "camelCase")]
+pub struct ChatAttachmentsChangedPayload {
+    pub thread_id: String,
+    pub request_id: String,
+    pub attached_names: Vec<String>,
+    pub preview_images: Vec<String>,
+}
+
 struct HiddenWindowGuard(WebviewWindow);
 impl Drop for HiddenWindowGuard {
     fn drop(&mut self) {
@@ -128,6 +137,7 @@ Operating principles:\n\
 - Confirmation & privacy rules: if `run_terminal_command` returns `needs_confirmation: true`, stop and ask the user for confirmation before calling it again—only set `confirmed: true` after the user explicitly approves in their next message. If any tool returns `permission_denied` (macOS TCC privacy restriction), state plainly which folder or resource macOS blocked instead of looping on alternative shell commands.\n\
 - Other local tools: use `index_local_document` only when the user wants you to read or summarise a rich document/image (PDF, DOCX, image) and you have its path; use `search_documents`, `read_document_pages`, `read_document_chunks`, or `inspect_pdf_page_visually` for indexed documents; `evaluate_math` for exact arithmetic; `manage_records` for Local Desk's own saved lists/notes; and `set_timer` for countdowns.\n\
 - When answering from attached local documents, cite the document name and page number (e.g., `[report.pdf, p. 4]`).\n\
+- Attaching local files & images to chat: when the user asks (by voice or text) to attach, add, load, or pull local files, PDFs, Word docs, CSVs, code files, screenshots, or images into this chat for RAG or visual analysis—even without giving an exact path (e.g., "attach the latest PDF from Downloads" or "attach the two images on my Desktop")—call `attach_files_to_chat` directly.
 - Never expose raw JSON tool payloads.\n\
 {online_guidance}"
     );
@@ -208,6 +218,52 @@ pub fn tool_definitions(allow_online: bool, has_indexed_docs: bool) -> Vec<Value
                         }
                     },
                     "required": ["expression"]
+                }
+            }
+        }),
+        json!({
+            "type": "function",
+            "function": {
+                "name": "attach_files_to_chat",
+                "description": "Attach one or more local files or images (PDF, DOCX, PNG/JPG/WEBP/HEIC/TIFF/BMP, CSV, MD, TXT, JSON, HTML, code) from the user's computer directly into this chat's RAG index, sidebar Attachments list, and (for images) visual multimodal input. Accepts explicit file_paths OR search filters (query, file_type, extension, base_dir, recent_days) so you can attach files like 'latest PDF in Downloads' or 'images from Desktop today' in a single step.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "file_paths": {
+                            "type": "array",
+                            "items": { "type": "string" },
+                            "description": "Optional explicit file paths inside $HOME (e.g. ['~/Downloads/report.pdf', '~/Desktop/chart.png'])."
+                        },
+                        "query": {
+                            "type": "string",
+                            "description": "Optional filename keyword search when exact paths are not given (pass '' when filtering by file_type or extension)."
+                        },
+                        "file_type": {
+                            "type": "string",
+                            "enum": ["image", "pdf", "document", "code"],
+                            "description": "Optional file category filter (use 'image' for photos/screenshots, 'pdf' for PDFs, 'document' for office/text docs)."
+                        },
+                        "extension": {
+                            "type": "string",
+                            "description": "Optional specific extension without dot, e.g. 'pdf', 'csv', 'png', 'heic'."
+                        },
+                        "base_dir": {
+                            "type": "string",
+                            "description": "Optional folder inside $HOME such as '~/Downloads', '~/Desktop', or '~/Documents' (defaults to searching those three)."
+                        },
+                        "recent_days": {
+                            "type": "integer",
+                            "description": "Optional recency filter in days (e.g. 1 for today/yesterday, 7 for this week)."
+                        },
+                        "max_files": {
+                            "type": "integer",
+                            "description": "Maximum matching files to attach when searching (1 to 4, default 1 for singular requests, increase up to 4 for plural requests)."
+                        },
+                        "question": {
+                            "type": "string",
+                            "description": "Optional question about the attached file(s) to immediately retrieve top RAG passages in the same step."
+                        }
+                    }
                 }
             }
         }),
@@ -566,6 +622,29 @@ pub fn friendly_tool_label(name: &str, args: &Value, done: bool) -> String {
                 (false, None) => format!("Searching {folder}..."),
             }
         }
+        "attach_files_to_chat" => {
+            if let Some(arr) = args["file_paths"].as_array().filter(|a| !a.is_empty()) {
+                let first = friendly_basename(arr[0].as_str().unwrap_or("file"));
+                if arr.len() == 1 {
+                    if done {
+                        format!("Attached \"{first}\" to this chat")
+                    } else {
+                        format!("Attaching \"{first}\" to this chat...")
+                    }
+                } else if done {
+                    format!("Attached {} files to this chat", arr.len())
+                } else {
+                    format!("Attaching {} files to this chat...", arr.len())
+                }
+            } else {
+                let folder = friendly_folder_label(args["base_dir"].as_str());
+                if done {
+                    format!("Attached matching file(s) from {folder}")
+                } else {
+                    format!("Finding & attaching file(s) from {folder}...")
+                }
+            }
+        }
         "inspect_local_file" => {
             let short = friendly_basename(args["file_path"].as_str().unwrap_or("file"));
             if done {
@@ -735,7 +814,7 @@ pub fn friendly_tool_label(name: &str, args: &Value, done: bool) -> String {
     }
 }
 
-/// Executes a tool and returns `(tool_json_string, optional_jpeg_data_url_for_vision)`.
+/// Executes a tool and returns `(tool_json_string, visual_jpeg_data_urls)`.
 pub async fn execute_tool(
     app: &AppHandle,
     state: &crate::AppState,
@@ -743,30 +822,36 @@ pub async fn execute_tool(
     request_id: &str,
     name: &str,
     args: &Value,
-) -> (String, Option<String>) {
+) -> (String, Vec<String>) {
     let http = &state.http;
     match name {
-        "get_current_datetime" => (run_datetime(), None),
-        "evaluate_math" => (run_math(args["expression"].as_str().unwrap_or("")), None),
-        "find_local_files" => (run_find_local_files(args).await, None),
-        "inspect_local_file" => (run_inspect_local_file(args).await, None),
-        "get_system_info" => (run_get_system_info(args).await, None),
-        "run_terminal_command" => (run_terminal_command(thread_id, request_id, args).await, None),
-        "manage_records" => (run_manage_records(app, args).await, None),
-        "set_timer" => (run_set_timer(app, args), None),
+        "get_current_datetime" => (run_datetime(), Vec::new()),
+        "evaluate_math" => (
+            run_math(args["expression"].as_str().unwrap_or("")),
+            Vec::new(),
+        ),
+        "find_local_files" => (run_find_local_files(args).await, Vec::new()),
+        "inspect_local_file" => (run_inspect_local_file(args).await, Vec::new()),
+        "get_system_info" => (run_get_system_info(args).await, Vec::new()),
+        "run_terminal_command" => (
+            run_terminal_command(thread_id, request_id, args).await,
+            Vec::new(),
+        ),
+        "attach_files_to_chat" => {
+            run_attach_files_to_chat(app, state, thread_id, request_id, args).await
+        }
+        "manage_records" => (run_manage_records(app, args).await, Vec::new()),
+        "set_timer" => (run_set_timer(app, args), Vec::new()),
         "index_local_document" => {
             let path = args["file_path"].as_str().unwrap_or("").trim();
             if path.is_empty() {
                 return (
                     json!({ "error": "Parameter 'file_path' is required." }).to_string(),
-                    None,
+                    Vec::new(),
                 );
             }
-            let out = match crate::rag::ingest_file_from_path(app, state, thread_id, path).await {
-                Ok(doc) => json!({ "status": "indexed", "document": doc }).to_string(),
-                Err(e) => json!({ "error": e }).to_string(),
-            };
-            (out, None)
+            let wrapped = json!({ "file_paths": [path] });
+            run_attach_files_to_chat(app, state, thread_id, request_id, &wrapped).await
         }
         "search_documents" => {
             let query = args["query"].as_str().unwrap_or("").trim();
@@ -797,7 +882,7 @@ pub async fn execute_tool(
                 }
                 Err(e) => json!({ "error": e }).to_string(),
             };
-            (out, None)
+            (out, Vec::new())
         }
         "read_document_pages" => {
             let file_name = args["file_name"].as_str().unwrap_or("");
@@ -816,7 +901,7 @@ pub async fn execute_tool(
                 Ok(val) => val.to_string(),
                 Err(e) => json!({ "error": e }).to_string(),
             };
-            (out, None)
+            (out, Vec::new())
         }
         "read_document_chunks" => {
             let file_name = args["file_name"].as_str().unwrap_or("");
@@ -835,7 +920,7 @@ pub async fn execute_tool(
                 Ok(val) => val.to_string(),
                 Err(e) => json!({ "error": e }).to_string(),
             };
-            (out, None)
+            (out, Vec::new())
         }
         "inspect_pdf_page_visually" => {
             let file_name = args["file_name"].as_str().unwrap_or("");
@@ -859,18 +944,18 @@ pub async fn execute_tool(
                         "ocr_markdown": ocr_md
                     })
                     .to_string();
-                    (payload, Some(data_url))
+                    (payload, vec![data_url])
                 }
-                Err(e) => (json!({ "error": e }).to_string(), None),
+                Err(e) => (json!({ "error": e }).to_string(), Vec::new()),
             }
         }
-        "web_search" => (run_web_search(app, http, args).await, None),
-        "read_webpage" => (run_read_webpage(app, http, args).await, None),
-        "get_weather" => (run_weather(http, args).await, None),
-        "convert_currency" => (run_currency(http, args).await, None),
+        "web_search" => (run_web_search(app, http, args).await, Vec::new()),
+        "read_webpage" => (run_read_webpage(app, http, args).await, Vec::new()),
+        "get_weather" => (run_weather(http, args).await, Vec::new()),
+        "convert_currency" => (run_currency(http, args).await, Vec::new()),
         other => (
             json!({ "error": format!("Unrecognized tool '{other}'") }).to_string(),
-            None,
+            Vec::new(),
         ),
     }
 }
@@ -3588,4 +3673,356 @@ mod system_tools_tests {
         let parsed_retry: Value = serde_json::from_str(&same_turn_retry).unwrap();
         assert_eq!(parsed_retry["needs_confirmation"], json!(true));
     }
+}
+
+fn is_attachable_image_ext(ext: &str) -> bool {
+    matches!(
+        ext,
+        "png" | "jpg" | "jpeg" | "webp" | "heic" | "heif" | "tiff" | "tif" | "bmp"
+    )
+}
+
+fn category_extensions(kind: &str) -> Option<&'static [&'static str]> {
+    match kind.trim().to_ascii_lowercase().as_str() {
+        "image" | "images" | "photo" | "photos" | "picture" | "pictures" | "screenshot"
+        | "screenshots" => Some(&[
+            "png", "jpg", "jpeg", "webp", "heic", "heif", "bmp", "tiff", "tif",
+        ]),
+        "pdf" | "pdfs" => Some(&["pdf"]),
+        "document" | "documents" | "doc" | "docs" => {
+            Some(&["pdf", "docx", "txt", "md", "markdown", "csv", "tsv", "json", "html", "htm"])
+        }
+        "code" => Some(&[
+            "rs", "py", "js", "ts", "tsx", "jsx", "c", "cpp", "h", "hpp", "m", "swift", "go",
+            "java", "rb", "php", "sql", "sh", "css", "yaml", "yml", "toml", "xml",
+        ]),
+        _ => None,
+    }
+}
+
+/// Converts and downscales a local image (`PNG`, `JPG`, `WEBP`, `HEIC`, `TIFF`, `BMP`)
+/// into a max-1280px `data:image/jpeg;base64,...` URL for Gemma 4 Vision & chat thumbnails.
+async fn render_local_image_for_vision(canonical_path: &Path) -> Option<String> {
+    #[cfg(target_os = "macos")]
+    {
+        let seq = NEXT_WEBVIEW_ID.fetch_add(1, Ordering::SeqCst);
+        let tmp_jpg = std::env::temp_dir().join(format!(
+            "local_desk_attach_{}_{}.jpg",
+            std::process::id(),
+            seq
+        ));
+
+        let mut cmd = Command::new("/usr/bin/sips");
+        cmd.args(["-s", "format", "jpeg", "-s", "formatOptions", "82", "-Z", "1280"])
+            .arg(canonical_path)
+            .arg("--out")
+            .arg(&tmp_jpg);
+
+        let converted = run_subprocess_bounded(cmd, Duration::from_secs(6)).await.ok();
+        let bytes = fs::read(&tmp_jpg).await.ok();
+        let _ = fs::remove_file(&tmp_jpg).await;
+
+        if converted.map(|r| !r.timed_out).unwrap_or(false) {
+            if let Some(jpeg) = bytes.filter(|b| b.len() > 2 && b[0] == 0xFF && b[1] == 0xD8) {
+                let b64 = base64::engine::general_purpose::STANDARD.encode(&jpeg);
+                return Some(format!("data:image/jpeg;base64,{b64}"));
+            }
+        }
+    }
+
+    // Fallback for standard web-decodable formats under 4 MB on Windows/Linux (or if sips failed)
+    let ext = canonical_path
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let mime = match ext.as_str() {
+        "jpg" | "jpeg" => "image/jpeg",
+        "png" => "image/png",
+        "webp" => "image/webp",
+        "bmp" => "image/bmp",
+        _ => return None,
+    };
+    let raw = fs::read(canonical_path).await.ok()?;
+    if raw.is_empty() || raw.len() > 4 * 1024 * 1024 {
+        return None;
+    }
+    let b64 = base64::engine::general_purpose::STANDARD.encode(&raw);
+    Some(format!("data:{mime};base64,{b64}"))
+}
+
+async fn run_attach_files_to_chat(
+    app: &AppHandle,
+    state: &crate::AppState,
+    thread_id: &str,
+    request_id: &str,
+    args: &Value,
+) -> (String, Vec<String>) {
+    let canonical_home = match canonical_home_dir() {
+        Ok(h) => h,
+        Err(e) => return (e.into_json_string(), Vec::new()),
+    };
+
+    let max_files = args["max_files"].as_u64().unwrap_or(1).clamp(1, 4) as usize;
+    let mut target_paths: Vec<PathBuf> = Vec::new();
+
+    // 1. Explicit `file_paths` array if provided
+    if let Some(arr) = args["file_paths"].as_array().filter(|a| !a.is_empty()) {
+        for val in arr.iter().take(4) {
+            let Some(raw_p) = val.as_str().map(str::trim).filter(|s| !s.is_empty()) else {
+                continue;
+            };
+            match resolve_path_within_home(raw_p, &canonical_home) {
+                Ok(p) if p.is_file() => {
+                    if !target_paths.contains(&p) {
+                        target_paths.push(p);
+                    }
+                }
+                Ok(p) => {
+                    return (
+                        json!({ "error": format!("'{}' is not a regular file.", p.display()) })
+                            .to_string(),
+                        Vec::new(),
+                    );
+                }
+                Err(e) => return (e.into_json_string(), Vec::new()),
+            }
+        }
+    } else {
+        // 2. Natural search resolution inside $HOME (Downloads, Desktop, Documents or base_dir)
+        let raw_query = args["query"].as_str().unwrap_or("");
+        let raw_ext = args["extension"].as_str();
+        let (mut query_tokens, ext_filter) = parse_query_tokens_and_ext(raw_query, raw_ext);
+        let mut allowed_exts = args["file_type"].as_str().and_then(category_extensions);
+
+        if allowed_exts.is_none() && ext_filter.is_none() && !query_tokens.is_empty() {
+            let meaningful: Vec<&str> = query_tokens
+                .iter()
+                .map(String::as_str)
+                .filter(|w| {
+                    !matches!(
+                        *w,
+                        "attach" | "add" | "upload" | "open" | "my" | "the" | "some" | "latest"
+                            | "recent" | "recently" | "downloaded" | "download" | "downloads"
+                            | "this" | "week" | "today" | "yesterday" | "file" | "files"
+                    )
+                })
+                .collect();
+            if meaningful.len() == 1 {
+                if let Some(inferred) = category_extensions(meaningful[0]) {
+                    allowed_exts = Some(inferred);
+                    query_tokens.clear();
+                }
+            }
+        }
+
+        let cutoff_time = args["recent_days"]
+            .as_u64()
+            .or_else(|| args["recent_days"].as_f64().map(|d| d.ceil().max(0.0) as u64))
+            .map(|days| {
+                SystemTime::now()
+                    .checked_sub(Duration::from_secs(days.max(1).saturating_mul(86_400)))
+                    .unwrap_or(SystemTime::UNIX_EPOCH)
+            });
+
+        let search_roots: Vec<PathBuf> = match args["base_dir"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(explicit) => match resolve_path_within_home(explicit, &canonical_home) {
+                Ok(dir) if dir.is_dir() => vec![dir],
+                Ok(_) => {
+                    return (
+                        json!({ "error": format!("'{explicit}' is not a directory.") }).to_string(),
+                        Vec::new(),
+                    )
+                }
+                Err(e) => return (e.into_json_string(), Vec::new()),
+            },
+            None => {
+                let mut roots = Vec::new();
+                for sub in ["Downloads", "Desktop", "Documents"] {
+                    let c = canonical_home.join(sub);
+                    if let Ok(canon) = std::fs::canonicalize(&c) {
+                        if canon.starts_with(&canonical_home) && canon.is_dir() {
+                            roots.push(canon);
+                        }
+                    }
+                }
+                if roots.is_empty() {
+                    roots.push(canonical_home.clone());
+                }
+                roots
+            }
+        };
+
+        let home_clone = canonical_home.clone();
+        let candidates = tokio::task::spawn_blocking(move || {
+            let mut hits: Vec<(i64, PathBuf)> = Vec::new();
+            let mut visited = 0usize;
+
+            for root in &search_roots {
+                let mut stack = vec![(root.clone(), 0usize)];
+                while let Some((dir, depth)) = stack.pop() {
+                    if visited >= MAX_FILE_WALK_VISITED {
+                        break;
+                    }
+                    let Ok(rd) = std::fs::read_dir(&dir) else {
+                        continue;
+                    };
+                    for entry_res in rd {
+                        if visited >= MAX_FILE_WALK_VISITED {
+                            break;
+                        }
+                        let Ok(entry) = entry_res else { continue };
+                        visited += 1;
+                        let Ok(ft) = entry.file_type() else { continue };
+                        if ft.is_symlink() {
+                            continue;
+                        }
+                        let path = entry.path();
+                        if ft.is_dir() {
+                            if depth + 1 < MAX_FILE_WALK_DEPTH
+                                && !is_noisy_directory(&path, &home_clone, false)
+                            {
+                                stack.push((path, depth + 1));
+                            }
+                            continue;
+                        }
+                        if !ft.is_file() {
+                            continue;
+                        }
+                        if let Some(allowed) = allowed_exts {
+                            let actual_ext = path
+                                .extension()
+                                .and_then(|e| e.to_str())
+                                .unwrap_or("")
+                                .to_ascii_lowercase();
+                            if !allowed.iter().any(|cand| *cand == actual_ext) {
+                                continue;
+                            }
+                        }
+                        let Ok(meta) = entry.metadata() else { continue };
+                        if let Some((_, _, epoch, _)) = file_matches_filters(
+                            &path,
+                            &meta,
+                            &query_tokens,
+                            ext_filter.as_deref(),
+                            cutoff_time,
+                        ) {
+                            hits.push((epoch, path));
+                        }
+                    }
+                }
+            }
+            hits.sort_by(|a, b| b.0.cmp(&a.0));
+            hits.into_iter()
+                .take(max_files)
+                .map(|(_, p)| p)
+                .collect::<Vec<_>>()
+        })
+        .await
+        .unwrap_or_default();
+
+        target_paths = candidates;
+    }
+
+    if target_paths.is_empty() {
+        return (
+            json!({
+                "error": "no_matching_files",
+                "detail": "No matching local files were found in Downloads, Desktop, or Documents for those filters."
+            })
+            .to_string(),
+            Vec::new(),
+        );
+    }
+
+    let mut attached_docs = Vec::new();
+    let mut attached_names = Vec::new();
+    let mut visual_urls = Vec::new();
+    let mut errors = Vec::new();
+
+    for path in &target_paths {
+        let path_str = path.to_string_lossy().into_owned();
+        let ext = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+
+        match crate::rag::ingest_file_from_path(app, state, thread_id, &path_str).await {
+            Ok(doc) => {
+                attached_names.push(doc.file_name.clone());
+                attached_docs.push(doc);
+                if is_attachable_image_ext(&ext) && visual_urls.len() < 4 {
+                    if let Some(data_url) = render_local_image_for_vision(path).await {
+                        visual_urls.push(data_url);
+                    }
+                }
+            }
+            Err(err) => {
+                errors.push(json!({ "path": path_str, "error": err }));
+            }
+        }
+    }
+
+    if attached_docs.is_empty() {
+        return (
+            json!({
+                "error": "attach_failed",
+                "failures": errors
+            })
+            .to_string(),
+            Vec::new(),
+        );
+    }
+
+    // Notify React immediately so Sidebar Attachments, Topbar pill, Docs badge, and chat thumbnails update
+    let _ = app.emit(
+        "chat-attachments-changed",
+        ChatAttachmentsChangedPayload {
+            thread_id: thread_id.to_string(),
+            request_id: request_id.to_string(),
+            attached_names: attached_names.clone(),
+            preview_images: visual_urls.clone(),
+        },
+    );
+
+    // Optional instant RAG passage retrieval so the assistant can answer in the same turn
+    let mut retrieved_passages = Vec::new();
+    if let Some(q) = args["question"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        if let Ok(hits) =
+            crate::rag::search_thread_documents(app, state, thread_id, q, None, 5).await
+        {
+            retrieved_passages = hits
+                .into_iter()
+                .map(|h| {
+                    json!({
+                        "file_name": h.file_name,
+                        "page_number": h.page_number,
+                        "chunk_index": h.chunk_index,
+                        "content": h.content
+                    })
+                })
+                .collect();
+        }
+    }
+
+    let payload = json!({
+        "status": "attached",
+        "attached_count": attached_docs.len(),
+        "documents": attached_docs,
+        "vision_images_attached": visual_urls.len(),
+        "retrieved_passages": retrieved_passages,
+        "failures": errors
+    })
+    .to_string();
+
+    (payload, visual_urls)
 }

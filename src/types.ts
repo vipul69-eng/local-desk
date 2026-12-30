@@ -82,6 +82,8 @@ export interface UiChatMessage {
   fromVoice?: boolean;
   /** When the message was added, in milliseconds since the epoch. */
   createdAt?: number;
+  locatedFiles?: LocatedFileChip[];
+  terminalConfirmation?: TerminalConfirmationState;
 }
 
 /**
@@ -263,3 +265,89 @@ export interface ChatAttachmentsChangedPayload {
   attachedNames: string[];
   previewImages: string[];
 }
+
+export interface AssistantConfig {
+  searxngUrl?: string | null;
+  allowOnlineTools: boolean;
+  assistantMode: AssistantModeId;
+  languageCode: string;
+  userName?: string | null;
+}
+
+export interface AssistantPreferencesPatch {
+  allowOnlineTools?: boolean;
+  assistantMode?: AssistantModeId;
+  languageCode?: string;
+  userName?: string;
+}
+
+export interface LocatedFileChip {
+  fileName: string;
+  path: string;
+  displayPath: string;
+  sizeBytes: number;
+  modifiedAt?: string;
+}
+
+export interface ChatFilesLocatedPayload {
+  threadId: string;
+  requestId: string;
+  files: LocatedFileChip[];
+}
+
+export type TerminalConfirmationStatus =
+  | "pending"
+  | "running"
+  | "approved"
+  | "cancelled"
+  | "expired"
+  | "superseded"
+  | "failed";
+
+export interface TerminalConfirmationState {
+  confirmationId: string;
+  threadId: string;
+  command: string;
+  workingDir: string;
+  displayWorkingDir: string;
+  reason: string;
+  expiresAtMs: number;
+  status: TerminalConfirmationStatus;
+  exitCode?: number | null;
+  output?: string | null;
+  error?: string | null;
+}
+
+export interface TerminalConfirmationPayload {
+  confirmationId: string;
+  threadId: string;
+  requestId: string;
+  command: string;
+  workingDir: string;
+  displayWorkingDir: string;
+  reason: string;
+  expiresAtMs: number;
+}
+
+export interface TerminalConfirmationResolvedPayload {
+  confirmationId: string;
+  threadId: string;
+  status: "approved" | "cancelled" | "expired" | "failed";
+  exitCode?: number | null;
+  output?: string | null;
+  error?: string | null;
+}
+
+export interface TerminalExecutionResult {
+  confirmationId: string;
+  threadId: string;
+  command: string;
+  displayWorkingDir: string;
+  exitCode?: number | null;
+  output: string;
+  truncated: boolean;
+  permissionDenied: boolean;
+  timedOut: boolean;
+}
+
+

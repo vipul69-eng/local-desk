@@ -16,6 +16,7 @@ import type {
   TimerUpdatePayload,
   ToolActivityPayload,
   UiChatMessage,
+  ChatAttachmentsChangedPayload
 } from "../types";
 import { buildHistoryForApi, isVoiceContinuation } from "../lib/chatHistory";
 
@@ -375,6 +376,8 @@ export function useLocalAi() {
           if (!known) return;
         }
 
+        
+
         updateMessages((prev) =>
           prev.map((m) => {
             if (m.id !== request_id) return m;
@@ -389,11 +392,61 @@ export function useLocalAi() {
           })
         );
       });
+
+      
       if (disposed) {
         unTool();
         return;
       }
       unlisteners.push(unTool);
+
+      const unAttach = await listen<ChatAttachmentsChangedPayload>(
+        "chat-attachments-changed",
+        (e) => {
+          if (disposed) return;
+          const { threadId, requestId, attachedNames, previewImages } = e.payload;
+
+          setThreads((prev) =>
+            prev.map((t) => (t.id === threadId ? { ...t, hasDocuments: true } : t))
+          );
+
+          if (threadId !== activeThreadMetaRef.current.id) return;
+
+          updateMessages((prev) => {
+            const replyIdx = prev.findIndex((m) => m.id === requestId);
+            if (replyIdx <= 0) return prev;
+            let userIdx = -1;
+            for (let i = replyIdx - 1; i >= 0; i -= 1) {
+              if (prev[i].role === "user") {
+                userIdx = i;
+                break;
+              }
+            }
+            if (userIdx < 0) return prev;
+
+            const target = prev[userIdx];
+            const mergedAttachments = Array.from(
+              new Set([...(target.attachments ?? []), ...attachedNames])
+            );
+            const mergedImages = Array.from(
+              new Set([...(target.images ?? []), ...previewImages])
+            ).slice(0, 4);
+
+            const next = prev.slice();
+            next[userIdx] = {
+              ...target,
+              attachments: mergedAttachments.length > 0 ? mergedAttachments : undefined,
+              images: mergedImages.length > 0 ? mergedImages : undefined,
+            };
+            return next;
+          });
+        }
+      );
+      if (disposed) {
+        unAttach();
+        return;
+      }
+      unlisteners.push(unAttach);
 
       const unChat = await listen<ChatStreamPayload>("chat-stream", (e) => {
         if (disposed) return;

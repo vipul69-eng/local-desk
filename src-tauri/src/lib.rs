@@ -2061,7 +2061,7 @@ async fn clear_chat_memory(_thread_id: Option<String>) -> Result<(), String> {
 fn tool_must_finish(name: &str) -> bool {
     matches!(
         name,
-        "manage_records" | "index_local_document" | "set_timer"
+        "manage_records" | "index_local_document" | "attach_files_to_chat" | "set_timer"
     )
 }
 
@@ -2650,18 +2650,23 @@ if voice_mode.unwrap_or(false) {
                     out = tools::execute_tool(&app, &state, &thread_id,&request_id, &fn_name, &args_val) => Some(out),
                 }
             };
-            let Some((tool_output, visual_followup_b64)) = executed else {
+let Some((tool_output, visual_followup_urls)) = executed else {
                 emit_chat_done(&app, &request_id);
                 return Ok(());
             };
 
-            if fn_name == "index_local_document" && tool_output.contains("\"status\":\"indexed\"") {
+            if matches!(fn_name.as_str(), "index_local_document" | "attach_files_to_chat")
+                && (tool_output.contains("\"status\":\"indexed\"")
+                    || tool_output.contains("\"status\":\"attached\""))
+            {
                 has_indexed_docs = true;
             }
 
             if vision_ready {
-                if let Some(jpeg_data_url) = visual_followup_b64 {
-                    pending_visual_pages.push(jpeg_data_url);
+                for jpeg_data_url in visual_followup_urls {
+                    if pending_visual_pages.len() < 4 {
+                        pending_visual_pages.push(jpeg_data_url);
+                    }
                 }
             }
 
@@ -2699,8 +2704,7 @@ if voice_mode.unwrap_or(false) {
                 .collect();
             parts.push(serde_json::json!({
                 "type": "text",
-                "text": "Here is the rendered visual image of the requested document page(s). Analyze any charts, diagrams, figures, or visual tables shown above."
-            }));
+"text": "Here are the visual image(s) or rendered page(s) attached from disk. Analyze their visual details alongside any OCR or RAG text to answer the user's request."            }));
             api_messages.push(serde_json::json!({
                 "role": "user",
                 "content": parts

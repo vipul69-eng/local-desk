@@ -58,6 +58,9 @@ static const double kSegSnapshotEverySec = 1.0;
 static const float kSegFloorQuiet = 0.011f;
 static const float kSegFloorDuringTts = 0.028f;
 static const float kSegFloorMax = 0.05f;
+// Audio that starts this soon after the assistant stops speaking is still flagged as recorded
+// during its speech (room echo, the end of the speaker output). Matches ECHO_TAIL_MS in the app.
+static const double kPostTtsEchoFlagSec = 1.5;
 
 static void emit_voice_event(int event_type, NSString *text, float level) {
     macos_voice_event_cb cb = g_voice_cb;
@@ -177,6 +180,9 @@ static int normalize_speech_status(SFSpeechRecognizerAuthorizationStatus st) {
 @property (nonatomic, assign) BOOL utteranceTouchedTts;
 @property (nonatomic, assign) BOOL bargeInUnlockedCurrentUtterance;
 @property (nonatomic, assign) CFAbsoluteTime ttsTailUntil;
+// Whisper: audio that starts before this time is flagged as recorded during speech (see
+// kPostTtsEchoFlagSec). Longer than ttsTailUntil, which also raises the mic's speech threshold.
+@property (nonatomic, assign) CFAbsoluteTime ttsEchoFlagUntil;
 @property (nonatomic, assign) CFAbsoluteTime utteranceStartTime;
 @property (nonatomic, assign) CFAbsoluteTime lastSpeechChangeTime;
 @property (nonatomic, assign) CFAbsoluteTime lastAudioVoiceTime;
@@ -237,6 +243,7 @@ static int normalize_speech_status(SFSpeechRecognizerAuthorizationStatus st) {
         _utteranceTouchedTts = NO;
         _bargeInUnlockedCurrentUtterance = NO;
         _ttsTailUntil = 0.0;
+        _ttsEchoFlagUntil = 0.0;
         _isSynthesizerSpeaking = NO;
         _whisperMode = NO;
         _segLock = [[NSObject alloc] init];
@@ -288,6 +295,10 @@ static int normalize_speech_status(SFSpeechRecognizerAuthorizationStatus st) {
     int outFlags = 0;
     uint64_t outUtteranceId = 0;
     uint32_t outVoicedMs = 0;
+    // Flagged for a while after the speech itself ended (kPostTtsEchoFlagSec); the speech
+    // threshold and the background level use only inTtsOutput.
+    const BOOL echoFlagged =
+        inTtsOutput || (CFAbsoluteTimeGetCurrent() < self.ttsEchoFlagUntil);
 
     @synchronized(self.segLock) {
         if (self.segEngineGen != gen) return;
@@ -341,13 +352,13 @@ static int normalize_speech_status(SFSpeechRecognizerAuthorizationStatus st) {
                 self.segTrailingSilenceSec = 0.0;
                 self.segSinceSnapshotSec = 0.0;
                 self.segSnapshotCount = 0;
-                self.segTouchedTts = inTtsOutput;
+                self.segTouchedTts = echoFlagged;
             }
             return;
         }
 
         [self.segSpeech appendBytes:samples length:byteCount];
-        if (inTtsOutput) self.segTouchedTts = YES;
+        if (echoFlagged) self.segTouchedTts = YES;
         if (voiced) {
             self.segVoicedSec += dur;
             self.segTrailingSilenceSec = 0.0;
@@ -1149,7 +1160,11 @@ static int normalize_speech_status(SFSpeechRecognizerAuthorizationStatus st) {
 
 - (void)schedulePostTtsEchoFlushOnMain {
     [self cancelPendingPostTtsFlushOnMain];
-    self.ttsTailUntil = CFAbsoluteTimeGetCurrent() + 0.45;
+    CFAbsoluteTime endedAt = CFAbsoluteTimeGetCurrent();
+    self.ttsTailUntil = endedAt + 0.45;
+    // Whisper audio is flagged for longer than the tail above: a transcript of speaker echo
+    // that began just after the speech ended must still be judged as possible echo.
+    self.ttsEchoFlagUntil = endedAt + kPostTtsEchoFlagSec;
 
     __weak typeof(self) weakSelf = self;
     dispatch_block_t flushBlock = dispatch_block_create(0, ^{
@@ -1274,6 +1289,7 @@ static int normalize_speech_status(SFSpeechRecognizerAuthorizationStatus st) {
             // Human interrupted mid-reply: keep the current recognition request alive and unlocked
             self.bargeInUnlockedCurrentUtterance = YES;
             self.ttsTailUntil = 0.0;
+            self.ttsEchoFlagUntil = 0.0;
         } else if (hadActive && self.isListening && self.continuousMode) {
             self.bargeInUnlockedCurrentUtterance = NO;
             [self schedulePostTtsEchoFlushOnMain];

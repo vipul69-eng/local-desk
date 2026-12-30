@@ -256,3 +256,10 @@ export interface VoiceErrorPayload {
   windowLabel: string;
   message: string;
 }
+
+export interface ChatAttachmentsChangedPayload {
+  threadId: string;
+  requestId: string;
+  attachedNames: string[];
+  previewImages: string[];
+}

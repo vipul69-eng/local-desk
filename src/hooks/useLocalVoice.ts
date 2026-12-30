@@ -13,6 +13,49 @@ import type {
   VoiceTtsStatePayload,
 } from "../types";
 
+/**
+ * Audio that starts this soon after the app stops speaking may still hold its voice (room echo,
+ * the end of the speaker output). The native microphone flags such audio for the same time.
+ */
+export const ECHO_TAIL_MS = 1500;
+
+/**
+ * A final transcript is delivered this long after its audio began, at most (the closing pause,
+ * then Whisper). The previous reply stays in the echo reference this much longer than
+ * ECHO_TAIL_MS, so audio recorded just after it ended is still compared with it.
+ */
+const FINAL_TRANSCRIPT_LAG_MS = 2500;
+
+/** Native speech reports its start within this time; a chunk that never does was dropped. */
+const SPEECH_START_WATCHDOG_MS = 3000;
+
+/** Sent with every final transcript. */
+export interface VoiceFinalMeta {
+  /**
+   * The utterance's audio overlapped the app's own speech, or began within ECHO_TAIL_MS after it
+   * ended. Judged when the audio was recorded, never when the transcript arrived. False when the
+   * user had already been recognised as talking over the app.
+   */
+  recordedDuringTts: boolean;
+  /**
+   * What the app handed to text-to-speech for the current reply, plus the previous reply if it
+   * ended only just before. "" when there is nothing. Meant only for echo checks.
+   */
+  spokenReference: string;
+}
+
+/**
+ * Why the hook asks the page to interrupt its request. The hook has already silenced its own
+ * speech. "utterance": a final transcript that passed the echo filter (its text is delivered
+ * through onFinalTranscript right after). "stop": a stop word ("stop", "cancel", "wait"), from a
+ * partial or a final transcript. "pause": a final that is only a pause word. "end-call": the
+ * call ends.
+ */
+export type VoiceInterruptInfo = {
+  kind: "stop" | "pause" | "end-call" | "utterance";
+  text?: string;
+};
+
 interface UseLocalVoiceOptions {
   windowLabel: "main" | "quick-bar";
   languageName: string;
@@ -24,8 +67,8 @@ interface UseLocalVoiceOptions {
    * "Stop", "wait" and ending the call must cancel it too.
    */
   isTurnPending?: boolean;
-  onFinalTranscript: (transcript: string) => void | Promise<void>;
-  onInterruptStream?: () => void;
+  onFinalTranscript: (transcript: string, meta: VoiceFinalMeta) => void | Promise<void>;
+  onInterruptStream?: (info?: VoiceInterruptInfo) => void;
 }
 
 interface BrowserSpeechRecognition extends EventTarget {
@@ -39,13 +82,6 @@ interface BrowserSpeechRecognition extends EventTarget {
   onerror: ((event: any) => void) | null;
   onend: (() => void) | null;
 }
-
-/**
- * After a new turn starts, the previous reply's words still count as the app's own voice for
- * this long. Audio of it that was still playing, or still being transcribed, at the turn change
- * must not come back as something the user said.
- */
-const PREVIOUS_TURN_ECHO_MS = 4000;
 
 /** Replies that must never be read aloud again. Ids are small, but the list is still capped. */
 const STALE_SPEECH_ID_LIMIT = 200;
@@ -178,45 +214,18 @@ function tokenizeWithWordMap(rawText: string): {
   return { entries, flatTokens, tokenToWordIdx };
 }
 
-function isOneEditOrLess(a: string, b: string): boolean {
-  if (a === b) return true;
-  const la = a.length;
-  const lb = b.length;
-  if (Math.abs(la - lb) > 1) return false;
-
-  let i = 0;
-  let j = 0;
-  let edits = 0;
-  while (i < la && j < lb) {
-    if (a[i] === b[j]) {
-      i++;
-      j++;
-    } else {
-      edits++;
-      if (edits > 1) return false;
-      if (la > lb) i++;
-      else if (lb > la) j++;
-      else {
-        i++;
-        j++;
-      }
-    }
-  }
-  if (i < la || j < lb) edits++;
-  return edits <= 1;
-}
-
+/**
+ * Two words are the same for echo checks only when they are equal or differ by a plural "s" or
+ * "es" ("tab"/"tabs"). Other word forms never match: "scroll" is not "scrolled" and "click" is
+ * not "clicked", so a command that repeats a word of the last reply is not taken for its echo.
+ */
 function tokensRoughlyMatch(a: string, b: string): boolean {
   if (a === b) return true;
-  const minLen = Math.min(a.length, b.length);
-  const diff = Math.abs(a.length - b.length);
-  if (minLen >= 4 && diff <= 2 && (a.startsWith(b) || b.startsWith(a))) {
-    return true;
-  }
-  if (minLen >= 5 && isOneEditOrLess(a, b)) {
-    return true;
-  }
-  return false;
+  const shorter = a.length <= b.length ? a : b;
+  const longer = a.length <= b.length ? b : a;
+  // "i"/"is" and "it"/"its" are different words.
+  if (shorter.length < 3) return false;
+  return longer === `${shorter}s` || longer === `${shorter}es`;
 }
 
 /** Ends the entire live voice call session. */
@@ -242,6 +251,38 @@ function isPauseOnlyInterjection(raw: string): boolean {
     command
   );
 }
+
+/**
+ * The user is calling off what is in progress: a pause word ("wait", "hold on", "stop"), or
+ * words that start with "stop", "cancel", "never mind" or "forget it". These are the only words
+ * a partial transcript may cancel a request with.
+ */
+function isStopRequest(raw: string): boolean {
+  if (isPauseOnlyInterjection(raw)) return true;
+  const tokens = tokenizeWithWordMap(raw).flatTokens;
+  const first = tokens[0] ?? "";
+  const second = tokens[1] ?? "";
+  return (
+    first === "stop" ||
+    first === "cancel" ||
+    first === "nevermind" ||
+    (first === "never" && second === "mind") ||
+    (first === "forget" && second === "it")
+  );
+}
+
+/**
+ * How many words a PARTIAL transcript recorded over the app's speech needs before it may silence
+ * that speech. Never fewer than 2, even with the system's echo cancellation on: one stray word
+ * (often a misheard bit of the app's own voice) must never cut the app off. Final transcripts
+ * use isConfidentFinalOverTts instead.
+ */
+function confidentUserMinTokens(echoCancelled: boolean): number {
+  return echoCancelled ? 2 : 3;
+}
+
+/** One-word answers to a question the app just asked aloud ("Should I click Send?"). */
+const SHORT_ANSWER_WORDS = new Set(["yes", "yeah", "yep", "yup", "ok", "okay", "sure", "no", "nope"]);
 
 /**
  * Seller's semi-global sequence alignment:
@@ -303,6 +344,10 @@ interface EchoAnalysisResult {
 /**
  * Separates speaker TTS bleed from genuine user speech using ordered sequence alignment
  * against only the text actually handed to TTS (`spokenReferenceRaw`).
+ *
+ * `ttsCurrentlyPlaying`: the app's speech may be in this audio, because it is playing now or
+ * because the audio was recorded while it played or just after (the capture-time flag). A
+ * single word that matches the reference is then always echo.
  */
 function analyzeTranscriptAgainstEcho(
   heardRaw: string,
@@ -336,6 +381,11 @@ function analyzeTranscriptAgainstEcho(
 
   const { flatTokens: refTokens } = tokenizeWithWordMap(spokenReferenceRaw.slice(-1100));
   if (refTokens.length === 0) {
+    // Nothing of what was playing is known (the other window's speech, say), so a single word
+    // heard over it cannot be told apart from it. Only a stop word gets through.
+    if (m === 1 && ttsCurrentlyPlaying && !STRICT_STOP_INTERJECTIONS.has(heardTokens[0])) {
+      return { isEcho: true, shouldBargeIn: false, cleanUserText: "" };
+    }
     return {
       isEcho: false,
       shouldBargeIn: isFinal || m >= 2 || STRICT_STOP_INTERJECTIONS.has(heardTokens[0]),
@@ -455,11 +505,34 @@ function isConfidentUserSpeech(text: string, spokenReferenceRaw: string, minToke
   const { flatTokens: refTokens } = tokenizeWithWordMap(spokenReferenceRaw.slice(-1100));
   if (refTokens.length === 0) return true;
   const profile = computeSequentialEchoProfile(flatTokens, refTokens, false);
-  // At least 60% of the words must differ from any span of the spoken reply.
-  if (profile[n] < Math.ceil(n * 0.6)) return false;
+  // At least 60% of the words must differ from any span of the spoken reply. Two words only
+  // need to differ in one: "scroll down" right after "Scrolled down." is the user repeating the
+  // command, and only words that repeat a stretch of the reply exactly count as its echo.
+  const mustDiffer = n === 2 ? 1 : Math.ceil(n * 0.6);
+  if (profile[n] < mustDiffer) return false;
   // And individual words should mostly be absent from the reply (echo often gets reordered).
   const inRef = flatTokens.filter((t) => refTokens.some((r) => tokensRoughlyMatch(t, r))).length;
   return inRef / n <= 0.5;
+}
+
+/**
+ * A final transcript whose audio overlapped the app's speech, or began within ECHO_TAIL_MS after
+ * it, counts as the user when it has 2 or more words the reply did not just say (see
+ * isConfidentUserSpeech). One exception: with echo cancellation on, a one-word yes/no answer
+ * ("Yes", "OK", "Nope") that the reply did not contain, so a quick answer to "Should I click
+ * Send?" is not lost. Any single word the reply did say stays echo.
+ */
+function isConfidentFinalOverTts(
+  text: string,
+  spokenReferenceRaw: string,
+  echoCancelled: boolean
+): boolean {
+  if (isConfidentUserSpeech(text, spokenReferenceRaw, 2)) return true;
+  if (!echoCancelled) return false;
+  const { flatTokens } = tokenizeWithWordMap(text);
+  if (flatTokens.length !== 1 || !SHORT_ANSWER_WORDS.has(flatTokens[0])) return false;
+  const { flatTokens: refTokens } = tokenizeWithWordMap(spokenReferenceRaw.slice(-1100));
+  return !refTokens.some((r) => tokensRoughlyMatch(flatTokens[0], r));
 }
 
 /**
@@ -527,8 +600,16 @@ export function useLocalVoice({
   const browserRecRef = useRef<BrowserSpeechRecognition | null>(null);
   const browserSilenceTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const browserAccumTextRef = useRef("");
+  // Browser recognizer only (never set or read with the native microphone): the utterance being
+  // heard overlapped the app's speech, and when its first words came in.
   const browserTouchedTtsRef = useRef(false);
+  const browserUtteranceStartedAtRef = useRef(0);
   const listenerStartInFlightRef = useRef(false);
+  // Native speech: the last state reported for this window, when, and a check that a chunk
+  // handed over actually started (one the native side drops reports nothing).
+  const nativeTtsSpeakingRef = useRef(false);
+  const lastTtsEventAtRef = useRef(0);
+  const speechWatchdogRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   const spokenTurnHistoryRef = useRef("");
   // What the previous turn said aloud, kept as an echo reference until `prevSpokenUntilRef`.
@@ -572,7 +653,7 @@ export function useLocalVoice({
   onFinalRef.current = onFinalTranscript;
   onInterruptRef.current = onInterruptStream;
 
-  const isWithinTtsEchoWindow = useCallback((msAfterEnd = 1600) => {
+  const isWithinTtsEchoWindow = useCallback((msAfterEnd = ECHO_TAIL_MS) => {
     if (isSpeakingRef.current) return true;
     const elapsed = Date.now() - lastTtsEndedAtRef.current;
     return lastTtsEndedAtRef.current > 0 && elapsed < msAfterEnd;
@@ -602,8 +683,9 @@ export function useLocalVoice({
   }, []);
 
   /**
-   * The text the microphone may hear coming back from the speakers: what this turn has said so
-   * far, plus, for a few seconds after a turn change, what the previous turn said.
+   * The text the microphone may hear coming back from the speakers: what this turn has handed
+   * to text-to-speech so far, plus what the previous turn said if its audio ended within
+   * ECHO_TAIL_MS of the audio being judged. "" when there is neither.
    */
   const echoReference = useCallback((): string => {
     const current = spokenTurnHistoryRef.current;
@@ -617,9 +699,24 @@ export function useLocalVoice({
     const spoken = spokenTurnHistoryRef.current.trim();
     if (spoken) {
       prevSpokenTextRef.current = spoken;
-      prevSpokenUntilRef.current = Date.now() + PREVIOUS_TURN_ECHO_MS;
+      // Its audio ends now if it is still playing (the new turn stops it), else it already did.
+      // Audio recorded up to ECHO_TAIL_MS after that may hold its echo, and its transcript can
+      // arrive up to FINAL_TRANSCRIPT_LAG_MS after the audio began.
+      const endedAt = isSpeakingRef.current ? Date.now() : lastTtsEndedAtRef.current;
+      prevSpokenUntilRef.current = endedAt + ECHO_TAIL_MS + FINAL_TRANSCRIPT_LAG_MS;
     }
     spokenTurnHistoryRef.current = "";
+  }, []);
+
+  /**
+   * Browser recognizer: the utterance being heard overlapped the app's speech, or its first
+   * words came in within ECHO_TAIL_MS after that speech ended.
+   */
+  const browserRecordedDuringTts = useCallback((): boolean => {
+    if (browserTouchedTtsRef.current) return true;
+    const startedAt = browserUtteranceStartedAtRef.current;
+    const endedAt = lastTtsEndedAtRef.current;
+    return startedAt > 0 && endedAt > 0 && startedAt - endedAt < ECHO_TAIL_MS;
   }, []);
 
   /** Remembers that a reply must never be read aloud again. */
@@ -681,16 +778,27 @@ export function useLocalVoice({
     }, holdMs);
   }, []);
 
-  const performMidSpeechBargeIn = useCallback(() => {
-    dropBoundReply();
-    activeTurnSuppressedRef.current = true;
-    bargeInUnlockedRef.current = true;
-    void stopSpeaking(true);
-    if (isStreamingRef.current) {
-      onInterruptRef.current?.();
-    }
-    flashInterruptedBadge(2600);
-  }, [dropBoundReply, flashInterruptedBadge, stopSpeaking]);
+  /**
+   * The user talks over the app: its speech stops and the reply is never read on. The page is
+   * asked to interrupt its request only with `interrupt` (null: speech only), and only while a
+   * reply streams, or for a stop while a request is still being prepared.
+   */
+  const performMidSpeechBargeIn = useCallback(
+    (interrupt: VoiceInterruptInfo | null) => {
+      dropBoundReply();
+      activeTurnSuppressedRef.current = true;
+      bargeInUnlockedRef.current = true;
+      void stopSpeaking(true);
+      if (
+        interrupt &&
+        (isStreamingRef.current || (interrupt.kind === "stop" && isTurnPendingRef.current))
+      ) {
+        onInterruptRef.current?.(interrupt);
+      }
+      flashInterruptedBadge(2600);
+    },
+    [dropBoundReply, flashInterruptedBadge, stopSpeaking]
+  );
 
   const enqueueSpeechChunk = useCallback(
     async (rawChunk: string, interrupt: boolean) => {
@@ -700,7 +808,6 @@ export function useLocalVoice({
       const chunkEpoch = ttsEpochRef.current;
 
       bargeInUnlockedRef.current = false;
-      browserTouchedTtsRef.current = true;
       spokenTurnHistoryRef.current = `${spokenTurnHistoryRef.current} ${cleaned}`
         .trim()
         .slice(-1100);
@@ -714,6 +821,7 @@ export function useLocalVoice({
       }
 
       try {
+        const handedAt = Date.now();
         const handledNatively = await invoke<boolean>("speak_text", {
           windowLabel,
           text: cleaned,
@@ -726,9 +834,28 @@ export function useLocalVoice({
           if (!activeTurnSuppressedRef.current && chunkEpoch === ttsEpochRef.current) {
             setIsSpeaking(true);
             isSpeakingRef.current = true;
+            // The native side reports when speech starts and ends. A chunk it drops (an older
+            // epoch after the other window's stop) reports nothing, and this window would think
+            // it is speaking for good. Nothing reported since the hand-over and nothing playing
+            // by now: the chunk never played.
+            if (speechWatchdogRef.current) clearTimeout(speechWatchdogRef.current);
+            speechWatchdogRef.current = setTimeout(() => {
+              speechWatchdogRef.current = null;
+              if (
+                isSpeakingRef.current &&
+                !nativeTtsSpeakingRef.current &&
+                lastTtsEventAtRef.current < handedAt
+              ) {
+                setIsSpeaking(false);
+                isSpeakingRef.current = false;
+              }
+            }, SPEECH_START_WATCHDOG_MS);
           }
           return;
         }
+        // Native speech exists but there was nothing it could say (only symbols, say). The
+        // WebView voice must not read it out instead.
+        if (statusRef.current?.nativeTtsSupported === true) return;
       } catch {
         // Fall through to WebView speechSynthesis
       }
@@ -738,12 +865,14 @@ export function useLocalVoice({
         if (interrupt) {
           window.speechSynthesis.cancel();
         }
+        // Only the browser recognizer reads this; the native microphone flags its own audio.
+        if (browserRecRef.current) browserTouchedTtsRef.current = true;
         const utter = new SpeechSynthesisUtterance(cleaned);
         utter.lang = mapLanguageToBcp47(languageRef.current);
         utter.rate = 1.03;
         utter.volume = 0.85;
         utter.onstart = () => {
-          browserTouchedTtsRef.current = true;
+          if (browserRecRef.current) browserTouchedTtsRef.current = true;
           setIsSpeaking(true);
           isSpeakingRef.current = true;
         };
@@ -1004,8 +1133,16 @@ export function useLocalVoice({
     []
   );
 
+  /**
+   * Handles a final transcript. `recordedDuringTts`: its audio overlapped the app's speech or
+   * began within ECHO_TAIL_MS after it, as recorded (the native flag, or the browser
+   * recognizer's own tracking), and the user was not already known to be talking over it.
+   */
   const dispatchUserUtterance = useCallback(
-    (rawTranscript: string, recordedDuringTts = false) => {
+    (rawTranscript: string, recordedDuringTts: boolean) => {
+      // The browser recognizer's flags described this utterance; the next one starts clean.
+      browserTouchedTtsRef.current = false;
+      browserUtteranceStartedAtRef.current = 0;
       const transcript = rawTranscript.trim();
       if (!transcript) return;
 
@@ -1018,17 +1155,13 @@ export function useLocalVoice({
       // Taken before this utterance starts a new turn, which retires the current spoken text.
       const spokenReference = echoReference();
 
-      const overlappedTts =
-        userInterrupted ||
-        recordedDuringTts ||
-        browserTouchedTtsRef.current ||
-        isWithinTtsEchoWindow(1650);
-
-      if (overlappedTts) {
+      // Only audio recorded over the app's speech (or just after it) can be its echo. Decided
+      // by when the audio was recorded, never by when its transcript arrived.
+      if (userInterrupted || recordedDuringTts) {
         const analysis = analyzeTranscriptAgainstEcho(
           transcript,
           spokenReference,
-          isSpeakingRef.current,
+          isSpeakingRef.current || recordedDuringTts,
           true
         );
         if (analysis.isEcho || !analysis.cleanUserText) {
@@ -1048,7 +1181,6 @@ export function useLocalVoice({
               : "";
           if (!recovered) {
             bargeInUnlockedRef.current = false;
-            browserTouchedTtsRef.current = false;
             return;
           }
           finalUserText = recovered;
@@ -1060,21 +1192,16 @@ export function useLocalVoice({
       // Whisper hands over everything it recorded, including audio from while the assistant
       // was speaking. Unless the user was already known to be interrupting, such audio only
       // counts when it is clearly not the assistant's own words coming back: a stop/end
-      // command, or words the assistant did not say (one is enough with echo cancellation on,
-      // three without it).
+      // command, or two or more words the assistant did not say. A single word only counts as
+      // a yes/no answer through the echo-cancelling mic (see isConfidentFinalOverTts).
       if (
         recordedDuringTts &&
         !userInterrupted &&
         !isEndVoiceCallCommand(finalUserText) &&
         !isPauseOnlyInterjection(finalUserText) &&
-        !isConfidentUserSpeech(
-          finalUserText,
-          spokenReference,
-          echoCancelledRef.current ? 1 : 3
-        )
+        !isConfidentFinalOverTts(finalUserText, spokenReference, echoCancelledRef.current)
       ) {
         bargeInUnlockedRef.current = false;
-        browserTouchedTtsRef.current = false;
         return;
       }
 
@@ -1089,7 +1216,7 @@ export function useLocalVoice({
         setLiveTranscript("");
         setMicLevel(0);
         if (isStreamingRef.current || isTurnPendingRef.current) {
-          onInterruptRef.current?.();
+          onInterruptRef.current?.({ kind: "end-call" });
         }
         browserRecRef.current?.abort();
         browserRecRef.current = null;
@@ -1099,7 +1226,6 @@ export function useLocalVoice({
       }
 
       bargeInUnlockedRef.current = false;
-      browserTouchedTtsRef.current = false;
 
       // If the user only said "wait", "hold on", "pause", or "stop", keep the assistant paused
       // and wait quietly in Listening mode for their next prompt instead of sending "hold on" to the LLM.
@@ -1111,20 +1237,33 @@ export function useLocalVoice({
           void stopSpeaking(false);
         }
         if (isStreamingRef.current || isTurnPendingRef.current) {
-          onInterruptRef.current?.();
+          onInterruptRef.current?.({ kind: "pause" });
         }
         setLiveTranscript("");
         flashInterruptedBadge(3500);
         return;
       }
 
-      if (isSpeakingRef.current || isStreamingRef.current) {
-        performMidSpeechBargeIn();
+      const delivered = joinSpokenFileNames(finalUserText);
+      // The app's speech stops either way. Whether the request being answered stops too is the
+      // page's call: "utterance" for ordinary words, "stop" for words that call it off.
+      const callsOff = isStopRequest(finalUserText);
+      if (
+        isSpeakingRef.current ||
+        isStreamingRef.current ||
+        (callsOff && isTurnPendingRef.current)
+      ) {
+        performMidSpeechBargeIn(
+          callsOff ? { kind: "stop", text: delivered } : { kind: "utterance", text: delivered }
+        );
       }
 
       // A new turn with nothing bound: the caller binds its own reply with prepareTurnForSpeech.
       beginSpeechTurn(null);
-      void onFinalRef.current(joinSpokenFileNames(finalUserText));
+      void onFinalRef.current(delivered, {
+        recordedDuringTts: recordedDuringTts && !userInterrupted,
+        spokenReference,
+      });
     },
     [
       beginSpeechTurn,
@@ -1132,7 +1271,6 @@ export function useLocalVoice({
       dropBoundReply,
       echoReference,
       flashInterruptedBadge,
-      isWithinTtsEchoWindow,
       performMidSpeechBargeIn,
       stopSpeaking,
     ]
@@ -1154,7 +1292,8 @@ export function useLocalVoice({
           }
           await stopSpeaking(false);
           if (isStreamingRef.current) {
-            onInterruptRef.current?.();
+            // The user switched voice on: that calls off the reply in progress, as a stop does.
+            onInterruptRef.current?.({ kind: "stop" });
           }
         }
 
@@ -1205,6 +1344,9 @@ export function useLocalVoice({
 
           setLiveTranscript("");
           setMicLevel(0);
+          // The native microphone flags its own audio; the browser recognizer's flags are unused.
+          browserTouchedTtsRef.current = false;
+          browserUtteranceStartedAtRef.current = 0;
           const echoCancelled = await invoke<boolean>("start_voice_listening", {
             windowLabel,
             language: languageRef.current,
@@ -1232,6 +1374,7 @@ export function useLocalVoice({
         rec.interimResults = true;
         browserAccumTextRef.current = "";
         browserTouchedTtsRef.current = isSpeakingRef.current;
+        browserUtteranceStartedAtRef.current = 0;
         setLiveTranscript("");
 
         const commitBrowserUtterance = () => {
@@ -1243,7 +1386,7 @@ export function useLocalVoice({
           browserAccumTextRef.current = "";
           setLiveTranscript("");
           if (finalTxt) {
-            dispatchUserUtterance(finalTxt);
+            dispatchUserUtterance(finalTxt, browserRecordedDuringTts());
           } else {
             clearPendingUtterance();
           }
@@ -1260,17 +1403,25 @@ export function useLocalVoice({
           if (isSpeakingRef.current) {
             browserTouchedTtsRef.current = true;
           }
+          if (!browserAccumTextRef.current) {
+            // First words of a new utterance: about when its audio began.
+            browserUtteranceStartedAtRef.current = Date.now();
+          }
+          const recordedDuringTts = browserRecordedDuringTts();
 
+          // Partial results only ever silence the app's own speech. Only a stop word may also
+          // call off the request in progress; anything else waits for the final words.
           let displayClean = clean;
           if (
             isSpeakingRef.current ||
-            browserTouchedTtsRef.current ||
-            isWithinTtsEchoWindow(1600)
+            recordedDuringTts ||
+            isWithinTtsEchoWindow(ECHO_TAIL_MS)
           ) {
+            const spokenReference = echoReference();
             const analysis = analyzeTranscriptAgainstEcho(
               clean,
-              echoReference(),
-              isSpeakingRef.current,
+              spokenReference,
+              isSpeakingRef.current || recordedDuringTts,
               false
             );
             if (analysis.isEcho) {
@@ -1279,7 +1430,13 @@ export function useLocalVoice({
             displayClean = analysis.cleanUserText;
             if (analysis.shouldBargeIn) {
               if (isSpeakingRef.current || isStreamingRef.current) {
-                performMidSpeechBargeIn();
+                if (isStopRequest(displayClean)) {
+                  performMidSpeechBargeIn({ kind: "stop" });
+                } else if (isConfidentUserSpeech(displayClean, spokenReference, 2)) {
+                  // Two words are enough here: this recognizer drops what it heard while the
+                  // app spoke unless the user is known to be talking over it.
+                  performMidSpeechBargeIn(null);
+                }
               } else {
                 bargeInUnlockedRef.current = true;
               }
@@ -1288,9 +1445,11 @@ export function useLocalVoice({
               noteCleanPartial(clean, displayClean);
             }
           } else if (isStreamingRef.current) {
-            const toks = expandRawWordToTokens(clean);
-            if (toks.length >= 2 || STRICT_STOP_INTERJECTIONS.has(toks[0] ?? "")) {
-              performMidSpeechBargeIn();
+            if (isStopRequest(clean)) {
+              performMidSpeechBargeIn({ kind: "stop" });
+              noteCleanPartial(clean, clean);
+            } else if (tokenizeWithWordMap(clean).flatTokens.length >= 2) {
+              performMidSpeechBargeIn(null);
               noteCleanPartial(clean, clean);
             }
           }
@@ -1347,6 +1506,7 @@ export function useLocalVoice({
       }
     },
     [
+      browserRecordedDuringTts,
       checkPermissions,
       clearPendingUtterance,
       dispatchUserUtterance,
@@ -1421,14 +1581,14 @@ export function useLocalVoice({
       browserAccumTextRef.current = "";
       setLiveTranscript("");
       if (txt) {
-        dispatchUserUtterance(txt);
+        dispatchUserUtterance(txt, browserRecordedDuringTts());
       } else {
         clearPendingUtterance();
       }
       return;
     }
     await invoke("stop_voice_listening").catch(() => {});
-  }, [clearPendingUtterance, dispatchUserUtterance]);
+  }, [browserRecordedDuringTts, clearPendingUtterance, dispatchUserUtterance]);
 
   const toggleMute = useCallback(async () => {
     if (!isCallActiveRef.current) return;
@@ -1547,8 +1707,9 @@ export function useLocalVoice({
         if (disposed || e.payload.windowLabel !== windowLabel) return;
         const { isFinal } = e.payload;
         let text = e.payload.text;
-        // Whisper only: this audio was recorded while the assistant was speaking and the user
-        // had not yet been recognised as interrupting, so it may be the assistant's own voice.
+        // Whisper only: this audio was recorded while the assistant was speaking (or began within
+        // ECHO_TAIL_MS after it; the native flag covers that tail) and the user had not yet been
+        // recognised as interrupting, so it may be the assistant's own voice.
         let recordedDuringTts = false;
 
         if (e.payload.engine === "whisper") {
@@ -1566,31 +1727,41 @@ export function useLocalVoice({
           }
         }
 
+        // Partial transcripts only ever silence the app's own speech. Only a stop word ("stop",
+        // "cancel", "wait") may also call off the request in progress; anything else waits for
+        // the final words, so the page can decide (a screen action is not cut off by "okay").
         if (!isFinal) {
-          if (isWithinTtsEchoWindow(1600) || bargeInUnlockedRef.current || recordedDuringTts) {
+          if (
+            isWithinTtsEchoWindow(ECHO_TAIL_MS) ||
+            bargeInUnlockedRef.current ||
+            recordedDuringTts
+          ) {
             const spokenReference = echoReference();
             const analysis = analyzeTranscriptAgainstEcho(
               text,
               spokenReference,
-              isSpeakingRef.current,
+              isSpeakingRef.current || recordedDuringTts,
               false
             );
             if (analysis.isEcho) {
               return;
             }
             if (analysis.shouldBargeIn) {
+              // Needs at least two words the assistant did not just say (three without echo
+              // cancellation); weaker evidence is left to the final transcript.
+              const confident = isConfidentUserSpeech(
+                analysis.cleanUserText,
+                spokenReference,
+                confidentUserMinTokens(echoCancelledRef.current)
+              );
               if (isSpeakingRef.current || isStreamingRef.current) {
-                performMidSpeechBargeIn();
-              } else if (
-                isConfidentUserSpeech(
-                  analysis.cleanUserText,
-                  spokenReference,
-                  echoCancelledRef.current ? 1 : 3
-                )
-              ) {
+                if (isStopRequest(analysis.cleanUserText)) {
+                  performMidSpeechBargeIn({ kind: "stop" });
+                } else if (confident) {
+                  performMidSpeechBargeIn(null);
+                }
+              } else if (confident) {
                 // TTS just ended and the user is clearly already talking: keep this utterance.
-                // With echo cancellation on, one word the assistant did not say is enough. Without
-                // it we need three, and weaker evidence is discarded natively as speaker bleed.
                 unlockUserUtterance();
               }
             }
@@ -1601,11 +1772,14 @@ export function useLocalVoice({
             return;
           }
 
-          // Stream is generating before TTS starts: interrupt on 2+ words or an explicit stop word
+          // Nothing of the app's voice is in this audio. A reply still being written is called
+          // off only by a stop word; two or more other words just keep it from being read out.
           if (isStreamingRef.current) {
-            const { flatTokens } = tokenizeWithWordMap(text);
-            if (flatTokens.length >= 2 || STRICT_STOP_INTERJECTIONS.has(flatTokens[0] ?? "")) {
-              performMidSpeechBargeIn();
+            if (isStopRequest(text)) {
+              performMidSpeechBargeIn({ kind: "stop" });
+              noteCleanPartial(text, text);
+            } else if (tokenizeWithWordMap(text).flatTokens.length >= 2) {
+              performMidSpeechBargeIn(null);
               noteCleanPartial(text, text);
             }
           }
@@ -1642,6 +1816,8 @@ export function useLocalVoice({
 
       const unTts = await listen<VoiceTtsStatePayload>("voice-tts-state", (e) => {
         if (disposed || e.payload.windowLabel !== windowLabel) return;
+        nativeTtsSpeakingRef.current = e.payload.speaking;
+        lastTtsEventAtRef.current = Date.now();
         if (!e.payload.speaking && isSpeakingRef.current) {
           lastTtsEndedAtRef.current = Date.now();
         }
@@ -1673,6 +1849,10 @@ export function useLocalVoice({
       }
       if (browserSilenceTimerRef.current) {
         clearTimeout(browserSilenceTimerRef.current);
+      }
+      if (speechWatchdogRef.current) {
+        clearTimeout(speechWatchdogRef.current);
+        speechWatchdogRef.current = null;
       }
       unsubs.forEach((fn) => fn());
     };

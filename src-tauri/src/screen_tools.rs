@@ -410,6 +410,9 @@ pub struct ScreenSession {
     /// What the user has just said yes to, when their message answers a question the assistant
     /// asked in its previous reply ("Should I press Enter to send it?").
     approved: Option<String>,
+    /// When the question behind `approved` was asked, and the approval slot's change count
+    /// right after this session took it. A stopped session puts an unused yes back (see `Drop`).
+    approval_taken: Option<(Instant, u64)>,
 }
 
 impl ScreenSession {
@@ -427,7 +430,12 @@ impl ScreenSession {
         // Taken in every case: whatever the user says next either answers the open question
         // or moves on from it. To "should I open it?" the natural answer "yes, open it" is a
         // yes too.
-        let approved = take_pending_approval().filter(|token| answers_yes(token, &user_words));
+        let (approved, approval_taken) = match take_pending_question() {
+            Some((token, asked_at, changes)) if answers_yes(&token, &user_words) => {
+                (Some(token), Some((asked_at, changes)))
+            }
+            _ => (None, None),
+        };
         // A short pick right after a request to be shown something ("where is Export?" ...
         // "the second one") asks to be shown too.
         let after_show_request = last_show_request()
@@ -459,6 +467,7 @@ impl ScreenSession {
             actions: 0,
             looks: 0,
             approved,
+            approval_taken,
         }
     }
 
@@ -547,6 +556,64 @@ impl ScreenSession {
         }
     }
 }
+
+impl Drop for ScreenSession {
+    /// A request that was stopped before it used the user's yes, and before it did anything,
+    /// puts it back, with the time the question was asked, so the request that replaced it (the
+    /// rest of a "yes" that came in a moment later) can still use it. A request that clicked,
+    /// typed, pressed or scrolled never gives it back: the yes covered one step, not two. Only
+    /// while nothing has asked, taken or forgotten a question since this session took it:
+    /// hiding the bar, a newer turn that moved on or a newer question must not be undone. Never
+    /// panics: a poisoned slot is left alone.
+    fn drop(&mut self) {
+        let Some(token) = self.approved.take() else {
+            return;
+        };
+        if self.actions > 0 {
+            return;
+        }
+        let Some((asked_at, changes)) = self.approval_taken.take() else {
+            return;
+        };
+        if !self.stopped() {
+            return;
+        }
+        let Ok(mut slot) = pending_approval().lock() else {
+            return;
+        };
+        if slot.is_none() && APPROVAL_SLOT_CHANGES.load(Ordering::SeqCst) == changes {
+            *slot = Some((token, asked_at));
+            APPROVAL_SLOT_CHANGES.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+}
+
+/// True when the user's newest words ask for something to be done on the screen (an action
+/// word that is not negated, or a leading "show more"), the request is not show-only and it is
+/// not a question ("is the box checked?", "did it go through?"). Also true when the user's words
+/// approved the action the assistant asked about ("Should I press Send?" ... "yes"): a plain yes
+/// has no action word, but the user is waiting for that action. Only then must the first round
+/// of a screen request call a tool.
+pub fn wants_action(session: &ScreenSession) -> bool {
+    if session.show_only {
+        return false;
+    }
+    if session.approved.is_some() {
+        return true;
+    }
+    let opener = after_opening_fillers(&session.user_words)
+        .first()
+        .map(String::as_str);
+    !matches!(opener, Some(w) if QUESTION_OPENERS.contains(&w))
+        && asks_to_act(&session.user_words)
+}
+
+/// Words a question opens with, after the fillers ("can you", "please"): such a request is
+/// answered in words unless the model chooses a tool itself.
+const QUESTION_OPENERS: &[&str] = &[
+    "is", "are", "was", "were", "did", "does", "do", "what", "whats", "which", "why", "when",
+    "who", "has", "have", "isn", "didn", "doesn",
+];
 
 /// The entries of a reading that are shown to the model: all of them or, when there are too
 /// many, the most relevant ones (controls before text) in reading order. Also says how many
@@ -1007,7 +1074,7 @@ fn target_rect(element: &UiElement, label: &str) -> LogicalRect {
 const NOT_A_NAME: &[&str] = &[
     "me", "is", "are", "it", "i", "do", "can", "you", "to", "my", "this", "that", "on", "in",
     "of", "for", "please", "s", "what", "how", "one", "there", "t", "don", "dont", "not", "and",
-    "or", "then", "your", "should", "option",
+    "or", "then", "your", "should", "option", "other", "others", "another",
 ];
 
 /// A word of the user's request that can name something on screen: not an article, a role
@@ -1378,10 +1445,27 @@ fn label_missing_outcome() -> ToolOutcome {
 
 // ---------------- SHOW, CLICK OR OPEN ----------------
 
-/// Words that ask to be shown something rather than to have it done. "the other one" after an
-/// outline asks for the other one to be outlined; to have it pressed the user says so.
+/// Words that ask to be shown something rather than to have it done ("where is Export?", "do
+/// you know where Send is", "I can't find Export"), anywhere in a request that does not open
+/// with an action word (`ACT_OPENERS`). "the other one" after an outline is a pick
+/// (`only_picks_an_entry`), not a show request of its own.
 const SHOW_WORDS: &[&str] = &[
-    "show", "where", "highlight", "point", "find", "locate", "which", "other", "another",
+    "show", "where", "highlight", "point", "find", "locate", "which",
+];
+/// Words that open a request for an action. A show word later in such a request only
+/// describes something: "switch to the tab where the report is", "close the window that shows
+/// the error".
+const ACT_OPENERS: &[&str] = &[
+    "switch", "close", "search", "submit", "send", "go", "open", "click", "press", "tap",
+    "select", "choose", "type", "write", "enter", "scroll", "play", "check", "move", "quit",
+    "back",
+];
+/// Words a request may open with before what it asks: "please", "hey, can you", "ok so",
+/// "and", "tell me", "no, wait".
+const OPENING_FILLERS: &[&str] = &[
+    "please", "pls", "hey", "hi", "hello", "ok", "okay", "alright", "so", "and", "now", "then",
+    "just", "also", "well", "um", "uh", "oh", "can", "could", "would", "will", "you", "tell",
+    "me", "yes", "yeah", "no", "nope", "wait", "actually", "sorry",
 ];
 /// Words that ask for an action; with any of them the request is more than "show me". Words
 /// for consequential actions ("send", "delete", "close") are left out on purpose: in a show
@@ -1399,8 +1483,26 @@ const NAME_AFTER: &[&str] = &[
     "switch",
 ];
 
+/// Words that tell the assistant to stop doing something: "stop scrolling", "cancel clicking".
+/// "quit" is left out: it is an action of its own ("quit Safari and close the tab").
+const STOP_WORDS: &[&str] = &["stop", "stopping", "cancel", "halt", "cease"];
+
+/// True when the word at `j` is a stop word that does not name a control: "stop scrolling",
+/// but not "click cancel" or "press the stop button".
+fn says_stop(user_words: &[String], j: usize) -> bool {
+    if !STOP_WORDS.contains(&user_words[j].as_str()) {
+        return false;
+    }
+    !matches!(
+        j.checked_sub(1).map(|k| user_words[k].as_str()),
+        Some(before) if NAME_BEFORE.contains(&before)
+            || ACTION_WORDS.iter().any(|base| is_form_of(before, base))
+    )
+}
+
 /// True when the word at `i` is negated by one of the few words before it: "don't send it",
-/// "never submit", "without saving", "no delete". ("don't" is read as "don" and "t".)
+/// "never submit", "without saving", "no delete", "stop scrolling", "cancel clicking".
+/// ("don't" is read as "don" and "t".)
 fn negated(user_words: &[String], i: usize) -> bool {
     let start = i.saturating_sub(3);
     user_words[start..i].iter().any(|w| {
@@ -1408,13 +1510,18 @@ fn negated(user_words: &[String], i: usize) -> bool {
             w.as_str(),
             "not" | "never" | "dont" | "without" | "cannot" | "t"
         )
-    }) || (i > 0 && user_words[i - 1] == "no")
+    }) || (start..i).any(|j| says_stop(user_words, j))
+        || (i > 0 && user_words[i - 1] == "no")
 }
 
 /// True when the user asks for something to be done on the screen: an action word that is
 /// not negated, not part of a control's name ("the open menu", "where is close button") and
-/// not the user's own step ("how do I open it", "which one should I click", "where to go").
+/// not the user's own step ("how do I open it", "which one should I click", "where to go"),
+/// or a request that opens with "show more" (scroll or press for more).
 fn asks_to_act(user_words: &[String]) -> bool {
+    if asks_for_more(user_words) {
+        return true;
+    }
     user_words.iter().enumerate().any(|(i, word)| {
         if !ACTION_WORDS.iter().any(|base| is_form_of(word, base)) || negated(user_words, i) {
             return false;
@@ -1458,12 +1565,53 @@ fn is_form_of(word: &str, base: &str) -> bool {
         == Some("ing")
 }
 
-/// True when the user only asks to be shown something: "where is Export?", "highlight the share
-/// button", "how do I print?". Such a request never clicks or opens anything.
-fn only_asks_to_be_shown(user_words: &[String]) -> bool {
-    let asks_to_see = user_words
+fn is_show_word(word: &str) -> bool {
+    SHOW_WORDS.iter().any(|base| is_form_of(word, base))
+}
+
+/// The words of a request after the fillers it opens with ("hey, can you show me" -> "show
+/// me").
+fn after_opening_fillers(user_words: &[String]) -> &[String] {
+    let fillers = user_words
         .iter()
-        .any(|word| SHOW_WORDS.iter().any(|base| is_form_of(word, base)))
+        .take_while(|word| OPENING_FILLERS.contains(&word.as_str()))
+        .count();
+    &user_words[fillers..]
+}
+
+/// True when the request opens with "show more" or "show me more" ("show more results"): that
+/// asks to scroll or press for more, not to have something pointed at. "show me more about this
+/// error" asks to be told more, not for an action.
+fn asks_for_more(user_words: &[String]) -> bool {
+    let Some((first, rest)) = after_opening_fillers(user_words).split_first() else {
+        return false;
+    };
+    let rest = match rest.first().map(String::as_str) {
+        Some("me" | "us") => &rest[1..],
+        _ => rest,
+    };
+    is_form_of(first, "show")
+        && rest.first().map(String::as_str) == Some("more")
+        && !matches!(
+            rest.get(1).map(String::as_str),
+            Some("about" | "info" | "information" | "detail" | "details")
+        )
+}
+
+/// True when the user only asks to be shown something: "where is Export?", "highlight the share
+/// button", "how do I print?". Such a request never clicks or opens anything. A show word counts
+/// anywhere, unless the request opens with an action word ("close the window that shows the
+/// error"); then only right after "just" or "only" ("click nothing, just show me where it is").
+/// Anything else that is unclear stays show-only: an outline is the safe side.
+fn only_asks_to_be_shown(user_words: &[String]) -> bool {
+    let opens_with_act = matches!(
+        after_opening_fillers(user_words).first(),
+        Some(word) if ACT_OPENERS.iter().any(|base| is_form_of(word, base))
+    );
+    let asks_to_see = (!opens_with_act && user_words.iter().any(|word| is_show_word(word)))
+        || user_words
+            .windows(2)
+            .any(|run| matches!(run[0].as_str(), "just" | "only") && is_show_word(&run[1]))
         || user_words.windows(3).any(|run| {
             run[0] == "how" && matches!(run[1].as_str(), "do" | "can" | "should") && run[2] == "i"
         })
@@ -1513,6 +1661,15 @@ fn only_picks_an_entry(user_words: &[String], ui: Option<&UiInspectionResult>) -
 fn last_show_request() -> &'static StdMutex<Option<Instant>> {
     static SLOT: OnceLock<StdMutex<Option<Instant>>> = OnceLock::new();
     SLOT.get_or_init(|| StdMutex::new(None))
+}
+
+/// Forgets that the last screen request only asked to be shown something. For every quick-bar
+/// turn that gets no screen session: the user moved on, so a short reply later is not taken as
+/// a pick from that request.
+pub fn forget_show_request() {
+    if let Ok(mut slot) = last_show_request().lock() {
+        *slot = None;
+    }
 }
 
 /// In a request that only asks to be shown something, nothing is typed and no key is pressed:
@@ -1877,8 +2034,14 @@ async fn run_pointing(
     let open_approved = (mode == PointMode::Open || risky_name)
         && session.approved.as_deref() == Some(open_token.as_str());
     let keys = consequential_keys(&element.label);
+    // The user asked for this step in their own words ("yes, send it"): a yes they gave to it
+    // is used up too, so a stopped request cannot give it back for a second press.
+    let named = !keys.is_empty() && user_named(&keys, &session.user_words);
+    if named {
+        session.take_approval(&click_token);
+    }
     if !keys.is_empty()
-        && !user_named(&keys, &session.user_words)
+        && !named
         && !open_approved
         && !session.take_approval(&click_token)
     {
@@ -2293,27 +2456,48 @@ fn pending_approval() -> &'static StdMutex<Option<(String, Instant)>> {
     SLOT.get_or_init(|| StdMutex::new(None))
 }
 
+/// Counts every time the open question is asked, taken or forgotten. Changed only while the
+/// slot is locked. A stopped session gives back its unused yes only if this has not moved since
+/// it took the question.
+static APPROVAL_SLOT_CHANGES: AtomicU64 = AtomicU64::new(0);
+
 /// Remembers that the assistant is about to ask the user whether it may do `token`.
 fn request_approval(token: &str) {
     if let Ok(mut slot) = pending_approval().lock() {
         *slot = Some((token.to_string(), Instant::now()));
+        APPROVAL_SLOT_CHANGES.fetch_add(1, Ordering::SeqCst);
     }
 }
 
 /// Forgets any question the assistant left open. For every quick-bar turn that does not reach
 /// the screen tools (the app answered it itself, or "See screen" is off): whatever the user said
-/// instead moved on from the question, so a later "yes" must not answer it.
+/// instead moved on from the question, so a later "yes" must not answer it. A short pick later
+/// is no longer a pick from an earlier "where is …?" either.
 pub fn forget_pending_approval() {
     if let Ok(mut slot) = pending_approval().lock() {
         *slot = None;
+        APPROVAL_SLOT_CHANGES.fetch_add(1, Ordering::SeqCst);
     }
+    forget_show_request();
 }
 
-/// The question that was open when a request arrives, if it was asked recently enough.
-fn take_pending_approval() -> Option<String> {
-    let taken = pending_approval().lock().ok().and_then(|mut slot| slot.take());
+/// The question that was open when a request arrives, if it was asked recently enough, with
+/// the time it was asked and the slot's change count right after taking it. Every look counts
+/// as a change, even at an empty slot: the request that looked has decided.
+fn take_pending_question() -> Option<(String, Instant, u64)> {
+    let mut slot = pending_approval().lock().ok()?;
+    let taken = slot.take();
+    let changes = APPROVAL_SLOT_CHANGES.fetch_add(1, Ordering::SeqCst) + 1;
+    drop(slot);
     let (token, asked_at) = taken?;
-    (asked_at.elapsed() <= Duration::from_secs(APPROVAL_WINDOW_SECS)).then_some(token)
+    (asked_at.elapsed() <= Duration::from_secs(APPROVAL_WINDOW_SECS))
+        .then_some((token, asked_at, changes))
+}
+
+/// The question that was open, if it was asked recently enough.
+#[cfg(test)]
+fn take_pending_approval() -> Option<String> {
+    take_pending_question().map(|(token, _, _)| token)
 }
 
 /// True when the user's message says yes to the question behind `token` ("open:install foo",
@@ -2688,10 +2872,12 @@ fn key_gate(session: &mut ScreenSession, chord: &KeyChord, into_field: bool) -> 
             asked_for = true;
         }
     }
+    let token = format!("key:{}", chord.canonical);
     if asked_for {
+        // A yes the user gave to this key is used up too ("yes, press enter").
+        session.take_approval(&token);
         return KeyGate::Allowed;
     }
-    let token = format!("key:{}", chord.canonical);
     if session.take_approval(&token) {
         return KeyGate::Allowed;
     }
@@ -4159,8 +4345,19 @@ mod tests {
             "which one should I click",
             "how can I open this file",
             "how to go back",
-            "the other one",
             "don't click it, just show me where it is",
+            // A show word counts after the fillers a request opens with.
+            "please show me the settings",
+            "hey, can you find the export button",
+            "could you point to the share button",
+            "ok so where is the delete button",
+            "can you tell me which button sends it",
+            // "send" is not asked for here: the draft is only to be found.
+            "find the draft and send it",
+            // A show word counts anywhere unless the request opens with an action word.
+            "do you know where the delete button is",
+            "help me find the send button",
+            "I can't find the export button",
         ] {
             assert!(only_asks_to_be_shown(&words(show)), "{show}");
         }
@@ -4173,9 +4370,26 @@ mod tests {
             "open report.pdf",
             "open the other one",
             "scroll down",
+            // "other" and "another" alone no longer ask to be shown; a short pick after a show
+            // request still does (`a_short_pick_after_a_show_request_is_shown_too`).
+            "the other one",
+            "switch to the other tab",
+            "close the other window",
+            "open another window",
+            // A show word later in the request only describes something.
+            "switch to the tab where the report is",
+            "close the window that shows the error",
+            // "Show more" asks to scroll or press for more.
+            "show more results",
+            "can you show me more",
         ] {
             assert!(!only_asks_to_be_shown(&words(act)), "{act}");
         }
+        assert!(asks_to_act(&words("show more results")));
+        assert!(asks_to_act(&words("please show me more")));
+        assert!(!asks_to_act(&words("show me the more button")));
+        assert!(!asks_to_act(&words("don't show more")));
+        assert!(!asks_to_act(&words("show me more about this error")));
 
         assert_eq!(
             pointing_mode(TOOL_CLICK, false, false, "button", true),
@@ -4250,6 +4464,150 @@ mod tests {
         assert!(!session("search for flights to pune", Some(reading())).show_only);
         assert!(session("where is export", Some(reading())).show_only);
         assert!(!session("click the second one", Some(reading())).show_only);
+
+        // "the other one" is a pick only after a show request.
+        assert!(session("where is export", Some(reading())).show_only);
+        assert!(session("the other one", Some(reading())).show_only);
+        assert!(!session("click export", Some(reading())).show_only);
+        assert!(!session("the other one", Some(reading())).show_only);
+
+        // A turn without a screen session moves on from the show request.
+        assert!(session("where is export", Some(reading())).show_only);
+        forget_show_request();
+        assert!(!session("the second one", Some(reading())).show_only);
+        assert!(session("where is export", Some(reading())).show_only);
+        forget_pending_approval();
+        assert!(!session("the second one", Some(reading())).show_only);
+        forget_pending_approval();
+    }
+
+    #[test]
+    fn only_a_request_to_act_must_call_a_tool_first() {
+        let _turn = approval_slot_turn();
+        forget_pending_approval();
+        for act in [
+            "click export",
+            "scroll down",
+            "show more results",
+            "find the settings and open them",
+            "please press enter",
+        ] {
+            assert!(wants_action(&session(act, None)), "{act}");
+        }
+        for not_act in [
+            "where is export",
+            "show me where to submit this",
+            "don't click it",
+            "what is on my screen",
+            "how do I open this file",
+            "the second one",
+            // Telling the assistant to stop is not a request to act.
+            "stop scrolling",
+            "cancel clicking",
+            // A question is answered in words unless the model picks a tool itself.
+            "is the box checked",
+            "what is open right now",
+            "did it go through",
+            "show me more about this error",
+        ] {
+            assert!(!wants_action(&session(not_act, None)), "{not_act}");
+        }
+        // "click cancel" and "the stop button" name a control; they do not say stop.
+        assert!(negated(&words("stop scrolling"), 1));
+        assert!(!negated(&words("click cancel and scroll down"), 3));
+        assert!(!negated(&words("press the stop button and scroll"), 5));
+        forget_pending_approval();
+    }
+
+    #[test]
+    fn a_stopped_request_gives_back_an_unused_yes() {
+        let _turn = approval_slot_turn();
+        forget_pending_approval();
+        let asked_at = || {
+            pending_approval()
+                .lock()
+                .unwrap()
+                .as_ref()
+                .map(|(_, at)| *at)
+        };
+
+        // Stopped before the yes was used: it is put back, asked when it was asked, so the
+        // rest of a split "yes" … "send it" can still use it.
+        request_approval("click:send");
+        let first_asked = asked_at();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let cut_off = ScreenSession::new("r", 0, "yes", None, cancel.clone());
+        assert_eq!(cut_off.approved.as_deref(), Some("click:send"));
+        cancel.store(true, Ordering::SeqCst);
+        drop(cut_off);
+        assert_eq!(asked_at(), first_asked);
+        let rest = session("yes send it", None);
+        assert_eq!(rest.approved.as_deref(), Some("click:send"));
+        drop(rest);
+        assert!(take_pending_approval().is_none());
+
+        // A yes that was used is not put back.
+        request_approval("click:send");
+        let cancel = Arc::new(AtomicBool::new(false));
+        let mut used = ScreenSession::new("r", 0, "yes", None, cancel.clone());
+        assert!(used.take_approval("click:send"));
+        cancel.store(true, Ordering::SeqCst);
+        drop(used);
+        assert!(take_pending_approval().is_none());
+
+        // A request that ran to its end keeps it used up.
+        request_approval("click:send");
+        drop(session("yes", None));
+        assert!(take_pending_approval().is_none());
+
+        // A request that already acted never gives its yes back, even when the user's own
+        // words carried the step ("yes, send it") and the yes itself was never taken.
+        request_approval("click:send");
+        let cancel = Arc::new(AtomicBool::new(false));
+        let mut acted = ScreenSession::new("r", 0, "yes send it", None, cancel.clone());
+        assert_eq!(acted.approved.as_deref(), Some("click:send"));
+        acted.actions = 1;
+        cancel.store(true, Ordering::SeqCst);
+        drop(acted);
+        assert!(take_pending_approval().is_none());
+
+        // A key the user named is allowed, and their yes to it is used up with it.
+        let enter = parse_keys("return").unwrap();
+        request_approval(&format!("key:{}", enter.canonical));
+        let mut named = session("yes press return", None);
+        assert!(named.approved.is_some());
+        assert!(matches!(key_gate(&mut named, &enter, false), KeyGate::Allowed));
+        assert!(named.approved.is_none());
+        drop(named);
+        assert!(take_pending_approval().is_none());
+
+        // Hiding the bar forgot the question: it stays forgotten.
+        request_approval("click:send");
+        let cancel = Arc::new(AtomicBool::new(false));
+        let hidden = ScreenSession::new("r", 0, "yes", None, cancel.clone());
+        cancel.store(true, Ordering::SeqCst);
+        forget_pending_approval();
+        drop(hidden);
+        assert!(take_pending_approval().is_none());
+
+        // A newer request already looked at the slot and moved on.
+        request_approval("click:send");
+        let cancel = Arc::new(AtomicBool::new(false));
+        let replaced = ScreenSession::new("r", 0, "yes", None, cancel.clone());
+        cancel.store(true, Ordering::SeqCst);
+        let newer = session("go to settings", None);
+        drop(replaced);
+        assert!(take_pending_approval().is_none());
+        drop(newer);
+
+        // A newer question is never overwritten.
+        request_approval("click:send");
+        let cancel = Arc::new(AtomicBool::new(false));
+        let stopped = ScreenSession::new("r", 0, "yes", None, cancel.clone());
+        cancel.store(true, Ordering::SeqCst);
+        request_approval("key:cmd+p");
+        drop(stopped);
+        assert_eq!(take_pending_approval().as_deref(), Some("key:cmd+p"));
         forget_pending_approval();
     }
 

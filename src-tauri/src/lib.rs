@@ -2201,6 +2201,7 @@ async fn send_chat_stream(
         response_style.as_deref(),
         language.as_deref(),
         user_name.as_deref(),
+        voice_mode.unwrap_or(false),
     );
 
     if screen_context.is_some() {
@@ -2219,21 +2220,25 @@ async fn send_chat_stream(
         );
     }
 
-    if voice_mode.unwrap_or(false) {
+if voice_mode.unwrap_or(false) {
         system_prompt.push_str("\n\n=== LIVE CONCURRENT VOICE CALL MODE ===\n");
         if screen_context.is_some() {
             system_prompt.push_str(
                 "You are in a real-time two-way voice conversation while seeing the user's active screen, and your reply streams directly into Text-to-Speech.\n\
 - Start with a natural, direct opening clause so speech begins right away.\n\
 - Give only the next 1 or 2 steps for the user to perform, using exact visible button labels. Never operate the screen yourself.\n\
-- Keep replies to 1 or 2 short spoken sentences (about 35 words); add detail only when the user asks.\n\
+- Summarize any system or file tool results in 1 to 3 natural spoken sentences, naming at most 1 or 2 short filenames/folders or app names.\n\
+- Never read raw CLI tables, PIDs, full `/Users/...` paths, JSON payloads, or shell commands aloud.\n\
+- Report macOS TCC privacy denials plainly in one sentence without retrying alternative shell commands.\n\
 - Avoid Markdown tables, raw URLs, or symbol clutter.",
             );
         } else {
             system_prompt.push_str(
                 "You are in a real-time two-way voice conversation and your reply streams directly into Text-to-Speech.\n\
 - Start with a direct, natural conversational sentence so spoken audio begins right away.\n\
-- Keep replies to 1 or 2 short spoken sentences (about 35 words); add detail only when the user asks.",
+- Summarize any system or file tool results in 1 to 3 natural spoken sentences, naming at most 1 or 2 short filenames/folders or app names.\n\
+- Never read raw CLI tables, PIDs, full `/Users/...` paths, JSON payloads, or shell commands aloud.\n\
+- Report macOS TCC privacy denials plainly in one sentence without retrying alternative shell commands.",
             );
         }
     }
@@ -2637,12 +2642,12 @@ async fn send_chat_stream(
 
             // A web search or a page read can take many seconds; a stop abandons it.
             let executed = if tool_must_finish(&fn_name) {
-                Some(tools::execute_tool(&app, &state, &thread_id, &fn_name, &args_val).await)
+                Some(tools::execute_tool(&app, &state, &thread_id,&request_id, &fn_name, &args_val).await)
             } else {
                 tokio::select! {
                     biased;
                     _ = stop.wait() => None,
-                    out = tools::execute_tool(&app, &state, &thread_id, &fn_name, &args_val) => Some(out),
+                    out = tools::execute_tool(&app, &state, &thread_id,&request_id, &fn_name, &args_val) => Some(out),
                 }
             };
             let Some((tool_output, visual_followup_b64)) = executed else {

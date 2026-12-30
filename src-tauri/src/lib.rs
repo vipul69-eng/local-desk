@@ -483,13 +483,9 @@ impl StopSignal {
     }
 }
 
-/// Clears the screen approval when a quick-bar request ends (an error, an empty message) before
-/// a screen session took it. A "yes" may only answer the question asked just before it, never
-/// one from turns earlier. A request that was stopped leaves the slot alone: the request that
-/// replaced it takes or clears it, hiding the bar clears it, and it expires after
-/// `APPROVAL_WINDOW_SECS`. Otherwise a cut-off "yes" ("yes" … "send it") would clear the answer
-/// its own continuation needs, and a slow, stopped request could clear a newer question.
-/// The earlier "show me" request is cleared on the same terms: this turn got no screen session.
+/// Clears the screen approval when a quick-bar request ends before a screen session took it.
+/// A "yes" may only answer the question asked just before it, never one from turns earlier.
+/// A request that was stopped leaves the slot alone so the request that replaced it can decide.
 struct ApprovalSlotGuard {
     armed: bool,
     cancel: Arc<AtomicBool>,
@@ -498,7 +494,6 @@ impl Drop for ApprovalSlotGuard {
     fn drop(&mut self) {
         if self.armed && !self.cancel.load(Ordering::SeqCst) {
             screen_tools::forget_pending_approval();
-            screen_tools::forget_show_request();
         }
     }
 }
@@ -1931,13 +1926,11 @@ async fn stop_chat_stream(
     Ok(())
 }
 
-/// The quick bar handled the user's turn itself (or the user turned the offer down), so a
-/// question the assistant asked earlier may no longer be answered by a later "yes", and a later
-/// short pick no longer follows a "show me" request. The turn got no screen session.
+/// The quick bar handled the user's turn itself (or the user turned the offer down), so an
+/// earlier confirmation cannot carry over to a later request.
 #[tauri::command]
 fn forget_screen_approval() {
     screen_tools::forget_pending_approval();
-    screen_tools::forget_show_request();
 }
 
 #[tauri::command]
@@ -2146,11 +2139,9 @@ async fn send_chat_stream(
     // Whatever the user says next either answers the assistant's open question or moves on from
     // it. A quick-bar turn that cannot act clears the question now; one that can hands it to its
     // screen session, and clears it if it fails before the session exists. One that is stopped
-    // first leaves it to the request that replaced it. The same goes for an earlier "show me"
-    // request: a later short pick may count as one only right after it.
+    // first leaves it to the request that replaced it.
     if is_quick_bar && !screen_actions_allowed {
         screen_tools::forget_pending_approval();
-        screen_tools::forget_show_request();
     }
     let mut approval_guard = ApprovalSlotGuard {
         armed: screen_actions_allowed,
@@ -2364,6 +2355,10 @@ async fn send_chat_stream(
         .unwrap_or(0);
     let fixed_tokens = est_tokens(&system_prompt)
         + screen_rules_block.as_deref().map(est_tokens).unwrap_or(0)
+        + screen_session
+            .as_ref()
+            .map(|_| est_tokens(screen_tools::INTENT_CLASSIFIER_RULES))
+            .unwrap_or(0)
         + est_tokens(&tools_json)
         + screen_turn_grounding.as_deref().map(est_tokens).unwrap_or(0)
         + latest_images * IMAGE_TOKEN_ESTIMATE;
@@ -2393,9 +2388,18 @@ async fn send_chat_stream(
     let clean_history = fitted.kept;
 
     let mut api_messages: Vec<serde_json::Value> = Vec::with_capacity(clean_history.len() + 8);
+    let initial_system_prompt = if screen_session.is_some() {
+        format!(
+            "{}\n\n{}",
+            system_prompt,
+            screen_tools::INTENT_CLASSIFIER_RULES
+        )
+    } else {
+        system_prompt.clone()
+    };
     api_messages.push(serde_json::json!({
         "role": "system",
-        "content": system_prompt
+        "content": initial_system_prompt
     }));
 
     let last_user_idx = clean_history.iter().rposition(|m| m.role == "user");
@@ -2469,12 +2473,10 @@ async fn send_chat_stream(
     } else {
         MAX_TOOL_ROUNDS
     };
-    // The user's newest words ask to act on the screen: the first round must call a tool, so
-    // the reply cannot be words alone. Decided once; the user's words do not change.
-    let wants_action = screen_session
-        .as_ref()
-        .map(|session| screen_tools::wants_action(session))
-        .unwrap_or(false);
+    let mut screen_intent_pending = screen_session.is_some();
+    let mut force_classifier_tool = screen_intent_pending;
+    let mut screen_action_pending = false;
+    let mut action_tool_choice_fallback = false;
 
     for round in 0..=max_tool_rounds {
         if stop.is_set() {
@@ -2482,15 +2484,23 @@ async fn send_chat_stream(
             return Ok(());
         }
 
-        let mut tool_defs = tools::tool_definitions(allow_online_tools, has_indexed_docs);
-        if screen_session.is_some() {
-            tool_defs.extend(screen_tools::tool_definitions());
-        }
+        let classification_round = screen_intent_pending;
+        let force_screen_tool = screen_action_pending;
+        let tool_defs = if classification_round {
+            vec![screen_tools::intent_tool_definition()]
+        } else if force_screen_tool {
+            screen_tools::tool_definitions()
+        } else {
+            let mut definitions = tools::tool_definitions(allow_online_tools, has_indexed_docs);
+            if screen_session.is_some() {
+                definitions.extend(screen_tools::tool_definitions());
+            }
+            definitions
+        };
         let allow_tools_this_round = round < max_tool_rounds;
-        // Only round 0 is forced; later rounds report the result in words. Should the engine
-        // refuse "required" before streaming, round 1 sends the same messages with "auto", so
-        // the fallback happens at most once.
-        let require_tool = round == 0 && allow_tools_this_round && wants_action;
+        let require_tool = allow_tools_this_round
+            && (force_classifier_tool || (force_screen_tool && !action_tool_choice_fallback));
+        force_classifier_tool = false;
         let tool_choice = if require_tool { "required" } else { "auto" };
         let body = if allow_tools_this_round {
             serde_json::json!({
@@ -2537,6 +2547,9 @@ async fn send_chat_stream(
                     "[chat] tool_choice \"required\" refused (HTTP {}); retrying with \"auto\"",
                     status.as_u16()
                 );
+                if force_screen_tool {
+                    action_tool_choice_fallback = true;
+                }
                 drop(resp);
                 continue;
             }
@@ -2595,7 +2608,12 @@ async fn send_chat_stream(
                     // An engine that reports a refused "required" inside the stream rather than
                     // as an HTTP status: retried with "auto" like above, as long as nothing of
                     // this round has been shown or started.
-                    if require_tool && assistant_text.is_empty() && tool_calls_map.is_empty() {
+                    if require_tool
+                        && (classification_round
+                            || force_screen_tool
+                            || assistant_text.is_empty())
+                        && tool_calls_map.is_empty()
+                    {
                         eprintln!(
                             "[chat] tool_choice \"required\" refused in stream; retrying with \"auto\""
                         );
@@ -2632,15 +2650,17 @@ async fn send_chat_stream(
                         let clean_delta = sanitizer.push(content);
                         if !clean_delta.is_empty() {
                             assistant_text.push_str(&clean_delta);
-                            let _ = app.emit(
-                                "chat-stream",
-                                ChatStreamPayload {
-                                    request_id: request_id.clone(),
-                                    delta: clean_delta,
-                                    done: false,
-                                    error: None,
-                                },
-                            );
+                            if !classification_round && !force_screen_tool {
+                                let _ = app.emit(
+                                    "chat-stream",
+                                    ChatStreamPayload {
+                                        request_id: request_id.clone(),
+                                        delta: clean_delta,
+                                        done: false,
+                                        error: None,
+                                    },
+                                );
+                            }
                         }
                     }
                 }
@@ -2649,26 +2669,110 @@ async fn send_chat_stream(
 
         if required_refused {
             // Nothing of this round was shown, so the text the sanitizer held back goes too.
+            if force_screen_tool {
+                action_tool_choice_fallback = true;
+            }
+            continue;
+        }
+
+        if classification_round {
+            let session = screen_session
+                .as_mut()
+                .ok_or_else(|| "Screen intent classification lost its session.".to_string())?;
+            let intent = match tool_calls_map.len() {
+                0 => {
+                    let tail = sanitizer.flush();
+                    assistant_text.push_str(&tail);
+                    let classified = screen_tools::parse_semantic_intent_text(&assistant_text)
+                        .ok_or_else(|| {
+                            "The assistant could not classify this screen request. Please try again."
+                                .to_string()
+                        })?;
+                    screen_tools::apply_semantic_intent(session, classified)
+                }
+                1 => {
+                    let accum = tool_calls_map
+                        .values()
+                        .next()
+                        .expect("one intent-classification tool call");
+                    if accum.name != screen_tools::INTENT_TOOL_NAME {
+                        return Err(
+                            "The assistant returned an unexpected screen-intent tool.".into()
+                        );
+                    }
+                    let cleaned_args = accum.arguments.replace("<|\"|>", "");
+                    let arguments: serde_json::Value =
+                        serde_json::from_str(&cleaned_args).map_err(|_| {
+                            "The assistant returned invalid screen-intent arguments.".to_string()
+                        })?;
+                    screen_tools::set_semantic_intent(session, &arguments)?
+                }
+                _ => {
+                    return Err(
+                        "The assistant returned multiple screen-intent classifications.".into(),
+                    );
+                }
+            };
+            screen_intent_pending = false;
+            screen_action_pending = screen_tools::wants_action(session);
+            action_tool_choice_fallback = false;
+            let intent_note = match intent {
+                screen_tools::ScreenIntent::Act => {
+                    "The user's latest request semantically asks for a screen action."
+                }
+                screen_tools::ScreenIntent::Show => {
+                    "The user's latest request is to locate or point something out only. Do not modify the screen."
+                }
+                screen_tools::ScreenIntent::Answer => {
+                    "The user's latest request does not ask for a screen action."
+                }
+            };
+            api_messages[0]["content"] = serde_json::Value::String(format!(
+                "{}\n\n=== Classified screen intent ===\n{}",
+                system_prompt, intent_note
+            ));
             continue;
         }
 
         let tail = sanitizer.flush();
         if !tail.is_empty() {
             assistant_text.push_str(&tail);
-            let _ = app.emit(
-                "chat-stream",
-                ChatStreamPayload {
-                    request_id: request_id.clone(),
-                    delta: tail,
-                    done: false,
-                    error: None,
-                },
-            );
+            if !force_screen_tool {
+                let _ = app.emit(
+                    "chat-stream",
+                    ChatStreamPayload {
+                        request_id: request_id.clone(),
+                        delta: tail,
+                        done: false,
+                        error: None,
+                    },
+                );
+            }
         }
 
         if tool_calls_map.is_empty() {
+            if force_screen_tool {
+                return Err(
+                    "The assistant did not issue the required screen action. Nothing was changed; please try again."
+                        .into(),
+                );
+            }
             emit_chat_done(&app, &request_id);
             return Ok(());
+        }
+
+        if force_screen_tool {
+            if !tool_calls_map
+                .values()
+                .any(|call| screen_tools::is_screen_tool(&call.name))
+            {
+                return Err(
+                    "The assistant did not issue the required screen action. Nothing was changed; please try again."
+                        .into(),
+                );
+            }
+            screen_action_pending = false;
+            action_tool_choice_fallback = false;
         }
 
         if hit_length_limit {

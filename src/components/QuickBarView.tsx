@@ -1,7 +1,13 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
-import { getCurrentWindow, LogicalSize } from "@tauri-apps/api/window";
+import {
+  currentMonitor,
+  getCurrentWindow,
+  LogicalSize,
+  PhysicalPosition,
+  type Monitor,
+} from "@tauri-apps/api/window";
 import {
   useLocalVoice,
   type VoiceFinalMeta,
@@ -28,6 +34,10 @@ import { SpeechSetupBanner } from "./SpeechSetupBanner";
 import { VoiceLiveBar } from "./VoiceLiveBar";
 
 const QUICK_WIDTH = 640;
+const VOICE_PANEL_WIDTH = 360;
+const VOICE_PANEL_HEIGHT = 260;
+const VOICE_OPTIONS_WIDTH = 640;
+const VOICE_WAVE_BARS = [0.28, 0.48, 0.72, 0.95, 0.68, 0.42, 0.82, 0.54, 0.32];
 const SEE_SCREEN_STORAGE_KEY = "local_desk_quickbar_see_screen";
 
 type QuickBarIconName =
@@ -404,6 +414,9 @@ export function QuickBarView() {
   const localInFlightTurnRef = useRef(0);
   /** The pending "hide the bar if the user has not come back" timer. */
   const blurHideTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const voicePanelOriginalPositionRef = useRef<PhysicalPosition | null>(null);
+  const voicePanelMonitorRef = useRef<Monitor | null>(null);
+  const voicePanelPositionGenerationRef = useRef(0);
   /** Spoken fragments from before See screen was switched are never joined with later words. */
   const seeScreenChangedAtRef = useRef(0);
 
@@ -1170,9 +1183,11 @@ export function QuickBarView() {
     const showScreenBar = seeScreen && !permissionMissing;
     const showVoiceLiveBar = voice.phase !== "idle";
 
+    let targetWidth = QUICK_WIDTH;
     let targetHeight = 124;
     if (voice.isCallActive) {
-      targetHeight = 545;
+      targetWidth = optionsOpen ? VOICE_OPTIONS_WIDTH : VOICE_PANEL_WIDTH;
+      targetHeight = VOICE_PANEL_HEIGHT;
     } else {
       if (optionsOpen) targetHeight += 320;
       if (hasConversation) {
@@ -1188,8 +1203,8 @@ export function QuickBarView() {
     }
 
     getCurrentWindow()
-      .setSize(new LogicalSize(QUICK_WIDTH, targetHeight))
-      .catch(() => {});
+      .setSize(new LogicalSize(targetWidth, targetHeight))
+      .catch((error) => console.error("Could not resize Quick View", error));
   }, [
     messages.length,
     optionsOpen,
@@ -1207,6 +1222,58 @@ export function QuickBarView() {
     voice.isCallActive,
     voice.voiceError,
   ]);
+
+  useEffect(() => {
+    const generation = ++voicePanelPositionGenerationRef.current;
+    const window = getCurrentWindow();
+
+    if (!voice.isCallActive) {
+      const originalPosition = voicePanelOriginalPositionRef.current;
+      voicePanelOriginalPositionRef.current = null;
+      voicePanelMonitorRef.current = null;
+      if (originalPosition) {
+        void window
+          .setPosition(originalPosition)
+          .catch((error) => console.error("Could not restore Quick View position", error));
+      }
+      return;
+    }
+
+    void (async () => {
+      try {
+        if (!voicePanelOriginalPositionRef.current || !voicePanelMonitorRef.current) {
+          const [originalPosition, monitor] = await Promise.all([
+            window.outerPosition(),
+            currentMonitor(),
+          ]);
+          if (generation !== voicePanelPositionGenerationRef.current) return;
+          voicePanelOriginalPositionRef.current ??= originalPosition;
+          voicePanelMonitorRef.current ??= monitor;
+        }
+
+        const monitor = voicePanelMonitorRef.current;
+        if (!monitor) return;
+
+        const scale = monitor.scaleFactor;
+        const edge = Math.round(12 * scale);
+        const panelWidth = Math.round(
+          (optionsOpen ? VOICE_OPTIONS_WIDTH : VOICE_PANEL_WIDTH) * scale
+        );
+        const x = Math.max(
+          monitor.workArea.position.x + edge,
+          monitor.workArea.position.x + monitor.workArea.size.width - panelWidth - edge
+        );
+        const panelHeight = Math.round(VOICE_PANEL_HEIGHT * scale);
+        const y = Math.max(
+          monitor.workArea.position.y + edge,
+          monitor.workArea.position.y + monitor.workArea.size.height - panelHeight - edge
+        );
+        await window.setPosition(new PhysicalPosition(x, y));
+      } catch (error) {
+        console.error("Could not position compact voice panel", error);
+      }
+    })();
+  }, [optionsOpen, voice.isCallActive]);
 
   useEffect(() => {
     if (messages.length > 0) {
@@ -1227,6 +1294,7 @@ export function QuickBarView() {
   useEffect(() => {
     let disposed = false;
     let focusRefreshTimer: ReturnType<typeof setTimeout> | null = null;
+    let voiceScreenRefreshTimer: ReturnType<typeof setTimeout> | null = null;
     const unsubs: Array<() => void> = [];
 
     // Keep Quick Bar open while Live Voice Chat is active so you can navigate other apps!
@@ -1258,6 +1326,16 @@ export function QuickBarView() {
         }
       };
       blurHideTimerRef.current = setTimeout(fire, delayMs);
+    };
+
+    const scheduleVoiceScreenRefresh = () => {
+      if (voiceScreenRefreshTimer) clearTimeout(voiceScreenRefreshTimer);
+      voiceScreenRefreshTimer = setTimeout(() => {
+        voiceScreenRefreshTimer = null;
+        if (!disposed && voiceActiveRef.current && seeScreenRef.current) {
+          void refreshScreenCapture(false);
+        }
+      }, 350);
     };
 
     const onKeyDown = (e: KeyboardEvent) => {
@@ -1396,6 +1474,7 @@ export function QuickBarView() {
         }
         if (action.kind === "clicked") agentClickedReqRef.current = action.requestId;
         void applyAgentActionRef.current(action);
+        if (action.kind === "clicked") scheduleVoiceScreenRefresh();
       });
       if (disposed) return unAgent();
       unsubs.push(unAgent);
@@ -1412,6 +1491,7 @@ export function QuickBarView() {
           clearScreenActionsRef.current();
         } else {
           agentClickedReqRef.current = step.requestId;
+          scheduleVoiceScreenRefresh();
         }
       });
       if (disposed) return unStep();
@@ -1456,6 +1536,7 @@ export function QuickBarView() {
         clearTimeout(blurHideTimerRef.current);
         blurHideTimerRef.current = null;
       }
+      if (voiceScreenRefreshTimer) clearTimeout(voiceScreenRefreshTimer);
       window.removeEventListener("keydown", onKeyDown);
       unsubs.forEach((fn) => fn());
     };
@@ -1635,6 +1716,14 @@ export function QuickBarView() {
       ? `${screenCapture.frontmostApp} — ${screenCapture.windowTitle}`
       : screenCapture.frontmostApp
     : "";
+  const voiceScreenReady = seeScreen && !permissionMissing && Boolean(screenCapture);
+  const voiceScreenStatus = permissionMissing
+    ? "No access"
+    : isCapturingScreen
+      ? "Updating…"
+      : seeScreen
+        ? "Waiting…"
+        : "Screen off";
   const micIntensity = Number.isFinite(voice.micLevel)
     ? Math.min(1, Math.max(0, voice.micLevel))
     : 0;
@@ -1654,7 +1743,11 @@ export function QuickBarView() {
               : "Speaking";
 
   return (
-    <div className="quickbar-shell">
+    <div
+      className={`quickbar-shell${voice.isCallActive ? " quickbar-shell-voice" : ""}${
+        voice.isCallActive && optionsOpen ? " quickbar-shell-voice-options-open" : ""
+      }`}
+    >
       <div className="quickbar-card" ref={cardRef}>
         {/* Draggable Header Strip */}
         <div className="quickbar-header" data-tauri-drag-region>
@@ -1931,18 +2024,60 @@ export function QuickBarView() {
 
         {voice.isCallActive ? (
           <section
-            className={`quickbar-voice-flow quickbar-voice-flow-${voice.phase}`}
+            className={`quickbar-voice-flow quickbar-voice-flow-compact quickbar-voice-flow-${voice.phase}`}
             aria-label="Live voice conversation"
           >
-            <div className="quickbar-voice-orb-stage" aria-hidden="true">
-              <div
-                className="quickbar-voice-orb"
-                style={
-                  voice.phase === "listening"
-                    ? { transform: `scale(${(1 + micIntensity * 0.16).toFixed(3)})` }
-                    : undefined
-                }
-              />
+            <div
+              className={`quickbar-voice-screen${
+                voiceScreenReady ? " quickbar-voice-screen-sharing" : ""
+              }`}
+              title={voiceScreenReady ? pillTooltip : voiceScreenStatus}
+              aria-label={
+                voiceScreenReady
+                  ? `Agent is seeing ${pillTooltip}`
+                  : voiceScreenStatus
+              }
+            >
+              {voiceScreenReady && screenCapture ? (
+                <img
+                  src={screenCapture.imageDataUrl}
+                  alt=""
+                  className="quickbar-voice-screen-thumb"
+                />
+              ) : (
+                <span className="quickbar-voice-screen-icon" aria-hidden="true">
+                  <QuickBarIcon
+                    name={isCapturingScreen ? "loading" : "screen"}
+                    size={15}
+                    className={isCapturingScreen ? "quickbar-icon-spin" : undefined}
+                  />
+                </span>
+              )}
+              <span className="quickbar-voice-screen-copy">
+                {voiceScreenReady && <span className="quickbar-voice-screen-dot" />}
+                <strong>
+                  {voiceScreenReady && screenCapture
+                    ? screenCapture.frontmostApp
+                    : voiceScreenStatus}
+                </strong>
+              </span>
+            </div>
+            <div
+              className={`quickbar-voice-waveform quickbar-voice-waveform-${voice.phase}`}
+              aria-hidden="true"
+            >
+              {VOICE_WAVE_BARS.map((amplitude, index) => (
+                <span
+                  className="quickbar-voice-wave-bar"
+                  key={index}
+                  style={{
+                    height: `${voice.phase === "listening"
+                      ? 4 + amplitude * micIntensity * 24
+                      : 7 + amplitude * 13}px`,
+                    animationDelay: `${index * 65}ms`,
+                  }}
+                />
+              ))}
             </div>
             <div className="quickbar-voice-state" role="status" aria-live="polite">
               {voiceModeLabel}

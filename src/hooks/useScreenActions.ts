@@ -13,6 +13,7 @@ import {
   centerDistance,
   describePosition,
   displayLabel,
+  isBareClickVerb,
   isLikelyEchoOf,
   mayPressLocally,
   parseScreenIntent,
@@ -22,6 +23,7 @@ import {
   screenReplies,
   tokenizeLabel,
 } from "../lib/screenActions";
+import type { VoiceFinalMeta } from "./useLocalVoice";
 
 /**
  * The quick bar's side of acting on the user's screen.
@@ -60,30 +62,44 @@ const EXACT_ENOUGH_SCORE = 0.97;
 const MAX_REFIND_DRIFT_PX = 600;
 /** Longest wait for a replaced command to wind down before a new one starts. */
 const SUPERSEDED_WAIT_MS = 3_000;
+/**
+ * A lone "click" presses an outline only when the shortcut itself offered it this recently. It
+ * is often the first half of a sentence split at a pause, and the rest names something else.
+ */
+const BARE_CLICK_WINDOW_MS = 15_000;
+
+/**
+ * The microphone picked up the app's own voice: the audio was recorded while the app was
+ * speaking (or just after), and the words are what it was saying. Judged from capture-time
+ * evidence only (see `VoiceFinalMeta`); typed text (no meta) is never echo.
+ */
+export function isAppEchoTurn(text: string, meta: VoiceFinalMeta | undefined): boolean {
+  return Boolean(meta && meta.recordedDuringTts && isLikelyEchoOf(text, meta.spokenReference));
+}
 
 export interface ScreenCommandOutcome {
   /** `false`: not a screen command (or nothing matched) — send the words to the assistant as usual. */
   handled: boolean;
   /** What to show and speak back to the user. Empty when there is nothing to say. */
   reply: string;
+  /**
+   * The user's turn was answered here. False for words that were not really a turn of theirs:
+   * a likely echo of the app's own voice, a "one moment" reply, or a command that a newer one
+   * replaced. Only a user turn may forget an approval or be recorded as an exchange.
+   */
+  userTurn: boolean;
 }
 
 export interface ScreenCommandContext {
   /**
-   * For spoken commands: what the app itself was saying aloud just now, if anything. A click
-   * command made up entirely of those words is treated as the microphone hearing the app.
+   * For spoken commands: the voice hook's capture-time evidence. A click command recorded while
+   * the app was speaking and made up of what it was saying is treated as the microphone hearing
+   * the app (`isAppEchoTurn`).
    */
-  recentlySpokenByApp?: string;
+  meta?: VoiceFinalMeta;
 }
 
-interface LocalOutcome extends ScreenCommandOutcome {
-  /**
-   * The user's turn was answered here. False for words that were not really a turn of theirs:
-   * a likely echo of the app's own voice, a "one moment" reply, or a command that a newer one
-   * replaced.
-   */
-  userTurn: boolean;
-}
+type LocalOutcome = ScreenCommandOutcome;
 
 const NOT_HANDLED: LocalOutcome = { handled: false, reply: "", userTurn: false };
 
@@ -187,10 +203,15 @@ export function useScreenActions() {
     void invoke("clear_overlay").catch(() => {});
   }, [cancelClearTimer]);
 
-  /** Removes the highlight and forgets what "it" refers to. */
+  /**
+   * Removes the highlight and forgets what "it" refers to. A command still in flight (possibly
+   * stuck in an app that stopped responding) can no longer act, since the run id moves on, so it
+   * is let go of too: the next command neither waits for it nor answers "one moment".
+   */
   const clear = useCallback(() => {
     runIdRef.current += 1;
     pendingRef.current = null;
+    inflightRef.current = null;
     hideOverlay();
   }, [hideOverlay]);
 
@@ -431,6 +452,21 @@ export function useScreenActions() {
         // A bare "yes" is only consent right after the app itself offered to click.
         if (!intent.explicit && !canConfirmWithYes) return NOT_HANDLED;
         pressTarget = intent.explicit ? livePending : pending;
+        // A lone "click" may be only the first half of what the user is saying ("click … the
+        // Save button"). It presses only what the shortcut itself just offered; anything older
+        // goes to the assistant, by which time the rest of the sentence can join it.
+        if (
+          pressTarget &&
+          intent.explicit &&
+          isBareClickVerb(text) &&
+          !(
+            pressTarget.origin === "shortcut" &&
+            pressTarget.offeredClick &&
+            now - pressTarget.shownAtMs <= BARE_CLICK_WINDOW_MS
+          )
+        ) {
+          return NOT_HANDLED;
+        }
         // Nothing is outlined, so "it" is something from the conversation; the assistant has
         // that context and can work out what is meant. Text read off the screen is not a
         // control. Files and folders are never pressed here, since pressing one may open it
@@ -442,14 +478,11 @@ export function useScreenActions() {
         }
       }
 
-      // Everything below can end in a click. If the "command" is just words the app was saying
-      // aloud a moment ago, assume the microphone heard the app and press nothing.
+      // Everything below can end in a click. If the "command" was recorded while the app was
+      // speaking and is just what it was saying, assume the microphone heard the app and press
+      // nothing. The same rule as the quick bar's own echo check.
       const mayClick = intent.kind === "click" || intent.kind === "click-pending";
-      if (
-        mayClick &&
-        context.recentlySpokenByApp &&
-        isLikelyEchoOf(text, context.recentlySpokenByApp)
-      ) {
+      if (mayClick && isAppEchoTurn(text, context.meta)) {
         return notATurn(screenReplies.possibleEcho());
       }
 
@@ -523,21 +556,21 @@ export function useScreenActions() {
   /**
    * Handles one thing the user said or typed. Returns `handled: false` when it is not a screen
    * command, or names nothing that is on screen — the caller then sends it to the assistant.
+   *
+   * `userTurn: false` with `handled: true` means the words were not a turn of the user's (a
+   * likely echo, "one moment", a replaced command): the caller drops them. Only for
+   * `userTurn: true` does the caller forget an approval the assistant asked for and record the
+   * exchange; it alone knows whether this turn is still the current one.
    */
   const handleUtterance = useCallback(
     async (text: string, context: ScreenCommandContext = {}): Promise<ScreenCommandOutcome> => {
       const outcome = await runCommand(text, context);
-      if (outcome.handled && outcome.userTurn) {
-        // This turn was answered here, not by the assistant. A press the assistant asked
-        // permission for earlier must not be allowed later by an unrelated "ok".
-        void invoke("forget_screen_approval").catch(() => {});
-      }
       if (!outcome.handled && pendingRef.current) {
         // The conversation moved on to the assistant. A later "yes" answers the assistant,
         // not the app's earlier offer; an explicit "click it" still works.
         pendingRef.current.offeredClick = false;
       }
-      return { handled: outcome.handled, reply: outcome.reply };
+      return { handled: outcome.handled, reply: outcome.reply, userTurn: outcome.userTurn };
     },
     [runCommand]
   );

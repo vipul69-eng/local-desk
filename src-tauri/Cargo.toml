@@ -35,6 +35,7 @@ tauri-plugin-global-shortcut = "2"
 # machines). Keep the version in step with the "Speech recognition" section of the README.
 [target.'cfg(target_os = "macos")'.dependencies]
 whisper-rs = { version = "=0.16.0", features = ["metal"] }
+tokio = { version = "1", features = ["fs", "io-util", "process", "sync", "time", "macros", "rt-multi-thread"] }
 
 [target.'cfg(windows)'.dependencies]
 windows = { version = "0.58", features = [

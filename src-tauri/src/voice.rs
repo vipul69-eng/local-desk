@@ -544,8 +544,10 @@ pub async fn speak_text(
 ) -> Result<bool, String> {
     init_voice_bridge(&app);
     let cleaned = sanitize_text_for_speech(&text);
+    // Nothing to say: false, so no window marks the app as speaking for audio that never
+    // plays (no TTS start or end event would ever come to clear that).
     if cleaned.is_empty() {
-        return Ok(true);
+        return Ok(false);
     }
     if let Ok(mut route) = routing_lock().lock() {
         route.tts_window = window_label;

@@ -2782,6 +2782,7 @@ async fn run_get_system_info(args: &Value) -> String {
                                 && !line.contains("/System/Volumes/iSCPreboot")
                                 && !line.contains("/System/Volumes/Hardware"))
                     })
+                    .map(|(_, line)| line)
                     .collect();
                 json!({
                     "category": "storage",

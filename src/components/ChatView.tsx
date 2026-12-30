@@ -6,7 +6,8 @@ import { openPath } from "@tauri-apps/plugin-opener";
 import { LANGUAGE_OPTIONS, type SendMessageOptions } from "../hooks/useLocalAi";
 import { AttachmentIcon } from "./AttachmentIcon";
 import { useLocalVoice } from "../hooks/useLocalVoice";
-import { ActivitySteps, TypingDots } from "./ActivitySteps";
+import { TypingDots } from "./ActivitySteps";
+import { QuickBarIcon } from "./QuickBarIcon";
 import { SpeechSetupBanner } from "./SpeechSetupBanner";
 import { VoiceLiveBar } from "./VoiceLiveBar";
 import type {

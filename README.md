@@ -1,3 +1,4 @@
+**Local Desk**
 Runtime
 
 The React frontend uses Tauri IPC for native operations: invoke calls Rust commands, while Tauri events carry download progress, sidecar state, streamed response deltas, tool activity, attachment updates, RAG progress, voice events, and timer updates. Rust owns model files, the inference and embedding processes, native screen/voice bridges, tool execution, and durable chat/RAG/record data.

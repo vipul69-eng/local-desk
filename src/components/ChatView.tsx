@@ -23,6 +23,7 @@ import type {
   UiChatMessage,
 } from "../types";
 import { ChatSidebar } from "./ChatSidebar";
+import {formatSafeToolBadgeLabel} from '../lib/toolHygiene'
 import { MarkdownMessage } from "./MarkdownMessage";
 
 interface PendingImage {
@@ -246,10 +247,11 @@ const lastMessage = messages.length > 0 ? messages[messages.length - 1] : null;
   const hasStreamingText = Boolean(
     isStreaming && lastMessage?.role === "assistant" && lastMessage.content.length > 0
   );
-  const activeToolLabel =
-    isStreaming && lastMessage?.role === "assistant"
-      ? lastMessage.toolSteps?.find((s) => s.status === "running")?.label ?? null
-      : null;
+const rawToolLabel =
+  isStreaming && lastMessage?.role === "assistant"
+    ? lastMessage.toolSteps?.find((s) => s.status === "running")?.label ?? null
+    : null;
+const activeToolLabel = rawToolLabel ? formatSafeToolBadgeLabel(rawToolLabel) : null;
 
   const voice = useLocalVoice({
     windowLabel: "main",
@@ -1468,9 +1470,20 @@ const lastMessage = messages.length > 0 ? messages[messages.length - 1] : null;
                         </div>
                       )}
 
-                      {m.role === "assistant" && m.toolSteps && m.toolSteps.length > 0 && (
-                        <ActivitySteps steps={m.toolSteps} active={isStreamingHere} />
-                      )}
+                {m.role === "assistant" && m.toolSteps && m.toolSteps.length > 0 && (
+                  <div className="quickbar-tools" data-tts-ignore="true">
+                    {m.toolSteps.map((s) => (
+                      <span key={s.stepId} className="quickbar-tool-pill">
+                        {s.status === "done" ? (
+                          <QuickBarIcon name="check" size={13} />
+                        ) : (
+                          <QuickBarIcon name="loading" size={13} className="quickbar-icon-spin" />
+                        )}
+                        <span>{formatSafeToolBadgeLabel(s.label)}</span>
+                      </span>
+                    ))}
+                  </div>
+                )}
 
                       <div className={`msg-body msg-body-${m.role}`}>
                         {m.role === "user" ? (

@@ -901,29 +901,54 @@ export function centerDistance(a: LogicalRect, b: LogicalRect): number {
 }
 
 /**
+ * Echo matching forgives only what speech recognition does to a word it heard: a plural ending.
+ * A different verb form is a different word, so "scroll" never matches "scrolled".
+ */
+function sameEchoToken(a: string, b: string): boolean {
+  return a === b || a === `${b}s` || b === `${a}s` || a === `${b}es` || b === `${a}es`;
+}
+
+/**
  * Could this "command" be the microphone picking up the app's own voice?
  *
- * True when every word of the utterance appears, in order and close together, in what the app
- * was just saying aloud. Used as a last line of defence so a leaked echo of an assistant reply
- * such as `Click "Export"` can never turn into a real click.
+ * `spokenText` must be what was actually handed to speech just now, not a whole reply. True when:
+ *   • one or two words: they are exactly a run of consecutive words of `spokenText`;
+ *   • three or more: every word appears in order within a stretch of `spokenText` at most one
+ *     word longer than the utterance (recognition may drop one word of an echo).
+ * Words match exactly or as singular/plural only. An empty `spokenText` is never echo.
  */
 export function isLikelyEchoOf(utterance: string, spokenText: string): boolean {
   const said = tokenizeLabel(utterance);
   const spoken = tokenizeLabel(spokenText);
   if (said.length === 0 || spoken.length === 0 || said.length > spoken.length) return false;
 
-  // Speech recognition may drop a word or two of an echo, so allow small gaps.
-  const maxSpan = said.length + 2;
+  if (said.length <= 2) {
+    for (let start = 0; start + said.length <= spoken.length; start++) {
+      if (said.every((tok, j) => sameEchoToken(tok, spoken[start + j]))) return true;
+    }
+    return false;
+  }
+
+  const maxSpan = said.length + 1;
   for (let start = 0; start < spoken.length; start++) {
-    if (tokenSimilarity(said[0], spoken[start]) < WEAK_TOKEN) continue;
+    if (!sameEchoToken(said[0], spoken[start])) continue;
     let matched = 1;
     const end = Math.min(spoken.length, start + maxSpan);
     for (let i = start + 1; i < end && matched < said.length; i++) {
-      if (tokenSimilarity(said[matched], spoken[i]) >= WEAK_TOKEN) matched++;
+      if (sameEchoToken(said[matched], spoken[i])) matched++;
     }
     if (matched === said.length) return true;
   }
   return false;
+}
+
+/**
+ * A lone "click" (or "press", "tap"), with fillers such as "okay" removed. Often only the first
+ * half of a sentence the speech detector split at a pause ("click … the Save button").
+ */
+export function isBareClickVerb(raw: string): boolean {
+  const s = stripTrailingFillers(stripLeadingFillers(normalizeUtterance(raw)));
+  return s === "click" || s === "press" || s === "tap";
 }
 
 // ---------------- SPOKEN REPLIES ----------------

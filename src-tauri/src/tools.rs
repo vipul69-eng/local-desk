@@ -7,7 +7,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, OnceLock};
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 use tauri::webview::PageLoadEvent;
 use tauri::{AppHandle, Emitter, Manager, WebviewUrl, WebviewWindow, WebviewWindowBuilder};
 use tokio::fs;
@@ -17,10 +17,26 @@ use tokio::sync::oneshot;
 
 static NEXT_TIMER_ID: AtomicU64 = AtomicU64::new(1);
 static NEXT_WEBVIEW_ID: AtomicU64 = AtomicU64::new(1);
+static NEXT_CONFIRM_ID: AtomicU64 = AtomicU64::new(1);
 
-/// Tracks which `request_id` last proposed a confirmation-gated terminal command per `thread_id`,
-/// preventing the model from self-confirming a mutating command within the same turn.
-static PENDING_TERMINAL_CONFIRMATIONS: OnceLock<StdMutex<HashMap<String, String>>> =
+const TERMINAL_CONFIRM_TTL_SECS: u64 = 600;
+
+#[derive(Clone, Debug)]
+struct PendingTerminalCommand {
+    confirmation_id: String,
+    thread_id: String,
+    request_id: String,
+    command: String,
+    working_dir: PathBuf,
+    #[allow(dead_code)]
+    reason: String,
+    timeout_secs: u64,
+    expires_at: Instant,
+}
+
+/// Tracks staged confirmation-gated terminal commands per `thread_id`, binding exact
+/// `(command, working_dir)` payloads and preventing same-turn self-approval.
+static PENDING_TERMINAL_CONFIRMATIONS: OnceLock<StdMutex<HashMap<String, PendingTerminalCommand>>> =
     OnceLock::new();
 
 /// Optional remote SearXNG URL (e.g. Some("https://search.yourdomain.com")).
@@ -39,10 +55,109 @@ const MAX_INSPECT_PREVIEW_CHARS: usize = 4_000;
 const MAX_TERMINAL_OUTPUT_CHARS: usize = 8_000;
 const MAX_SUBPROCESS_PIPE_BYTES: usize = 64 * 1024;
 
-#[derive(Serialize, Deserialize, Clone, Debug, Default)]
+fn default_true() -> bool {
+    true
+}
+
+fn default_assistant_mode() -> String {
+    "everyday".to_string()
+}
+
+fn default_language_code() -> String {
+    "ENG".to_string()
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug)]
 #[serde(rename_all = "camelCase")]
 pub struct AssistantConfig {
+    #[serde(default)]
     pub searxng_url: Option<String>,
+    #[serde(default = "default_true")]
+    pub allow_online_tools: bool,
+    #[serde(default = "default_assistant_mode")]
+    pub assistant_mode: String,
+    #[serde(default = "default_language_code")]
+    pub language_code: String,
+    #[serde(default)]
+    pub user_name: Option<String>,
+}
+
+impl Default for AssistantConfig {
+    fn default() -> Self {
+        Self {
+            searxng_url: None,
+            allow_online_tools: true,
+            assistant_mode: default_assistant_mode(),
+            language_code: default_language_code(),
+            user_name: None,
+        }
+    }
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct AssistantPreferencesPatch {
+    pub allow_online_tools: Option<bool>,
+    pub assistant_mode: Option<String>,
+    pub language_code: Option<String>,
+    pub user_name: Option<String>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug)]
+#[serde(rename_all = "camelCase")]
+pub struct LocatedFileChip {
+    pub file_name: String,
+    pub path: String,
+    pub display_path: String,
+    pub size_bytes: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub modified_at: Option<String>,
+}
+
+#[derive(Serialize, Clone, Debug)]
+#[serde(rename_all = "camelCase")]
+pub struct ChatFilesLocatedPayload {
+    pub thread_id: String,
+    pub request_id: String,
+    pub files: Vec<LocatedFileChip>,
+}
+
+#[derive(Serialize, Clone, Debug)]
+#[serde(rename_all = "camelCase")]
+pub struct TerminalConfirmationPayload {
+    pub confirmation_id: String,
+    pub thread_id: String,
+    pub request_id: String,
+    pub command: String,
+    pub working_dir: String,
+    pub display_working_dir: String,
+    pub reason: String,
+    pub expires_at_ms: i64,
+}
+
+#[derive(Serialize, Clone, Debug)]
+#[serde(rename_all = "camelCase")]
+pub struct TerminalConfirmationResolvedPayload {
+    pub confirmation_id: String,
+    pub thread_id: String,
+    pub status: String, // "approved" | "cancelled" | "expired" | "failed"
+    pub exit_code: Option<i32>,
+    pub output: Option<String>,
+    pub error: Option<String>,
+}
+
+#[derive(Serialize, Clone, Debug)]
+#[serde(rename_all = "camelCase")]
+pub struct TerminalExecutionResult {
+    pub confirmation_id: String,
+    pub thread_id: String,
+    pub command: String,
+    pub display_working_dir: String,
+    pub exit_code: Option<i32>,
+    pub output: String,
+    pub truncated: bool,
+    pub permission_denied: bool,
+    pub timed_out: bool,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -133,11 +248,11 @@ Current local clock: {today_human} ({today_iso}), {time_now}.\n\
 Operating principles:\n\
 - {CONVERSATION_RULE}\n\
 - Anchor temporal reasoning to {today_iso}: dates earlier than {today_iso} are in the past; dates after {today_iso} are in the future.\n\
-- Local system & file tools: use `find_local_files` to locate downloads, documents, or folders in the user's home directory; use `inspect_local_file` to check a file's size/date or preview text/code/config/CSV/JSON files; use `get_system_info` for OS/hardware specs, disk free space, battery, top CPU/memory processes, network status, or connected displays/audio; and use `run_terminal_command` for deeper read-only CLI checks or user-requested shell actions.\n\
-- Confirmation & privacy rules: if `run_terminal_command` returns `needs_confirmation: true`, stop and ask the user for confirmation before calling it again—only set `confirmed: true` after the user explicitly approves in their next message. If any tool returns `permission_denied` (macOS TCC privacy restriction), state plainly which folder or resource macOS blocked instead of looping on alternative shell commands.\n\
-- Other local tools: use `index_local_document` only when the user wants you to read or summarise a rich document/image (PDF, DOCX, image) and you have its path; use `search_documents`, `read_document_pages`, `read_document_chunks`, or `inspect_pdf_page_visually` for indexed documents; `evaluate_math` for exact arithmetic; `manage_records` for Local Desk's own saved lists/notes; and `set_timer` for countdowns.\n\
+- Local system & file tools: use `find_local_files` to locate downloads, images, documents, or folders in the user's home directory; use `inspect_local_file` to check a file's size/date or preview text/code/config/CSV/JSON files; use `get_system_info` for OS/hardware specs, disk free space, battery, top CPU/memory processes, network status, or connected displays/audio; and use `run_terminal_command` for deeper read-only CLI checks or user-requested shell actions.\n\
+- Confirmation & privacy rules: if `run_terminal_command` returns `needs_confirmation: true`, stop and let the user click Approve on the confirmation card or confirm in their next message—only set `confirmed: true` with the exact same `command` and `working_dir` after the user explicitly approves. If any tool returns `permission_denied` (macOS TCC privacy restriction), state plainly which folder or resource macOS blocked instead of looping on alternative shell commands.\n\
+- Attaching local files & images to chat: when the user asks (by voice or text) to attach, add, load, or pull local files, PDFs, Word docs, CSVs, code files, screenshots, or images into this chat for RAG or visual analysis—even without giving an exact path (e.g., 'attach the latest PDF from Downloads' or 'attach the two images on my Desktop')—call `attach_files_to_chat` directly.\n\
+- Other local tools: use `index_local_document` only when the user wants you to read or summarise a specific rich document/image by path; use `search_documents`, `read_document_pages`, `read_document_chunks`, or `inspect_pdf_page_visually` for indexed documents; `evaluate_math` for exact arithmetic; `manage_records` for Local Desk's own saved lists/notes; and `set_timer` for countdowns.\n\
 - When answering from attached local documents, cite the document name and page number (e.g., `[report.pdf, p. 4]`).\n\
-- Attaching local files & images to chat: when the user asks (by voice or text) to attach, add, load, or pull local files, PDFs, Word docs, CSVs, code files, screenshots, or images into this chat for RAG or visual analysis—even without giving an exact path (e.g., attach the latest PDF from Downloads or attach the two images on my Desktop)—call `attach_files_to_chat` directly.
 - Never expose raw JSON tool payloads.\n\
 {online_guidance}"
     );
@@ -271,13 +386,18 @@ pub fn tool_definitions(allow_online: bool, has_indexed_docs: bool) -> Vec<Value
             "type": "function",
             "function": {
                 "name": "find_local_files",
-                "description": "Read-only search for files in the user's home folders (defaults to ~/Downloads, ~/Desktop, and ~/Documents, or an explicit base_dir inside $HOME). Supports name keywords, extension filter, recency filter, and macOS Spotlight (mdfind) content/metadata lookup.",
+                "description": "Read-only search for files in the user's home folders (defaults to ~/Downloads, ~/Desktop, and ~/Documents, or an explicit base_dir inside $HOME). Supports name keywords, broad file_type categories (such as 'image' or 'pdf'), extension filter, recency filter, and macOS Spotlight (mdfind) content/metadata lookup.",
                 "parameters": {
                     "type": "object",
                     "properties": {
                         "query": {
                             "type": "string",
-                            "description": "Filename substring or keywords (pass '' to list recent files filtered by extension or recent_days)."
+                            "description": "Filename substring or keywords (pass '' to list recent files filtered by file_type, extension, or recent_days)."
+                        },
+                        "file_type": {
+                            "type": "string",
+                            "enum": ["image", "pdf", "document", "video", "audio", "archive", "code"],
+                            "description": "Optional broad file category (use 'image' when searching for photos, screenshots, or downloaded images)."
                         },
                         "base_dir": {
                             "type": "string",
@@ -347,7 +467,7 @@ pub fn tool_definitions(allow_online: bool, has_indexed_docs: bool) -> Vec<Value
             "type": "function",
             "function": {
                 "name": "run_terminal_command",
-                "description": "Run a bounded shell command inside $HOME. Safe read-only commands (e.g. ls, find, fd, rg, grep, mdfind, stat, du, df, ps, sw_vers, lsof, scutil, defaults read, brew list, system_profiler -detailLevel mini, git status, git log) run immediately. Mutating or open commands (mv, cp, mkdir, rm, open) return needs_confirmation unless confirmed=true after explicit user approval.",
+                "description": "Run a bounded shell command inside $HOME. Safe read-only commands (e.g. ls, find, fd, rg, grep, mdfind, stat, du, df, ps, sw_vers, lsof, scutil, defaults read, brew list, system_profiler -detailLevel mini, git status, git log) run immediately. Mutating or open commands (mv, cp, mkdir, rm, open) return needs_confirmation unless confirmed=true with the exact proposed command and working_dir after explicit user approval.",
                 "parameters": {
                     "type": "object",
                     "properties": {
@@ -369,7 +489,7 @@ pub fn tool_definitions(allow_online: bool, has_indexed_docs: bool) -> Vec<Value
                         },
                         "confirmed": {
                             "type": "boolean",
-                            "description": "Set true ONLY after the user explicitly confirmed a prior needs_confirmation prompt."
+                            "description": "Set true ONLY after the user explicitly confirmed a prior needs_confirmation prompt for this exact command."
                         }
                     },
                     "required": ["command", "reason"]
@@ -830,11 +950,17 @@ pub async fn execute_tool(
             run_math(args["expression"].as_str().unwrap_or("")),
             Vec::new(),
         ),
-        "find_local_files" => (run_find_local_files(args).await, Vec::new()),
-        "inspect_local_file" => (run_inspect_local_file(args).await, Vec::new()),
+        "find_local_files" => (
+            run_find_local_files(app, thread_id, request_id, args).await,
+            Vec::new(),
+        ),
+        "inspect_local_file" => (
+            run_inspect_local_file(app, thread_id, request_id, args).await,
+            Vec::new(),
+        ),
         "get_system_info" => (run_get_system_info(args).await, Vec::new()),
         "run_terminal_command" => (
-            run_terminal_command(thread_id, request_id, args).await,
+            run_terminal_command(app, thread_id, request_id, args).await,
             Vec::new(),
         ),
         "attach_files_to_chat" => {
@@ -960,7 +1086,7 @@ pub async fn execute_tool(
     }
 }
 
-// ---------------- 3. ZERO-DOCKER NATIVE WEBVIEW SEARCH (+ OPTIONAL REMOTE SEARXNG) ----------------
+// ---------------- 3. PERSISTENT CONFIG & NATIVE WEBVIEW SEARCH ----------------
 
 fn config_file_path(app: &AppHandle) -> Result<PathBuf, String> {
     let base = app
@@ -981,24 +1107,81 @@ pub async fn load_assistant_config(app: &AppHandle) -> AssistantConfig {
     AssistantConfig::default()
 }
 
-pub async fn save_searxng_url(app: &AppHandle, url: Option<String>) -> Result<String, String> {
+async fn save_assistant_config_atomic(
+    app: &AppHandle,
+    cfg: &AssistantConfig,
+) -> Result<(), String> {
     let path = config_file_path(app)?;
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)
             .await
             .map_err(|e| format!("Failed creating config directory: {e}"))?;
     }
+    let tmp = path.with_extension("json.tmp");
+    let serialized = serde_json::to_string_pretty(cfg).map_err(|e| e.to_string())?;
+    fs::write(&tmp, serialized)
+        .await
+        .map_err(|e| format!("Failed writing assistant config: {e}"))?;
+    fs::rename(&tmp, &path)
+        .await
+        .map_err(|e| format!("Failed finalizing assistant config: {e}"))?;
+    let _ = app.emit("assistant-config-updated", cfg);
+    Ok(())
+}
+
+pub fn apply_preferences_patch(
+    mut cfg: AssistantConfig,
+    patch: AssistantPreferencesPatch,
+) -> AssistantConfig {
+    if let Some(online) = patch.allow_online_tools {
+        cfg.allow_online_tools = online;
+    }
+    if let Some(mode) = patch.assistant_mode {
+        let normalized = mode.trim().to_ascii_lowercase();
+        if matches!(
+            normalized.as_str(),
+            "everyday" | "quick" | "detailed" | "writing"
+        ) {
+            cfg.assistant_mode = normalized;
+        }
+    }
+    if let Some(code) = patch.language_code {
+        let upper = code.trim().to_ascii_uppercase();
+        if matches!(upper.as_str(), "ENG" | "HIN" | "ESP" | "FRA" | "DEU") {
+            cfg.language_code = upper;
+        }
+    }
+    if let Some(name) = patch.user_name {
+        let clean: String = name.trim().chars().take(80).collect();
+        cfg.user_name = if clean.is_empty() { None } else { Some(clean) };
+    }
+    cfg
+}
+
+pub async fn save_searxng_url(app: &AppHandle, url: Option<String>) -> Result<String, String> {
+    let mut cfg = load_assistant_config(app).await;
     let cleaned = url
         .map(|u| u.trim().trim_end_matches('/').to_string())
         .filter(|u| !u.is_empty());
-    let cfg = AssistantConfig {
-        searxng_url: cleaned.clone(),
-    };
-    let serialized = serde_json::to_string_pretty(&cfg).map_err(|e| e.to_string())?;
-    fs::write(&path, serialized)
-        .await
-        .map_err(|e| e.to_string())?;
+    cfg.searxng_url = cleaned.clone();
+    save_assistant_config_atomic(app, &cfg).await?;
     Ok(cleaned.unwrap_or_else(|| "built-in-webview".into()))
+}
+
+#[tauri::command]
+pub async fn get_assistant_config(app: AppHandle) -> Result<AssistantConfig, String> {
+    Ok(load_assistant_config(&app).await)
+}
+
+#[tauri::command]
+pub async fn update_assistant_preferences(
+    app: AppHandle,
+    patch: AssistantPreferencesPatch,
+) -> Result<AssistantConfig, String> {
+    let current = load_assistant_config(&app).await;
+    let updated = apply_preferences_patch(current, patch);
+    save_assistant_config_atomic(&app, &updated).await?;
+    Ok(updated)
 }
 
 fn configured_remote_searxng(cfg: &AssistantConfig) -> Option<String> {
@@ -1941,8 +2124,128 @@ fn truncate_chars(s: &str, max_chars: usize) -> &str {
 
 // ---------------- 8. LOCAL SYSTEM NAVIGATION, DIAGNOSTICS & BOUNDED TERMINAL ----------------
 
-fn pending_confirmations() -> &'static StdMutex<HashMap<String, String>> {
+fn pending_confirmations() -> &'static StdMutex<HashMap<String, PendingTerminalCommand>> {
     PENDING_TERMINAL_CONFIRMATIONS.get_or_init(|| StdMutex::new(HashMap::new()))
+}
+
+pub fn clear_pending_confirmation(thread_id: &str) {
+    let mut map = pending_confirmations()
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    map.remove(thread_id);
+}
+
+fn strip_windows_verbatim_prefix(path: &Path) -> PathBuf {
+    #[cfg(target_os = "windows")]
+    {
+        let raw = path.to_string_lossy();
+        if let Some(stripped) = raw.strip_prefix(r"\\?\UNC\") {
+            return PathBuf::from(format!(r"\\{stripped}"));
+        }
+        if let Some(stripped) = raw.strip_prefix(r"\\?\") {
+            return PathBuf::from(stripped);
+        }
+    }
+    path.to_path_buf()
+}
+
+fn display_home_path(canonical_path: &Path, canonical_home: &Path) -> String {
+    if canonical_path == canonical_home {
+        return "~".to_string();
+    }
+    if let Ok(rel) = canonical_path.strip_prefix(canonical_home) {
+        let sep = std::path::MAIN_SEPARATOR;
+        return format!("~{sep}{}", rel.display());
+    }
+    strip_windows_verbatim_prefix(canonical_path)
+        .to_string_lossy()
+        .into_owned()
+}
+
+fn emit_located_files(
+    app: &AppHandle,
+    thread_id: &str,
+    request_id: &str,
+    chips: Vec<LocatedFileChip>,
+) {
+    if chips.is_empty() || request_id.trim().is_empty() {
+        return;
+    }
+    let _ = app.emit(
+        "chat-files-located",
+        ChatFilesLocatedPayload {
+            thread_id: thread_id.to_string(),
+            request_id: request_id.to_string(),
+            files: chips,
+        },
+    );
+}
+
+#[tauri::command]
+pub async fn reveal_in_file_manager(path: String) -> Result<String, String> {
+    let trimmed = path.trim();
+    if trimmed.is_empty() {
+        return Err("File path cannot be empty.".into());
+    }
+
+    let canonical_home = canonical_home_dir().map_err(|e| match e {
+        HomePathError::PermissionDenied(d) | HomePathError::Invalid(d) => d,
+    })?;
+
+    let canonical_target =
+        resolve_path_within_home(trimmed, &canonical_home).map_err(|e| match e {
+            HomePathError::PermissionDenied(d) | HomePathError::Invalid(d) => d,
+        })?;
+
+    let clean_os_path = strip_windows_verbatim_prefix(&canonical_target);
+    let display = display_home_path(&canonical_target, &canonical_home);
+
+    #[cfg(target_os = "macos")]
+    {
+        let status = Command::new("/usr/bin/open")
+            .arg("-R")
+            .arg(&clean_os_path)
+            .status()
+            .await
+            .map_err(|e| format!("Could not launch Finder: {e}"))?;
+        if !status.success() {
+            return Err(format!("Finder could not reveal '{display}'."));
+        }
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        let is_dir = fs::metadata(&canonical_target)
+            .await
+            .map(|m| m.is_dir())
+            .unwrap_or(false);
+        let mut cmd = Command::new("explorer.exe");
+        if is_dir {
+            cmd.arg(&clean_os_path);
+        } else {
+            cmd.arg(format!("/select,{}", clean_os_path.display()));
+        }
+        cmd.spawn()
+            .map_err(|e| format!("Could not launch File Explorer: {e}"))?;
+    }
+
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        let open_dir = if canonical_target.is_dir() {
+            clean_os_path
+        } else {
+            clean_os_path
+                .parent()
+                .map(Path::to_path_buf)
+                .unwrap_or_else(|| strip_windows_verbatim_prefix(&canonical_home))
+        };
+        Command::new("xdg-open")
+            .arg(&open_dir)
+            .spawn()
+            .map_err(|e| format!("Could not open file manager: {e}"))?;
+    }
+
+    Ok(display)
 }
 
 fn sanitize_short_label(raw: &str, max_chars: usize) -> String {
@@ -1999,6 +2302,13 @@ fn friendly_search_subject(args: &Value) -> Option<String> {
     if !query.is_empty() && query != "*" {
         return Some(format!("\"{}\"", sanitize_short_label(query, 26)));
     }
+    if let Some(ft) = args["file_type"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return Some(format!("{} files", sanitize_short_label(ft, 18)));
+    }
     if let Some(ext) = args["extension"]
         .as_str()
         .map(|s| s.trim().trim_start_matches('.'))
@@ -2006,7 +2316,11 @@ fn friendly_search_subject(args: &Value) -> Option<String> {
     {
         return Some(format!("{} files", ext.to_ascii_uppercase()));
     }
-    if let Some(spot) = args["spotlight_query"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
+    if let Some(spot) = args["spotlight_query"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
         if !spot.contains("kMDItem") && !spot.contains("==") {
             return Some(format!("\"{}\"", sanitize_short_label(spot, 26)));
         }
@@ -2173,6 +2487,7 @@ fn is_noisy_directory(path: &Path, canonical_home: &Path, explicit_library_root:
     lossy.contains("/Library/Caches") || lossy.contains("\\AppData\\Local\\Temp")
 }
 
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 fn path_has_noisy_ancestor(path: &Path, canonical_home: &Path) -> bool {
     for ancestor in path.ancestors() {
         if ancestor == canonical_home {
@@ -2189,6 +2504,42 @@ fn path_has_noisy_ancestor(path: &Path, canonical_home: &Path) -> bool {
     }
     let lossy = path.to_string_lossy();
     lossy.contains("/Library/Caches/") || lossy.contains("/Library/Caches")
+}
+
+fn is_attachable_image_ext(ext: &str) -> bool {
+    matches!(
+        ext,
+        "png" | "jpg" | "jpeg" | "webp" | "heic" | "heif" | "tiff" | "tif" | "bmp"
+    )
+}
+
+fn category_extensions(kind: &str) -> Option<&'static [&'static str]> {
+    match kind.trim().to_ascii_lowercase().as_str() {
+        "image" | "images" | "photo" | "photos" | "picture" | "pictures" | "screenshot"
+        | "screenshots" => Some(&[
+            "png", "jpg", "jpeg", "webp", "heic", "heif", "gif", "bmp", "tiff", "tif", "svg",
+            "avif",
+        ]),
+        "pdf" | "pdfs" => Some(&["pdf"]),
+        "document" | "documents" | "doc" | "docs" => Some(&[
+            "pdf", "docx", "doc", "txt", "md", "markdown", "rtf", "csv", "tsv", "xlsx", "xls",
+            "pptx", "pages", "json", "html", "htm",
+        ]),
+        "video" | "videos" | "movie" | "movies" => {
+            Some(&["mp4", "mov", "mkv", "webm", "avi", "m4v"])
+        }
+        "audio" | "music" | "sound" => {
+            Some(&["mp3", "wav", "m4a", "aac", "flac", "ogg"])
+        }
+        "archive" | "archives" | "zip" => {
+            Some(&["zip", "tar", "gz", "tgz", "7z", "rar", "dmg", "pkg", "iso"])
+        }
+        "code" => Some(&[
+            "rs", "py", "js", "ts", "tsx", "jsx", "c", "cpp", "h", "hpp", "m", "swift", "go",
+            "java", "rb", "php", "sql", "sh", "css", "yaml", "yml", "toml", "xml",
+        ]),
+        _ => None,
+    }
 }
 
 #[derive(Serialize, Clone, Debug)]
@@ -2229,11 +2580,51 @@ fn parse_query_tokens_and_ext<'a>(
     (tokens, ext)
 }
 
+/// Resolves `(query_tokens, explicit_extension, allowed_category_extensions)` and infers broad
+/// categories automatically when a 2B model passes generic words like `"downloaded images"` in `query`.
+fn resolve_query_and_category<'a>(
+    raw_query: &'a str,
+    raw_ext: Option<&'a str>,
+    raw_file_type: Option<&'a str>,
+) -> (
+    Vec<String>,
+    Option<String>,
+    Option<&'static [&'static str]>,
+) {
+    let (mut query_tokens, ext_filter) = parse_query_tokens_and_ext(raw_query, raw_ext);
+    let mut allowed_exts = raw_file_type.and_then(category_extensions);
+
+    if allowed_exts.is_none() && ext_filter.is_none() && !query_tokens.is_empty() {
+        let meaningful: Vec<&str> = query_tokens
+            .iter()
+            .map(String::as_str)
+            .filter(|w| {
+                !matches!(
+                    *w,
+                    "attach" | "add" | "upload" | "open" | "find" | "check" | "show" | "my"
+                        | "the" | "some" | "any" | "latest" | "recent" | "recently"
+                        | "downloaded" | "download" | "downloads" | "this" | "last" | "week"
+                        | "month" | "today" | "yesterday" | "file" | "files"
+                )
+            })
+            .collect();
+        if meaningful.len() == 1 {
+            if let Some(inferred) = category_extensions(meaningful[0]) {
+                allowed_exts = Some(inferred);
+                query_tokens.clear();
+            }
+        }
+    }
+
+    (query_tokens, ext_filter, allowed_exts)
+}
+
 fn file_matches_filters(
     path: &Path,
     meta: &std::fs::Metadata,
     query_tokens: &[String],
     ext_filter: Option<&str>,
+    allowed_exts: Option<&[&str]>,
     cutoff_time: Option<SystemTime>,
 ) -> Option<(String, u64, i64, String)> {
     let file_name = path.file_name()?.to_str()?.to_string();
@@ -2248,6 +2639,17 @@ fn file_matches_filters(
             .unwrap_or("")
             .to_ascii_lowercase();
         if actual_ext != wanted_ext {
+            return None;
+        }
+    }
+
+    if let Some(set) = allowed_exts {
+        let actual_ext = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        if !set.iter().any(|cand| *cand == actual_ext) {
             return None;
         }
     }
@@ -2270,7 +2672,12 @@ fn file_matches_filters(
     Some((file_name, meta.len(), epoch, formatted))
 }
 
-async fn run_find_local_files(args: &Value) -> String {
+async fn run_find_local_files(
+    app: &AppHandle,
+    thread_id: &str,
+    request_id: &str,
+    args: &Value,
+) -> String {
     let canonical_home = match canonical_home_dir() {
         Ok(h) => h,
         Err(e) => return e.into_json_string(),
@@ -2278,7 +2685,9 @@ async fn run_find_local_files(args: &Value) -> String {
 
     let raw_query = args["query"].as_str().unwrap_or("");
     let raw_ext = args["extension"].as_str();
-    let (query_tokens, ext_filter) = parse_query_tokens_and_ext(raw_query, raw_ext);
+    let raw_file_type = args["file_type"].as_str();
+    let (query_tokens, ext_filter, allowed_exts) =
+        resolve_query_and_category(raw_query, raw_ext, raw_file_type);
 
     let max_results = args["max_results"]
         .as_u64()
@@ -2341,6 +2750,7 @@ async fn run_find_local_files(args: &Value) -> String {
     let home_for_walk = canonical_home.clone();
     let q_for_walk = query_tokens.clone();
     let ext_for_walk = ext_filter.clone();
+    let allowed_for_walk = allowed_exts;
 
     let walk_outcome = tokio::task::spawn_blocking(move || {
         let mut found: Vec<FoundFileEntry> = Vec::new();
@@ -2397,6 +2807,7 @@ async fn run_find_local_files(args: &Value) -> String {
                             &meta,
                             &q_for_walk,
                             ext_for_walk.as_deref(),
+                            allowed_for_walk,
                             cutoff_time,
                         )
                     {
@@ -2424,7 +2835,9 @@ async fn run_find_local_files(args: &Value) -> String {
         Err(e) => return json!({ "error": format!("File search worker failed: {e}") }).to_string(),
     };
 
-    if found.is_empty() && !tcc_denied_roots.is_empty() && tcc_denied_roots.len() == search_roots.len()
+    if found.is_empty()
+        && !tcc_denied_roots.is_empty()
+        && tcc_denied_roots.len() == search_roots.len()
     {
         return json!({
             "error": "permission_denied",
@@ -2443,12 +2856,12 @@ async fn run_find_local_files(args: &Value) -> String {
             .as_str()
             .map(str::trim)
             .filter(|s| !s.is_empty());
-        let fallback_spot = if explicit_spot.is_none() && found.is_empty() && !raw_query.trim().is_empty()
-        {
-            Some(raw_query.trim())
-        } else {
-            None
-        };
+        let fallback_spot =
+            if explicit_spot.is_none() && found.is_empty() && !query_tokens.is_empty() {
+                Some(raw_query.trim())
+            } else {
+                None
+            };
 
         if let Some(spot_q) = explicit_spot.or(fallback_spot) {
             let spot_root = if base_dir_arg.is_some() {
@@ -2493,6 +2906,7 @@ async fn run_find_local_files(args: &Value) -> String {
                             &meta,
                             name_tokens_for_spot,
                             ext_filter.as_deref(),
+                            allowed_exts,
                             cutoff_time,
                         )
                     {
@@ -2514,6 +2928,24 @@ async fn run_find_local_files(args: &Value) -> String {
     found.sort_by(|a, b| b.modified_epoch.cmp(&a.modified_epoch));
     let total_matched = found.len();
     found.truncate(max_results);
+
+    let chips: Vec<LocatedFileChip> = found
+        .iter()
+        .take(6)
+        .map(|f| {
+            let p = PathBuf::from(&f.path);
+            LocatedFileChip {
+                file_name: f.file_name.clone(),
+                path: strip_windows_verbatim_prefix(&p)
+                    .to_string_lossy()
+                    .into_owned(),
+                display_path: display_home_path(&p, &canonical_home),
+                size_bytes: f.size_bytes,
+                modified_at: Some(f.modified_at.clone()),
+            }
+        })
+        .collect();
+    emit_located_files(app, thread_id, request_id, chips);
 
     json!({
         "total_matched": total_matched,
@@ -2550,7 +2982,12 @@ fn classify_file_kind(ext: &str) -> (&'static str, bool) {
     }
 }
 
-async fn run_inspect_local_file(args: &Value) -> String {
+async fn run_inspect_local_file(
+    app: &AppHandle,
+    thread_id: &str,
+    request_id: &str,
+    args: &Value,
+) -> String {
     let raw_path = args["file_path"].as_str().unwrap_or("").trim();
     if raw_path.is_empty() {
         return json!({ "error": "Parameter 'file_path' is required." }).to_string();
@@ -2609,10 +3046,25 @@ async fn run_inspect_local_file(args: &Value) -> String {
     let size_bytes = meta.len();
     let (kind, can_preview_as_text) = classify_file_kind(&ext);
 
+    emit_located_files(
+        app,
+        thread_id,
+        request_id,
+        vec![LocatedFileChip {
+            file_name: file_name.clone(),
+            path: strip_windows_verbatim_prefix(&canonical_file)
+                .to_string_lossy()
+                .into_owned(),
+            display_path: display_home_path(&canonical_file, &canonical_home),
+            size_bytes,
+            modified_at: Some(modified_at.clone()),
+        }],
+    );
+
     if !can_preview_as_text {
         let note = match kind {
             "pdf" | "office_document" | "image" => {
-                "Rich document or image file. Call `index_local_document` with this path if the user wants to read, OCR, or search its contents, or ask confirmation before opening it."
+                "Image or rich document located on disk. Report its filename, folder, size, and modified date directly—only call `attach_files_to_chat` or `index_local_document` if the user explicitly asks to attach, read, or OCR the contents of this file."
             }
             _ => {
                 "Binary, archive, or media file; plain-text preview is not applicable. Report its location, size, and modified timestamp, or ask confirmation before opening it."
@@ -2710,6 +3162,327 @@ async fn run_inspect_local_file(args: &Value) -> String {
         "preview": collected_lines.join("\n")
     })
     .to_string()
+}
+
+/// Converts and downscales a local image (`PNG`, `JPG`, `WEBP`, `HEIC`, `TIFF`, `BMP`)
+/// into a max-1280px `data:image/jpeg;base64,...` URL for Gemma 4 Vision & chat thumbnails.
+async fn render_local_image_for_vision(canonical_path: &Path) -> Option<String> {
+    #[cfg(target_os = "macos")]
+    {
+        let seq = NEXT_WEBVIEW_ID.fetch_add(1, Ordering::SeqCst);
+        let tmp_jpg = std::env::temp_dir().join(format!(
+            "local_desk_attach_{}_{}.jpg",
+            std::process::id(),
+            seq
+        ));
+
+        let mut cmd = Command::new("/usr/bin/sips");
+        cmd.args(["-s", "format", "jpeg", "-s", "formatOptions", "82", "-Z", "1280"])
+            .arg(canonical_path)
+            .arg("--out")
+            .arg(&tmp_jpg);
+
+        let converted = run_subprocess_bounded(cmd, Duration::from_secs(6)).await.ok();
+        let bytes = fs::read(&tmp_jpg).await.ok();
+        let _ = fs::remove_file(&tmp_jpg).await;
+
+        if converted.map(|r| !r.timed_out).unwrap_or(false) {
+            if let Some(jpeg) = bytes.filter(|b| b.len() > 2 && b[0] == 0xFF && b[1] == 0xD8) {
+                let b64 = base64::engine::general_purpose::STANDARD.encode(&jpeg);
+                return Some(format!("data:image/jpeg;base64,{b64}"));
+            }
+        }
+    }
+
+    // Fallback for standard web-decodable formats under 4 MB on Windows/Linux (or if sips failed)
+    let ext = canonical_path
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let mime = match ext.as_str() {
+        "jpg" | "jpeg" => "image/jpeg",
+        "png" => "image/png",
+        "webp" => "image/webp",
+        "bmp" => "image/bmp",
+        _ => return None,
+    };
+    let raw = fs::read(canonical_path).await.ok()?;
+    if raw.is_empty() || raw.len() > 4 * 1024 * 1024 {
+        return None;
+    }
+    let b64 = base64::engine::general_purpose::STANDARD.encode(&raw);
+    Some(format!("data:{mime};base64,{b64}"))
+}
+
+async fn run_attach_files_to_chat(
+    app: &AppHandle,
+    state: &crate::AppState,
+    thread_id: &str,
+    request_id: &str,
+    args: &Value,
+) -> (String, Vec<String>) {
+    let canonical_home = match canonical_home_dir() {
+        Ok(h) => h,
+        Err(e) => return (e.into_json_string(), Vec::new()),
+    };
+
+    let max_files = args["max_files"].as_u64().unwrap_or(1).clamp(1, 4) as usize;
+    let mut target_paths: Vec<PathBuf> = Vec::new();
+
+    // 1. Explicit `file_paths` array if provided
+    if let Some(arr) = args["file_paths"].as_array().filter(|a| !a.is_empty()) {
+        for val in arr.iter().take(4) {
+            let Some(raw_p) = val.as_str().map(str::trim).filter(|s| !s.is_empty()) else {
+                continue;
+            };
+            match resolve_path_within_home(raw_p, &canonical_home) {
+                Ok(p) if p.is_file() => {
+                    if !target_paths.contains(&p) {
+                        target_paths.push(p);
+                    }
+                }
+                Ok(p) => {
+                    return (
+                        json!({ "error": format!("'{}' is not a regular file.", p.display()) })
+                            .to_string(),
+                        Vec::new(),
+                    );
+                }
+                Err(e) => return (e.into_json_string(), Vec::new()),
+            }
+        }
+    } else {
+        // 2. Natural search resolution inside $HOME (Downloads, Desktop, Documents or base_dir)
+        let raw_query = args["query"].as_str().unwrap_or("");
+        let raw_ext = args["extension"].as_str();
+        let raw_file_type = args["file_type"].as_str();
+        let (query_tokens, ext_filter, allowed_exts) =
+            resolve_query_and_category(raw_query, raw_ext, raw_file_type);
+
+        let cutoff_time = args["recent_days"]
+            .as_u64()
+            .or_else(|| args["recent_days"].as_f64().map(|d| d.ceil().max(0.0) as u64))
+            .map(|days| {
+                SystemTime::now()
+                    .checked_sub(Duration::from_secs(days.max(1).saturating_mul(86_400)))
+                    .unwrap_or(SystemTime::UNIX_EPOCH)
+            });
+
+        let search_roots: Vec<PathBuf> = match args["base_dir"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(explicit) => match resolve_path_within_home(explicit, &canonical_home) {
+                Ok(dir) if dir.is_dir() => vec![dir],
+                Ok(_) => {
+                    return (
+                        json!({ "error": format!("'{explicit}' is not a directory.") }).to_string(),
+                        Vec::new(),
+                    )
+                }
+                Err(e) => return (e.into_json_string(), Vec::new()),
+            },
+            None => {
+                let mut roots = Vec::new();
+                for sub in ["Downloads", "Desktop", "Documents"] {
+                    let c = canonical_home.join(sub);
+                    if let Ok(canon) = std::fs::canonicalize(&c) {
+                        if canon.starts_with(&canonical_home) && canon.is_dir() {
+                            roots.push(canon);
+                        }
+                    }
+                }
+                if roots.is_empty() {
+                    roots.push(canonical_home.clone());
+                }
+                roots
+            }
+        };
+
+        let home_clone = canonical_home.clone();
+        let candidates = tokio::task::spawn_blocking(move || {
+            let mut hits: Vec<(i64, PathBuf)> = Vec::new();
+            let mut visited = 0usize;
+
+            for root in &search_roots {
+                let mut stack = vec![(root.clone(), 0usize)];
+                while let Some((dir, depth)) = stack.pop() {
+                    if visited >= MAX_FILE_WALK_VISITED {
+                        break;
+                    }
+                    let Ok(rd) = std::fs::read_dir(&dir) else {
+                        continue;
+                    };
+                    for entry_res in rd {
+                        if visited >= MAX_FILE_WALK_VISITED {
+                            break;
+                        }
+                        let Ok(entry) = entry_res else { continue };
+                        visited += 1;
+                        let Ok(ft) = entry.file_type() else { continue };
+                        if ft.is_symlink() {
+                            continue;
+                        }
+                        let path = entry.path();
+                        if ft.is_dir() {
+                            if depth + 1 < MAX_FILE_WALK_DEPTH
+                                && !is_noisy_directory(&path, &home_clone, false)
+                            {
+                                stack.push((path, depth + 1));
+                            }
+                            continue;
+                        }
+                        if !ft.is_file() {
+                            continue;
+                        }
+                        let Ok(meta) = entry.metadata() else { continue };
+                        if let Some((_, _, epoch, _)) = file_matches_filters(
+                            &path,
+                            &meta,
+                            &query_tokens,
+                            ext_filter.as_deref(),
+                            allowed_exts,
+                            cutoff_time,
+                        ) {
+                            hits.push((epoch, path));
+                        }
+                    }
+                }
+            }
+            hits.sort_by(|a, b| b.0.cmp(&a.0));
+            hits.into_iter()
+                .take(max_files)
+                .map(|(_, p)| p)
+                .collect::<Vec<_>>()
+        })
+        .await
+        .unwrap_or_default();
+
+        target_paths = candidates;
+    }
+
+    if target_paths.is_empty() {
+        return (
+            json!({
+                "error": "no_matching_files",
+                "detail": "No matching local files were found in Downloads, Desktop, or Documents for those filters."
+            })
+            .to_string(),
+            Vec::new(),
+        );
+    }
+
+    let mut attached_docs = Vec::new();
+    let mut attached_names = Vec::new();
+    let mut visual_urls = Vec::new();
+    let mut attached_paths = Vec::new();
+    let mut errors = Vec::new();
+
+    for path in &target_paths {
+        let path_str = path.to_string_lossy().into_owned();
+        let ext = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+
+        match crate::rag::ingest_file_from_path(app, state, thread_id, &path_str).await {
+            Ok(doc) => {
+                attached_names.push(doc.file_name.clone());
+                attached_docs.push(doc);
+                attached_paths.push(path.clone());
+                if is_attachable_image_ext(&ext) && visual_urls.len() < 4 {
+                    if let Some(data_url) = render_local_image_for_vision(path).await {
+                        visual_urls.push(data_url);
+                    }
+                }
+            }
+            Err(err) => {
+                errors.push(json!({ "path": path_str, "error": err }));
+            }
+        }
+    }
+
+    if attached_docs.is_empty() {
+        return (
+            json!({
+                "error": "attach_failed",
+                "failures": errors
+            })
+            .to_string(),
+            Vec::new(),
+        );
+    }
+
+    // Notify React immediately so Sidebar Attachments, Topbar pill, Docs badge, and chat thumbnails update
+    let _ = app.emit(
+        "chat-attachments-changed",
+        ChatAttachmentsChangedPayload {
+            thread_id: thread_id.to_string(),
+            request_id: request_id.to_string(),
+            attached_names: attached_names.clone(),
+            preview_images: visual_urls.clone(),
+        },
+    );
+
+    // Emit 1-click Reveal in Finder / Explorer chips for the newly attached files
+    let chips: Vec<LocatedFileChip> = attached_paths
+        .iter()
+        .filter_map(|p| {
+            let meta = std::fs::metadata(p).ok()?;
+            let fname = p.file_name()?.to_str()?.to_string();
+            let (_, mod_str) =
+                format_system_time(meta.modified().unwrap_or(SystemTime::UNIX_EPOCH));
+            Some(LocatedFileChip {
+                file_name: fname,
+                path: strip_windows_verbatim_prefix(p)
+                    .to_string_lossy()
+                    .into_owned(),
+                display_path: display_home_path(p, &canonical_home),
+                size_bytes: meta.len(),
+                modified_at: Some(mod_str),
+            })
+        })
+        .collect();
+    emit_located_files(app, thread_id, request_id, chips);
+
+    // Optional instant RAG passage retrieval so the assistant can answer in the same turn
+    let mut retrieved_passages = Vec::new();
+    if let Some(q) = args["question"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        if let Ok(hits) =
+            crate::rag::search_thread_documents(app, state, thread_id, q, None, 5).await
+        {
+            retrieved_passages = hits
+                .into_iter()
+                .map(|h| {
+                    json!({
+                        "file_name": h.file_name,
+                        "page_number": h.page_number,
+                        "chunk_index": h.chunk_index,
+                        "content": h.content
+                    })
+                })
+                .collect();
+        }
+    }
+
+    let payload = json!({
+        "status": "attached",
+        "attached_count": attached_docs.len(),
+        "documents": attached_docs,
+        "vision_images_attached": visual_urls.len(),
+        "retrieved_passages": retrieved_passages,
+        "failures": errors
+    })
+    .to_string();
+
+    (payload, visual_urls)
 }
 
 struct SubprocessOutput {
@@ -3058,7 +3831,10 @@ fn split_shell_segments(cmd: &str) -> Result<Vec<String>, &'static str> {
                 }
                 // Ignore `2>&1` descriptor duplication; otherwise treat standalone `&` as unsafe for auto-run
                 let trimmed_end = current.trim_end();
-                if !(trimmed_end.ends_with('>') || trimmed_end.ends_with("2>") || trimmed_end.ends_with("1>")) {
+                if !(trimmed_end.ends_with('>')
+                    || trimmed_end.ends_with("2>")
+                    || trimmed_end.ends_with("1>"))
+                {
                     let seg = current.trim().to_string();
                     if !seg.is_empty() {
                         segments.push(seg);
@@ -3185,7 +3961,13 @@ fn check_hard_blocklist(cmd: &str) -> Option<&'static str> {
         }
         if matches!(
             prog.as_str(),
-            "dd" | "shutdown" | "reboot" | "halt" | "poweroff" | "diskpart" | "stop-computer" | "restart-computer"
+            "dd" | "shutdown"
+                | "reboot"
+                | "halt"
+                | "poweroff"
+                | "diskpart"
+                | "stop-computer"
+                | "restart-computer"
         ) {
             return Some("Destructive disk or system power commands are blocked.");
         }
@@ -3235,7 +4017,9 @@ fn check_hard_blocklist(cmd: &str) -> Option<&'static str> {
                         || cleaned == "."
                         || cleaned == ".."
                     {
-                        return Some("Recursive deletion of root, home, or parent directories is blocked.");
+                        return Some(
+                            "Recursive deletion of root, home, or parent directories is blocked.",
+                        );
                     }
                 }
             }
@@ -3331,12 +4115,9 @@ fn is_readonly_shell_command(cmd: &str) -> bool {
                         | "-fls"
                 )
             }),
-            "fd" => !args.iter().any(|a| {
-                matches!(
-                    a.as_str(),
-                    "-x" | "--exec" | "-X" | "--exec-batch"
-                )
-            }),
+            "fd" => !args
+                .iter()
+                .any(|a| matches!(a.as_str(), "-x" | "--exec" | "-X" | "--exec-batch")),
             "scutil" => {
                 !args.is_empty()
                     && !args.iter().any(|a| a == "--set")
@@ -3417,13 +4198,202 @@ fn is_readonly_shell_command(cmd: &str) -> bool {
     true
 }
 
-async fn run_terminal_command(thread_id: &str, request_id: &str, args: &Value) -> String {
+fn normalize_command_for_binding(cmd: &str) -> String {
+    cmd.trim().to_string()
+}
+
+struct ValidatedShellRun {
+    exit_code: Option<i32>,
+    output: String,
+    truncated: bool,
+    permission_denied: bool,
+    timed_out: bool,
+    raw_stderr: String,
+}
+
+async fn execute_validated_shell_command(
+    command_str: &str,
+    working_dir: &Path,
+    timeout_secs: u64,
+) -> Result<ValidatedShellRun, String> {
+    #[cfg(target_os = "macos")]
+    let mut cmd = {
+        let mut c = Command::new("/bin/zsh");
+        c.arg("-lc").arg(command_str);
+        c
+    };
+
+    #[cfg(all(unix, not(target_os = "macos")))]
+    let mut cmd = {
+        let mut c = Command::new("/bin/sh");
+        c.arg("-lc").arg(command_str);
+        c
+    };
+
+    #[cfg(target_os = "windows")]
+    let mut cmd = {
+        let mut c = Command::new("powershell.exe");
+        c.args(["-NoProfile", "-NonInteractive", "-Command", command_str]);
+        c
+    };
+
+    cmd.current_dir(working_dir);
+
+    let result = run_subprocess_bounded(cmd, Duration::from_secs(timeout_secs)).await?;
+    if result.timed_out {
+        return Ok(ValidatedShellRun {
+            exit_code: None,
+            output: format!("Command timed out after {timeout_secs} seconds and was terminated."),
+            truncated: false,
+            permission_denied: false,
+            timed_out: true,
+            raw_stderr: String::new(),
+        });
+    }
+
+    let has_tcc_denial = is_tcc_permission_text(&result.stderr);
+    let combined = match (result.stdout.is_empty(), result.stderr.is_empty()) {
+        (false, true) => result.stdout,
+        (true, false) => format!("[stderr]\n{}", result.stderr),
+        (false, false) => format!("{}\n\n[stderr]\n{}", result.stdout, result.stderr),
+        (true, true) => String::new(),
+    };
+
+    let total_chars = combined.chars().count();
+    let truncated = result.pipe_truncated || total_chars > MAX_TERMINAL_OUTPUT_CHARS;
+    let bounded_output = if total_chars > MAX_TERMINAL_OUTPUT_CHARS {
+        format!(
+            "{}\n...[output truncated]",
+            truncate_chars(&combined, MAX_TERMINAL_OUTPUT_CHARS)
+        )
+    } else {
+        combined
+    };
+
+    Ok(ValidatedShellRun {
+        exit_code: result.exit_code,
+        output: bounded_output,
+        truncated,
+        permission_denied: has_tcc_denial && result.exit_code != Some(0),
+        timed_out: false,
+        raw_stderr: result.stderr,
+    })
+}
+
+enum ConfirmationCheck {
+    Approved(String), // confirmation_id
+    NeedsPrompt {
+        confirmation_id: String,
+        expires_at_ms: i64,
+        mismatch_notice: Option<&'static str>,
+    },
+}
+
+fn check_or_stage_terminal_confirmation(
+    thread_id: &str,
+    request_id: &str,
+    command_str: &str,
+    working_dir: &Path,
+    reason: &str,
+    timeout_secs: u64,
+    confirmed_arg: bool,
+) -> ConfirmationCheck {
+    let normalized_cmd = normalize_command_for_binding(command_str);
+    let now = Instant::now();
+    let mut map = pending_confirmations()
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+
+    let mut mismatch_notice: Option<&'static str> = None;
+
+    if confirmed_arg {
+        enum PriorMatch {
+            SameTurn(String),
+            Expired,
+            Approved(String),
+            Drifted,
+        }
+
+        let outcome = map.get(thread_id).map(|existing| {
+            if existing.request_id == request_id {
+                PriorMatch::SameTurn(existing.confirmation_id.clone())
+            } else if now > existing.expires_at {
+                PriorMatch::Expired
+            } else if existing.command == normalized_cmd && existing.working_dir == working_dir {
+                PriorMatch::Approved(existing.confirmation_id.clone())
+            } else {
+                PriorMatch::Drifted
+            }
+        });
+
+        match outcome {
+            Some(PriorMatch::SameTurn(cid)) => {
+                return ConfirmationCheck::NeedsPrompt {
+                    confirmation_id: cid,
+                    expires_at_ms: Utc::now().timestamp_millis()
+                        + (TERMINAL_CONFIRM_TTL_SECS as i64 * 1000),
+                    mismatch_notice: None,
+                };
+            }
+            Some(PriorMatch::Expired) => {
+                map.remove(thread_id);
+                mismatch_notice = Some(
+                    "Previous confirmation expired. Ask the user to confirm this command again.",
+                );
+            }
+            Some(PriorMatch::Approved(cid)) => {
+                map.remove(thread_id);
+                return ConfirmationCheck::Approved(cid);
+            }
+            Some(PriorMatch::Drifted) => {
+                mismatch_notice = Some(
+                    "Command or working_dir differed from the previously proposed command; ask the user to confirm this exact updated command.",
+                );
+            }
+            None => {}
+        }
+    }
+
+    let confirmation_id = format!(
+        "confirm_{}",
+        NEXT_CONFIRM_ID.fetch_add(1, Ordering::SeqCst)
+    );
+    let expires_at = now + Duration::from_secs(TERMINAL_CONFIRM_TTL_SECS);
+    let expires_at_ms = Utc::now().timestamp_millis() + (TERMINAL_CONFIRM_TTL_SECS as i64 * 1000);
+
+    map.insert(
+        thread_id.to_string(),
+        PendingTerminalCommand {
+            confirmation_id: confirmation_id.clone(),
+            thread_id: thread_id.to_string(),
+            request_id: request_id.to_string(),
+            command: normalized_cmd,
+            working_dir: working_dir.to_path_buf(),
+            reason: reason.to_string(),
+            timeout_secs,
+            expires_at,
+        },
+    );
+
+    ConfirmationCheck::NeedsPrompt {
+        confirmation_id,
+        expires_at_ms,
+        mismatch_notice,
+    }
+}
+
+async fn run_terminal_command(
+    app: &AppHandle,
+    thread_id: &str,
+    request_id: &str,
+    args: &Value,
+) -> String {
     let command_str = args["command"].as_str().unwrap_or("").trim();
     let reason = args["reason"]
         .as_str()
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .unwrap_or("Inspect system state");
+        .unwrap_or("Run local command");
 
     if command_str.is_empty() {
         return json!({ "error": "Parameter 'command' cannot be empty." }).to_string();
@@ -3460,130 +4430,258 @@ async fn run_terminal_command(thread_id: &str, request_id: &str, args: &Value) -
         None => canonical_home.clone(),
     };
 
+    let timeout_secs = args["timeout_secs"].as_u64().unwrap_or(10).clamp(1, 25);
     let is_read_only = is_readonly_shell_command(command_str);
     let confirmed_arg = args["confirmed"].as_bool().unwrap_or(false);
+    let display_wd = display_home_path(&working_dir, &canonical_home);
+    let clean_wd_str = strip_windows_verbatim_prefix(&working_dir)
+        .to_string_lossy()
+        .into_owned();
+
+    let mut approved_cid: Option<String> = None;
 
     if !is_read_only {
-        // Two-turn confirmation gate: `confirmed: true` is only honored if a confirmation prompt
-        // was already returned to the user in a PREVIOUS request on this thread.
-        let approved_from_prior_turn = if confirmed_arg {
-            let mut map = pending_confirmations()
-                .lock()
-                .unwrap_or_else(|p| p.into_inner());
-            match map.get(thread_id) {
-                Some(proposed_req_id) if proposed_req_id != request_id => {
-                    map.remove(thread_id);
-                    true
-                }
-                _ => false,
+        match check_or_stage_terminal_confirmation(
+            thread_id,
+            request_id,
+            command_str,
+            &working_dir,
+            reason,
+            timeout_secs,
+            confirmed_arg,
+        ) {
+            ConfirmationCheck::Approved(cid) => {
+                approved_cid = Some(cid);
             }
-        } else {
-            false
-        };
+            ConfirmationCheck::NeedsPrompt {
+                confirmation_id,
+                expires_at_ms,
+                mismatch_notice,
+            } => {
+                let _ = app.emit(
+                    "terminal-confirmation-requested",
+                    TerminalConfirmationPayload {
+                        confirmation_id: confirmation_id.clone(),
+                        thread_id: thread_id.to_string(),
+                        request_id: request_id.to_string(),
+                        command: command_str.to_string(),
+                        working_dir: clean_wd_str.clone(),
+                        display_working_dir: display_wd,
+                        reason: reason.to_string(),
+                        expires_at_ms,
+                    },
+                );
 
-        if !approved_from_prior_turn {
-            if let Ok(mut map) = pending_confirmations().lock() {
-                map.entry(thread_id.to_string())
-                    .or_insert_with(|| request_id.to_string());
+                let instruction = mismatch_notice.unwrap_or(
+                    "Do not execute yet. An Approve/Cancel confirmation card is now shown to the user. Briefly explain the command and wait for the user to click Approve or reply with confirmation.",
+                );
+
+                return json!({
+                    "needs_confirmation": true,
+                    "confirmation_id": confirmation_id,
+                    "command": command_str,
+                    "working_dir": clean_wd_str,
+                    "reason": reason,
+                    "instruction": instruction
+                })
+                .to_string();
             }
-            return json!({
-                "needs_confirmation": true,
-                "command": command_str,
-                "working_dir": working_dir.to_string_lossy(),
-                "reason": reason,
-                "instruction": "Do not execute yet. Ask the user to confirm this action first, and call `run_terminal_command` with `confirmed: true` only after they approve in their next message."
-            })
-            .to_string();
         }
     }
 
-    let timeout_secs = args["timeout_secs"].as_u64().unwrap_or(10).clamp(1, 25);
-
-    #[cfg(target_os = "macos")]
-    let mut cmd = {
-        let mut c = Command::new("/bin/zsh");
-        c.arg("-lc").arg(command_str);
-        c
-    };
-
-    #[cfg(all(unix, not(target_os = "macos")))]
-    let mut cmd = {
-        let mut c = Command::new("/bin/sh");
-        c.arg("-lc").arg(command_str);
-        c
-    };
-
-    #[cfg(target_os = "windows")]
-    let mut cmd = {
-        let mut c = Command::new("powershell.exe");
-        c.args(["-NoProfile", "-NonInteractive", "-Command", command_str]);
-        c
-    };
-
-    cmd.current_dir(&working_dir);
-
-    let result = match run_subprocess_bounded(cmd, Duration::from_secs(timeout_secs)).await {
+    let exec = match execute_validated_shell_command(command_str, &working_dir, timeout_secs).await
+    {
         Ok(r) => r,
         Err(e) => {
+            if let Some(cid) = approved_cid {
+                let _ = app.emit(
+                    "terminal-confirmation-resolved",
+                    TerminalConfirmationResolvedPayload {
+                        confirmation_id: cid,
+                        thread_id: thread_id.to_string(),
+                        status: "failed".into(),
+                        exit_code: None,
+                        output: None,
+                        error: Some(e.clone()),
+                    },
+                );
+            }
             if is_tcc_permission_text(&e) {
-                return json!({
-                    "error": "permission_denied",
-                    "detail": e
-                })
-                .to_string();
+                return json!({ "error": "permission_denied", "detail": e }).to_string();
             }
             return json!({ "error": e }).to_string();
         }
     };
 
-    if result.timed_out {
+    if let Some(cid) = approved_cid {
+        let ok_status = !exec.timed_out && !exec.permission_denied && exec.exit_code == Some(0);
+        let _ = app.emit(
+            "terminal-confirmation-resolved",
+            TerminalConfirmationResolvedPayload {
+                confirmation_id: cid,
+                thread_id: thread_id.to_string(),
+                status: if ok_status { "approved" } else { "failed" }.into(),
+                exit_code: exec.exit_code,
+                output: Some(exec.output.clone()),
+                error: if exec.timed_out {
+                    Some(exec.output.clone())
+                } else if exec.permission_denied {
+                    Some("Blocked by OS privacy permissions.".into())
+                } else {
+                    None
+                },
+            },
+        );
+    }
+
+    if exec.timed_out {
         return json!({
             "error": "timeout",
-            "detail": format!("Command timed out after {timeout_secs} seconds and was terminated.")
+            "detail": exec.output
         })
         .to_string();
     }
 
-    // Classify macOS TCC / permission blocks cleanly so the assistant reports them instead of looping
-    let has_tcc_denial = is_tcc_permission_text(&result.stderr);
-    if has_tcc_denial && result.stdout.is_empty() && result.exit_code != Some(0) {
+    if exec.permission_denied && exec.output.starts_with("[stderr]") {
         return json!({
             "error": "permission_denied",
             "detail": format!(
                 "System privacy permissions blocked this command: {}",
-                truncate_chars(&result.stderr, 600)
+                truncate_chars(&exec.raw_stderr, 600)
             ),
-            "exit_code": result.exit_code
+            "exit_code": exec.exit_code
         })
         .to_string();
     }
 
-    let combined = match (result.stdout.is_empty(), result.stderr.is_empty()) {
-        (false, true) => result.stdout,
-        (true, false) => format!("[stderr]\n{}", result.stderr),
-        (false, false) => format!("{}\n\n[stderr]\n{}", result.stdout, result.stderr),
-        (true, true) => String::new(),
-    };
-
-    let total_chars = combined.chars().count();
-    let truncated = result.pipe_truncated || total_chars > MAX_TERMINAL_OUTPUT_CHARS;
-    let bounded_output = if total_chars > MAX_TERMINAL_OUTPUT_CHARS {
-        format!(
-            "{}\n...[output truncated]",
-            truncate_chars(&combined, MAX_TERMINAL_OUTPUT_CHARS)
-        )
-    } else {
-        combined
-    };
-
     json!({
-        "exit_code": result.exit_code,
-        "working_dir": working_dir.to_string_lossy(),
-        "truncated": truncated,
-        "partial_permission_denied": has_tcc_denial,
-        "output": bounded_output
+        "exit_code": exec.exit_code,
+        "working_dir": clean_wd_str,
+        "truncated": exec.truncated,
+        "partial_permission_denied": exec.permission_denied,
+        "output": exec.output
     })
     .to_string()
+}
+
+#[tauri::command]
+pub async fn approve_terminal_command(
+    app: AppHandle,
+    thread_id: String,
+    confirmation_id: String,
+) -> Result<TerminalExecutionResult, String> {
+    let entry = {
+        let mut map = pending_confirmations()
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let matches_id = map
+            .get(&thread_id)
+            .map(|p| p.confirmation_id == confirmation_id)
+            .unwrap_or(false);
+        if matches_id {
+            map.remove(&thread_id).unwrap()
+        } else {
+            return Err(
+                "This confirmation request is no longer active (it may have already run or been superseded)."
+                    .into(),
+            );
+        }
+    };
+
+    if Instant::now() > entry.expires_at {
+        let _ = app.emit(
+            "terminal-confirmation-resolved",
+            TerminalConfirmationResolvedPayload {
+                confirmation_id: entry.confirmation_id,
+                thread_id: entry.thread_id,
+                status: "expired".into(),
+                exit_code: None,
+                output: None,
+                error: Some("Confirmation expired after 10 minutes.".into()),
+            },
+        );
+        return Err("Confirmation expired. Ask the assistant to propose the action again.".into());
+    }
+
+    if let Some(blocked) = check_hard_blocklist(&entry.command) {
+        return Err(format!("Blocked command: {blocked}"));
+    }
+
+    let canonical_home = canonical_home_dir().map_err(|e| match e {
+        HomePathError::PermissionDenied(d) | HomePathError::Invalid(d) => d,
+    })?;
+    if !entry.working_dir.starts_with(&canonical_home) || !entry.working_dir.is_dir() {
+        return Err("Working directory is invalid or outside $HOME.".into());
+    }
+
+    let display_wd = display_home_path(&entry.working_dir, &canonical_home);
+    let exec =
+        execute_validated_shell_command(&entry.command, &entry.working_dir, entry.timeout_secs)
+            .await?;
+
+    let succeeded = !exec.timed_out && !exec.permission_denied && exec.exit_code == Some(0);
+    let _ = app.emit(
+        "terminal-confirmation-resolved",
+        TerminalConfirmationResolvedPayload {
+            confirmation_id: entry.confirmation_id.clone(),
+            thread_id: entry.thread_id.clone(),
+            status: if succeeded { "approved" } else { "failed" }.into(),
+            exit_code: exec.exit_code,
+            output: Some(exec.output.clone()),
+            error: if exec.timed_out {
+                Some(exec.output.clone())
+            } else if exec.permission_denied {
+                Some("Blocked by OS privacy permissions.".into())
+            } else {
+                None
+            },
+        },
+    );
+
+    Ok(TerminalExecutionResult {
+        confirmation_id: entry.confirmation_id,
+        thread_id: entry.thread_id,
+        command: entry.command,
+        display_working_dir: display_wd,
+        exit_code: exec.exit_code,
+        output: exec.output,
+        truncated: exec.truncated,
+        permission_denied: exec.permission_denied,
+        timed_out: exec.timed_out,
+    })
+}
+
+#[tauri::command]
+pub async fn cancel_terminal_command(
+    app: AppHandle,
+    thread_id: String,
+    confirmation_id: String,
+) -> Result<(), String> {
+    {
+        let mut map = pending_confirmations()
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let matches_id = map
+            .get(&thread_id)
+            .map(|p| p.confirmation_id == confirmation_id)
+            .unwrap_or(false);
+        if matches_id {
+            map.remove(&thread_id);
+        }
+    }
+
+    let _ = app.emit(
+        "terminal-confirmation-resolved",
+        TerminalConfirmationResolvedPayload {
+            confirmation_id,
+            thread_id,
+            status: "cancelled".into(),
+            exit_code: None,
+            output: None,
+            error: None,
+        },
+    );
+    Ok(())
 }
 
 #[cfg(test)]
@@ -3616,19 +4714,29 @@ mod system_tools_tests {
         assert!(is_readonly_shell_command("ps aux | head -n 5"));
         assert!(is_readonly_shell_command("lsof -i :38080"));
         assert!(is_readonly_shell_command("scutil --dns"));
-        assert!(is_readonly_shell_command("defaults read com.apple.dock autohide"));
+        assert!(is_readonly_shell_command(
+            "defaults read com.apple.dock autohide"
+        ));
         assert!(is_readonly_shell_command("brew list"));
-        assert!(is_readonly_shell_command("system_profiler SPSoftwareDataType -detailLevel mini"));
+        assert!(is_readonly_shell_command(
+            "system_profiler SPSoftwareDataType -detailLevel mini"
+        ));
         assert!(is_readonly_shell_command("git status && git log -n 3"));
 
         // Mutating or open commands must be gated behind confirmation
-        assert!(!is_readonly_shell_command("mv ~/Downloads/notes.txt ~/Desktop/"));
+        assert!(!is_readonly_shell_command(
+            "mv ~/Downloads/notes.txt ~/Desktop/"
+        ));
         assert!(!is_readonly_shell_command("cp a.txt b.txt"));
         assert!(!is_readonly_shell_command("mkdir ~/Desktop/NewFolder"));
         assert!(!is_readonly_shell_command("rm ~/Downloads/old.zip"));
         assert!(!is_readonly_shell_command("open ~/Downloads/report.pdf"));
-        assert!(!is_readonly_shell_command("defaults write com.apple.dock autohide -bool true"));
-        assert!(!is_readonly_shell_command("find ~/Downloads -name '*.tmp' -delete"));
+        assert!(!is_readonly_shell_command(
+            "defaults write com.apple.dock autohide -bool true"
+        ));
+        assert!(!is_readonly_shell_command(
+            "find ~/Downloads -name '*.tmp' -delete"
+        ));
         assert!(!is_readonly_shell_command("ls ~/Downloads > files.txt"));
         assert!(!is_readonly_shell_command("echo $(whoami)"));
     }
@@ -3656,374 +4764,106 @@ mod system_tools_tests {
         assert_eq!(find_label, "Searching Downloads for \"invoice\"...");
     }
 
-    #[tokio::test]
-    async fn confirmation_gate_blocks_same_turn_self_approval() {
-        let args_unconfirmed = json!({
-            "command": "mkdir ~/Desktop/__local_desk_test_never_created__",
-            "reason": "create test folder",
-            "confirmed": true
-        });
-        // Even if the model passes confirmed=true on the first turn, no prior request proposed it
-        let first_turn = run_terminal_command("thread_test_1", "req_turn_1", &args_unconfirmed).await;
-        let parsed: Value = serde_json::from_str(&first_turn).unwrap();
-        assert_eq!(parsed["needs_confirmation"], json!(true));
-
-        // Retrying inside the SAME request_id also stays gated
-        let same_turn_retry =
-            run_terminal_command("thread_test_1", "req_turn_1", &args_unconfirmed).await;
-        let parsed_retry: Value = serde_json::from_str(&same_turn_retry).unwrap();
-        assert_eq!(parsed_retry["needs_confirmation"], json!(true));
-    }
-}
-
-fn is_attachable_image_ext(ext: &str) -> bool {
-    matches!(
-        ext,
-        "png" | "jpg" | "jpeg" | "webp" | "heic" | "heif" | "tiff" | "tif" | "bmp"
-    )
-}
-
-fn category_extensions(kind: &str) -> Option<&'static [&'static str]> {
-    match kind.trim().to_ascii_lowercase().as_str() {
-        "image" | "images" | "photo" | "photos" | "picture" | "pictures" | "screenshot"
-        | "screenshots" => Some(&[
-            "png", "jpg", "jpeg", "webp", "heic", "heif", "bmp", "tiff", "tif",
-        ]),
-        "pdf" | "pdfs" => Some(&["pdf"]),
-        "document" | "documents" | "doc" | "docs" => {
-            Some(&["pdf", "docx", "txt", "md", "markdown", "csv", "tsv", "json", "html", "htm"])
-        }
-        "code" => Some(&[
-            "rs", "py", "js", "ts", "tsx", "jsx", "c", "cpp", "h", "hpp", "m", "swift", "go",
-            "java", "rb", "php", "sql", "sh", "css", "yaml", "yml", "toml", "xml",
-        ]),
-        _ => None,
-    }
-}
-
-/// Converts and downscales a local image (`PNG`, `JPG`, `WEBP`, `HEIC`, `TIFF`, `BMP`)
-/// into a max-1280px `data:image/jpeg;base64,...` URL for Gemma 4 Vision & chat thumbnails.
-async fn render_local_image_for_vision(canonical_path: &Path) -> Option<String> {
-    #[cfg(target_os = "macos")]
-    {
-        let seq = NEXT_WEBVIEW_ID.fetch_add(1, Ordering::SeqCst);
-        let tmp_jpg = std::env::temp_dir().join(format!(
-            "local_desk_attach_{}_{}.jpg",
-            std::process::id(),
-            seq
-        ));
-
-        let mut cmd = Command::new("/usr/bin/sips");
-        cmd.args(["-s", "format", "jpeg", "-s", "formatOptions", "82", "-Z", "1280"])
-            .arg(canonical_path)
-            .arg("--out")
-            .arg(&tmp_jpg);
-
-        let converted = run_subprocess_bounded(cmd, Duration::from_secs(6)).await.ok();
-        let bytes = fs::read(&tmp_jpg).await.ok();
-        let _ = fs::remove_file(&tmp_jpg).await;
-
-        if converted.map(|r| !r.timed_out).unwrap_or(false) {
-            if let Some(jpeg) = bytes.filter(|b| b.len() > 2 && b[0] == 0xFF && b[1] == 0xD8) {
-                let b64 = base64::engine::general_purpose::STANDARD.encode(&jpeg);
-                return Some(format!("data:image/jpeg;base64,{b64}"));
-            }
-        }
+    #[test]
+    fn category_inference_matches_image_queries() {
+        let (tokens, ext, allowed) =
+            resolve_query_and_category("some downloaded images this week", None, None);
+        assert!(tokens.is_empty());
+        assert!(ext.is_none());
+        let exts = allowed.expect("inferred image extensions");
+        assert!(exts.contains(&"png"));
+        assert!(exts.contains(&"heic"));
     }
 
-    // Fallback for standard web-decodable formats under 4 MB on Windows/Linux (or if sips failed)
-    let ext = canonical_path
-        .extension()
-        .and_then(|e| e.to_str())
-        .unwrap_or("")
-        .to_ascii_lowercase();
-    let mime = match ext.as_str() {
-        "jpg" | "jpeg" => "image/jpeg",
-        "png" => "image/png",
-        "webp" => "image/webp",
-        "bmp" => "image/bmp",
-        _ => return None,
-    };
-    let raw = fs::read(canonical_path).await.ok()?;
-    if raw.is_empty() || raw.len() > 4 * 1024 * 1024 {
-        return None;
-    }
-    let b64 = base64::engine::general_purpose::STANDARD.encode(&raw);
-    Some(format!("data:{mime};base64,{b64}"))
-}
+    #[test]
+    fn confirmation_gate_enforces_exact_payload_binding_and_turn_separation() {
+        let wd = std::env::temp_dir();
 
-async fn run_attach_files_to_chat(
-    app: &AppHandle,
-    state: &crate::AppState,
-    thread_id: &str,
-    request_id: &str,
-    args: &Value,
-) -> (String, Vec<String>) {
-    let canonical_home = match canonical_home_dir() {
-        Ok(h) => h,
-        Err(e) => return (e.into_json_string(), Vec::new()),
-    };
+        // Turn 1: even if confirmed=true is passed prematurely, no prior turn staged it
+        let first = check_or_stage_terminal_confirmation(
+            "thread_p0",
+            "req_1",
+            "mkdir test_alpha",
+            &wd,
+            "create alpha",
+            10,
+            true,
+        );
+        assert!(matches!(first, ConfirmationCheck::NeedsPrompt { .. }));
 
-    let max_files = args["max_files"].as_u64().unwrap_or(1).clamp(1, 4) as usize;
-    let mut target_paths: Vec<PathBuf> = Vec::new();
+        // Same request_id retry stays gated
+        let same_turn = check_or_stage_terminal_confirmation(
+            "thread_p0",
+            "req_1",
+            "mkdir test_alpha",
+            &wd,
+            "create alpha",
+            10,
+            true,
+        );
+        assert!(matches!(same_turn, ConfirmationCheck::NeedsPrompt { .. }));
 
-    // 1. Explicit `file_paths` array if provided
-    if let Some(arr) = args["file_paths"].as_array().filter(|a| !a.is_empty()) {
-        for val in arr.iter().take(4) {
-            let Some(raw_p) = val.as_str().map(str::trim).filter(|s| !s.is_empty()) else {
-                continue;
-            };
-            match resolve_path_within_home(raw_p, &canonical_home) {
-                Ok(p) if p.is_file() => {
-                    if !target_paths.contains(&p) {
-                        target_paths.push(p);
-                    }
-                }
-                Ok(p) => {
-                    return (
-                        json!({ "error": format!("'{}' is not a regular file.", p.display()) })
-                            .to_string(),
-                        Vec::new(),
-                    );
-                }
-                Err(e) => return (e.into_json_string(), Vec::new()),
-            }
-        }
-    } else {
-        // 2. Natural search resolution inside $HOME (Downloads, Desktop, Documents or base_dir)
-        let raw_query = args["query"].as_str().unwrap_or("");
-        let raw_ext = args["extension"].as_str();
-        let (mut query_tokens, ext_filter) = parse_query_tokens_and_ext(raw_query, raw_ext);
-        let mut allowed_exts = args["file_type"].as_str().and_then(category_extensions);
-
-        if allowed_exts.is_none() && ext_filter.is_none() && !query_tokens.is_empty() {
-            let meaningful: Vec<&str> = query_tokens
-                .iter()
-                .map(String::as_str)
-                .filter(|w| {
-                    !matches!(
-                        *w,
-                        "attach" | "add" | "upload" | "open" | "my" | "the" | "some" | "latest"
-                            | "recent" | "recently" | "downloaded" | "download" | "downloads"
-                            | "this" | "week" | "today" | "yesterday" | "file" | "files"
-                    )
-                })
-                .collect();
-            if meaningful.len() == 1 {
-                if let Some(inferred) = category_extensions(meaningful[0]) {
-                    allowed_exts = Some(inferred);
-                    query_tokens.clear();
-                }
+        // Turn 2 with a modified command payload MUST NOT be approved; it stages the altered command instead
+        let drifted = check_or_stage_terminal_confirmation(
+            "thread_p0",
+            "req_2",
+            "mkdir test_beta",
+            &wd,
+            "create beta",
+            10,
+            true,
+        );
+        match drifted {
+            ConfirmationCheck::NeedsPrompt {
+                mismatch_notice, ..
+            } => assert!(mismatch_notice.is_some()),
+            ConfirmationCheck::Approved(_) => {
+                panic!("Drifted command payload must not be approved")
             }
         }
 
-        let cutoff_time = args["recent_days"]
-            .as_u64()
-            .or_else(|| args["recent_days"].as_f64().map(|d| d.ceil().max(0.0) as u64))
-            .map(|days| {
-                SystemTime::now()
-                    .checked_sub(Duration::from_secs(days.max(1).saturating_mul(86_400)))
-                    .unwrap_or(SystemTime::UNIX_EPOCH)
-            });
+        // Turn 3 matching the exact newly staged payload ("mkdir test_beta") + working_dir succeeds
+        let approved = check_or_stage_terminal_confirmation(
+            "thread_p0",
+            "req_3",
+            "  mkdir test_beta  ",
+            &wd,
+            "create beta",
+            10,
+            true,
+        );
+        assert!(matches!(approved, ConfirmationCheck::Approved(_)));
+    }
 
-        let search_roots: Vec<PathBuf> = match args["base_dir"]
-            .as_str()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            Some(explicit) => match resolve_path_within_home(explicit, &canonical_home) {
-                Ok(dir) if dir.is_dir() => vec![dir],
-                Ok(_) => {
-                    return (
-                        json!({ "error": format!("'{explicit}' is not a directory.") }).to_string(),
-                        Vec::new(),
-                    )
-                }
-                Err(e) => return (e.into_json_string(), Vec::new()),
+    #[test]
+    fn assistant_config_preserves_legacy_searxng_and_applies_patches() {
+        let legacy_json = r#"{ "searxngUrl": "https://search.example.org" }"#;
+        let cfg: AssistantConfig = serde_json::from_str(legacy_json).unwrap();
+        assert_eq!(
+            cfg.searxng_url.as_deref(),
+            Some("https://search.example.org")
+        );
+        assert!(cfg.allow_online_tools);
+        assert_eq!(cfg.assistant_mode, "everyday");
+        assert_eq!(cfg.language_code, "ENG");
+        assert_eq!(cfg.user_name, None);
+
+        let updated = apply_preferences_patch(
+            cfg,
+            AssistantPreferencesPatch {
+                allow_online_tools: Some(false),
+                assistant_mode: Some("detailed".into()),
+                language_code: Some("hin".into()),
+                user_name: Some("  Aarav  ".into()),
             },
-            None => {
-                let mut roots = Vec::new();
-                for sub in ["Downloads", "Desktop", "Documents"] {
-                    let c = canonical_home.join(sub);
-                    if let Ok(canon) = std::fs::canonicalize(&c) {
-                        if canon.starts_with(&canonical_home) && canon.is_dir() {
-                            roots.push(canon);
-                        }
-                    }
-                }
-                if roots.is_empty() {
-                    roots.push(canonical_home.clone());
-                }
-                roots
-            }
-        };
-
-        let home_clone = canonical_home.clone();
-        let candidates = tokio::task::spawn_blocking(move || {
-            let mut hits: Vec<(i64, PathBuf)> = Vec::new();
-            let mut visited = 0usize;
-
-            for root in &search_roots {
-                let mut stack = vec![(root.clone(), 0usize)];
-                while let Some((dir, depth)) = stack.pop() {
-                    if visited >= MAX_FILE_WALK_VISITED {
-                        break;
-                    }
-                    let Ok(rd) = std::fs::read_dir(&dir) else {
-                        continue;
-                    };
-                    for entry_res in rd {
-                        if visited >= MAX_FILE_WALK_VISITED {
-                            break;
-                        }
-                        let Ok(entry) = entry_res else { continue };
-                        visited += 1;
-                        let Ok(ft) = entry.file_type() else { continue };
-                        if ft.is_symlink() {
-                            continue;
-                        }
-                        let path = entry.path();
-                        if ft.is_dir() {
-                            if depth + 1 < MAX_FILE_WALK_DEPTH
-                                && !is_noisy_directory(&path, &home_clone, false)
-                            {
-                                stack.push((path, depth + 1));
-                            }
-                            continue;
-                        }
-                        if !ft.is_file() {
-                            continue;
-                        }
-                        if let Some(allowed) = allowed_exts {
-                            let actual_ext = path
-                                .extension()
-                                .and_then(|e| e.to_str())
-                                .unwrap_or("")
-                                .to_ascii_lowercase();
-                            if !allowed.iter().any(|cand| *cand == actual_ext) {
-                                continue;
-                            }
-                        }
-                        let Ok(meta) = entry.metadata() else { continue };
-                        if let Some((_, _, epoch, _)) = file_matches_filters(
-                            &path,
-                            &meta,
-                            &query_tokens,
-                            ext_filter.as_deref(),
-                            cutoff_time,
-                        ) {
-                            hits.push((epoch, path));
-                        }
-                    }
-                }
-            }
-            hits.sort_by(|a, b| b.0.cmp(&a.0));
-            hits.into_iter()
-                .take(max_files)
-                .map(|(_, p)| p)
-                .collect::<Vec<_>>()
-        })
-        .await
-        .unwrap_or_default();
-
-        target_paths = candidates;
-    }
-
-    if target_paths.is_empty() {
-        return (
-            json!({
-                "error": "no_matching_files",
-                "detail": "No matching local files were found in Downloads, Desktop, or Documents for those filters."
-            })
-            .to_string(),
-            Vec::new(),
         );
-    }
-
-    let mut attached_docs = Vec::new();
-    let mut attached_names = Vec::new();
-    let mut visual_urls = Vec::new();
-    let mut errors = Vec::new();
-
-    for path in &target_paths {
-        let path_str = path.to_string_lossy().into_owned();
-        let ext = path
-            .extension()
-            .and_then(|e| e.to_str())
-            .unwrap_or("")
-            .to_ascii_lowercase();
-
-        match crate::rag::ingest_file_from_path(app, state, thread_id, &path_str).await {
-            Ok(doc) => {
-                attached_names.push(doc.file_name.clone());
-                attached_docs.push(doc);
-                if is_attachable_image_ext(&ext) && visual_urls.len() < 4 {
-                    if let Some(data_url) = render_local_image_for_vision(path).await {
-                        visual_urls.push(data_url);
-                    }
-                }
-            }
-            Err(err) => {
-                errors.push(json!({ "path": path_str, "error": err }));
-            }
-        }
-    }
-
-    if attached_docs.is_empty() {
-        return (
-            json!({
-                "error": "attach_failed",
-                "failures": errors
-            })
-            .to_string(),
-            Vec::new(),
+        assert_eq!(
+            updated.searxng_url.as_deref(),
+            Some("https://search.example.org")
         );
+        assert!(!updated.allow_online_tools);
+        assert_eq!(updated.assistant_mode, "detailed");
+        assert_eq!(updated.language_code, "HIN");
+        assert_eq!(updated.user_name.as_deref(), Some("Aarav"));
     }
-
-    // Notify React immediately so Sidebar Attachments, Topbar pill, Docs badge, and chat thumbnails update
-    let _ = app.emit(
-        "chat-attachments-changed",
-        ChatAttachmentsChangedPayload {
-            thread_id: thread_id.to_string(),
-            request_id: request_id.to_string(),
-            attached_names: attached_names.clone(),
-            preview_images: visual_urls.clone(),
-        },
-    );
-
-    // Optional instant RAG passage retrieval so the assistant can answer in the same turn
-    let mut retrieved_passages = Vec::new();
-    if let Some(q) = args["question"]
-        .as_str()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        if let Ok(hits) =
-            crate::rag::search_thread_documents(app, state, thread_id, q, None, 5).await
-        {
-            retrieved_passages = hits
-                .into_iter()
-                .map(|h| {
-                    json!({
-                        "file_name": h.file_name,
-                        "page_number": h.page_number,
-                        "chunk_index": h.chunk_index,
-                        "content": h.content
-                    })
-                })
-                .collect();
-        }
-    }
-
-    let payload = json!({
-        "status": "attached",
-        "attached_count": attached_docs.len(),
-        "documents": attached_docs,
-        "vision_images_attached": visual_urls.len(),
-        "retrieved_passages": retrieved_passages,
-        "failures": errors
-    })
-    .to_string();
-
-    (payload, visual_urls)
 }

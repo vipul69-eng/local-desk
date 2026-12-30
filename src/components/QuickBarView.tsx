@@ -23,6 +23,7 @@ import type {
   ToolActivityPayload,
   UiChatMessage,
 } from "../types";
+import {formatSafeToolBadgeLabel} from '../lib/toolHygiene';
 import { ActivitySteps, TypingDots } from "./ActivitySteps";
 import { MarkdownMessage } from "./MarkdownMessage";
 import { SpeechSetupBanner } from "./SpeechSetupBanner";
@@ -675,10 +676,11 @@ export function QuickBarView() {
   const hasStreamingText = Boolean(
     isStreaming && lastMsg?.role === "assistant" && lastMsg.content.length > 0
   );
-  const activeToolLabel =
+  const rawToolLabel =
     isStreaming && lastMsg?.role === "assistant"
       ? lastMsg.toolSteps?.find((s) => s.status === "running")?.label ?? null
       : null;
+  const activeToolLabel = rawToolLabel ? formatSafeToolBadgeLabel(rawToolLabel) : null;
 
   const voice = useLocalVoice({
     windowLabel: "quick-bar",
@@ -1796,9 +1798,20 @@ export function QuickBarView() {
                     </div>
                   )}
 
-                  {m.role === "assistant" && m.toolSteps && m.toolSteps.length > 0 && (
-                    <ActivitySteps steps={m.toolSteps} active={isStreaming && isLast} />
-                  )}
+              {m.role === "assistant" && m.toolSteps && m.toolSteps.length > 0 && (
+                <div className="quickbar-tools" data-tts-ignore="true">
+                  {m.toolSteps.map((s) => (
+                    <span key={s.stepId} className="quickbar-tool-pill">
+                      {s.status === "done" ? (
+                        <QuickBarIcon name="check" size={13} />
+                      ) : (
+                        <QuickBarIcon name="loading" size={13} className="quickbar-icon-spin" />
+                      )}
+                      <span>{formatSafeToolBadgeLabel(s.label)}</span>
+                    </span>
+                  ))}
+                </div>
+              )}
 
                   {m.role === "user" ? (
                     <div className="quickbar-user-bubble">{m.content}</div>

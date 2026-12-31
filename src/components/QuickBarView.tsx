@@ -22,7 +22,13 @@ import type {
   StoredChatThread,
   ToolActivityPayload,
   UiChatMessage,
+  AssistantConfig,
+  ChatFilesLocatedPayload,
+  TerminalConfirmationPayload,
+  TerminalConfirmationResolvedPayload,
+  TerminalExecutionResult,
 } from "../types";
+import { LocatedFilesBar, TerminalConfirmationCard } from "./ActionCards";
 import {formatSafeToolBadgeLabel} from '../lib/toolHygiene';
 import { TypingDots } from "./ActivitySteps";
 import { QuickBarIcon } from "./QuickBarIcon";
@@ -179,6 +185,7 @@ export function QuickBarView() {
   const [showFullChat, setShowFullChat] = useState(false);
   const [copied, setCopied] = useState(false);
   const [errorText, setErrorText] = useState<string | null>(null);
+  const [persistedUserName, setPersistedUserName] = useState<string | null>(null);
 
   const threadIdRef = useRef<string>(crypto.randomUUID());
   const createdAtRef = useRef<number>(Date.now());
@@ -673,7 +680,12 @@ export function QuickBarView() {
     document.body.classList.add("quickbar-transparent");
 
     invoke("set_quick_bar_see_screen", { enabled: seeScreenRef.current }).catch(() => {});
-
+    invoke<AssistantConfig>("get_assistant_config")
+    .then((cfg) => {
+    setAllowOnline(cfg.allowOnlineTools);
+    setPersistedUserName(cfg.userName ?? null);
+  })
+  .catch(() => {});
     const onStorage = (e: StorageEvent) => {
       if (e.key === "local_desk_theme") {
         document.documentElement.dataset.theme = e.newValue === "dark" ? "dark" : "light";
@@ -1277,7 +1289,15 @@ export function QuickBarView() {
                   <button
                     type="button"
                     className="quickbar-option-row"
-                    onClick={() => setAllowOnline((value) => !value)}
+                     onClick={() =>
+                      setAllowOnline((value) => {
+                        const next = !value;
+                        void invoke("update_assistant_preferences", {
+                          patch: { allowOnlineTools: next },
+                        }).catch(() => {});
+                        return next;
+                      })
+                    }
                     aria-pressed={allowOnline}
                   >
                     <QuickBarIcon name="globe" size={15} />

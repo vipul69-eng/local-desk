@@ -223,7 +223,7 @@ export function useLocalAi() {
   // either order. Writes to one conversation are therefore chained here and reach the backend
   // one at a time, in the order they were asked for: an older snapshot never lands after a newer
   // one, and a save still in flight never brings back a conversation that was just deleted.
-  const threadWritesRef = useRef>>(new Map());
+  const threadWritesRef = useRef(new Map());
   // Conversations deleted in this session. A save asked for after the delete is dropped.
   const deletedThreadIdsRef = useRef<Set<string>>(new Set());
   const [timers, setTimers] = useState<TimerUpdatePayload[]>([]);
@@ -1202,107 +1202,6 @@ export function useLocalAi() {
 
   const dismissError = useCallback(() => setError(null), []);
 
-  const approveTerminalConfirmation = useCallback(
-    async (confirmationId: string) => {
-      const meta = activeThreadMetaRef.current;
-      updateMessages((prev) =>
-        prev.map((m) =>
-          m.terminalConfirmation?.confirmationId === confirmationId
-            ? {
-                ...m,
-                terminalConfirmation: { ...m.terminalConfirmation, status: "running", error: null },
-              }
-            : m
-        )
-      );
-
-      try {
-        const res = await invoke<TerminalExecutionResult>("approve_terminal_command", {
-          threadId: meta.id,
-          confirmationId,
-        });
-        const ok = !res.timedOut && !res.permissionDenied && res.exitCode === 0;
-        const auditLine = ok
-          ? `Approved and ran \`${res.command}\` in ${res.displayWorkingDir} (exit 0).`
-          : `Approved \`${res.command}\` in ${res.displayWorkingDir} (${
-              res.timedOut
-                ? "timed out"
-                : res.permissionDenied
-                ? "permission denied"
-                : `exit ${res.exitCode ?? "error"}`
-            }).`;
-
-        const next = updateMessages((prev) => [
-          ...prev,
-          {
-            id: crypto.randomUUID(),
-            role: "assistant",
-            content: auditLine,
-            localAction: true,
-            createdAt: Date.now(),
-          },
-        ]);
-        void persistSnapshot(meta, next);
-      } catch (err) {
-        const errText = String(err);
-        updateMessages((prev) =>
-          prev.map((m) =>
-            m.terminalConfirmation?.confirmationId === confirmationId
-              ? {
-                  ...m,
-                  terminalConfirmation: {
-                    ...m.terminalConfirmation,
-                    status: "failed",
-                    error: errText,
-                  },
-                }
-              : m
-          )
-        );
-      }
-    },
-    [persistSnapshot, updateMessages]
-  );
-
-  const cancelTerminalConfirmation = useCallback(
-    async (confirmationId: string) => {
-      const meta = activeThreadMetaRef.current;
-      let cancelledCmd = "";
-      messagesRef.current.forEach((m) => {
-        if (m.terminalConfirmation?.confirmationId === confirmationId) {
-          cancelledCmd = m.terminalConfirmation.command;
-        }
-      });
-
-      await invoke("cancel_terminal_command", {
-        threadId: meta.id,
-        confirmationId,
-      }).catch(() => {});
-
-      const next = updateMessages((prev) => [
-        ...prev.map((m) =>
-          m.terminalConfirmation?.confirmationId === confirmationId
-            ? {
-                ...m,
-                terminalConfirmation: { ...m.terminalConfirmation, status: "cancelled" as const },
-              }
-            : m
-        ),
-        {
-          id: crypto.randomUUID(),
-          role: "assistant",
-          content: cancelledCmd
-            ? `Cancelled terminal command \`${cancelledCmd}\`.`
-            : "Cancelled terminal command.",
-          localAction: true,
-          createdAt: Date.now(),
-        },
-      ]);
-      void persistSnapshot(meta, next);
-    },
-    [persistSnapshot, updateMessages]
-  );
-
   return {
     loadingInit,
     modelReady,
@@ -1339,8 +1238,6 @@ export function useLocalAi() {
     dismissTimer,
     toggleOnlineTools,
     reportClientError,
-    dismissError,
-    approveTerminalConfirmation,
-    cancelTerminalConfirmation
+    dismissError
   };
 }

@@ -7,7 +7,6 @@ import { LANGUAGE_OPTIONS, type SendMessageOptions } from "../hooks/useLocalAi";
 import { AttachmentIcon } from "./AttachmentIcon";
 import { useLocalVoice } from "../hooks/useLocalVoice";
 import { TypingDots } from "./ActivitySteps";
-import { QuickBarIcon } from "./QuickBarIcon";
 import { SpeechSetupBanner } from "./SpeechSetupBanner";
 import { VoiceLiveBar } from "./VoiceLiveBar";
 import type {
@@ -69,6 +68,8 @@ interface Props {
   onDismissTimer: (id: number) => void;
   onReportError: (summary: string, detail?: string) => void;
   onDismissError: () => void;
+  approveTerminalConfirmation: any;
+  cancelTerminalConfirmation:any;
 }
 
 const ASSISTANT_MODES: Array<{ id: AssistantModeId; label: string; desc: string }> = [
@@ -216,6 +217,8 @@ export function ChatView({
   onDismissTimer,
   onReportError,
   onDismissError,
+  cancelTerminalConfirmation,
+  approveTerminalConfirmation
 }: Props) {
   const [input, setInput] = useState("");
   const [sidebarExpanded, setSidebarExpanded] = useState(true);
@@ -1511,8 +1514,8 @@ const activeToolLabel = rawToolLabel ? formatSafeToolBadgeLabel(rawToolLabel) : 
       {m.terminalConfirmation && (
         <TerminalConfirmationCard
           confirmation={m.terminalConfirmation}
-          onApprove={onApproveTerminalConfirmation}
-          onCancel={onCancelTerminalConfirmation}
+          onApprove={approveTerminalConfirmation}
+          onCancel={cancelTerminalConfirmation}
         />
       )}
 

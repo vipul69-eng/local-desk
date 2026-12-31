@@ -888,6 +888,102 @@ export function QuickBarView() {
       });
       if (disposed) return unShown();
       unsubs.push(unShown);
+      const unCfg = await listen<AssistantConfig>("assistant-config-updated", (e) => {
+     if (disposed) return;
+     setAllowOnline(e.payload.allowOnlineTools);
+     setPersistedUserName(e.payload.userName ?? null);
+   });
+   if (disposed) return unCfg();
+   unsubs.push(unCfg);
+
+   const unFiles = await listen<ChatFilesLocatedPayload>("chat-files-located", (e) => {
+     if (disposed || e.payload.threadId !== threadIdRef.current) return;
+     setMessages((prev) => {
+       const next = prev.map((m) =>
+         m.id === e.payload.requestId
+           ? {
+               ...m,
+               locatedFiles: [
+                 ...(m.locatedFiles ?? []).filter(
+                   (old) => !e.payload.files.some((inc) => inc.path === old.path)
+                 ),
+                 ...e.payload.files,
+               ].slice(0, 6),
+             }
+           : m
+       );
+       messagesRef.current = next;
+       return next;
+     });
+   });
+   if (disposed) return unFiles();
+   unsubs.push(unFiles);
+
+   const unConfirmReq = await listen<TerminalConfirmationPayload>(
+     "terminal-confirmation-requested",
+     (e) => {
+       if (disposed || e.payload.threadId !== threadIdRef.current) return;
+       const p = e.payload;
+       setMessages((prev) => {
+         const next = prev.map((m) => {
+           if (m.id === p.requestId) {
+             return {
+               ...m,
+               terminalConfirmation: {
+                 confirmationId: p.confirmationId,
+                 threadId: p.threadId,
+                 command: p.command,
+                 workingDir: p.workingDir,
+                 displayWorkingDir: p.displayWorkingDir,
+                 reason: p.reason,
+                 expiresAtMs: p.expiresAtMs,
+                 status: "pending" as const,
+               },
+             };
+           }
+           if (m.terminalConfirmation?.status === "pending") {
+             return {
+               ...m,
+               terminalConfirmation: { ...m.terminalConfirmation, status: "superseded" as const },
+             };
+           }
+           return m;
+         });
+         messagesRef.current = next;
+         return next;
+       });
+     }
+   );
+   if (disposed) return unConfirmReq();
+   unsubs.push(unConfirmReq);
+
+   const unConfirmRes = await listen<TerminalConfirmationResolvedPayload>(
+     "terminal-confirmation-resolved",
+     (e) => {
+       if (disposed || e.payload.threadId !== threadIdRef.current) return;
+       const p = e.payload;
+       setMessages((prev) => {
+         const next = prev.map((m) =>
+           m.terminalConfirmation?.confirmationId === p.confirmationId
+             ? {
+                 ...m,
+                 terminalConfirmation: {
+                   ...m.terminalConfirmation,
+                   status: p.status,
+                   exitCode: p.exitCode ?? m.terminalConfirmation.exitCode,
+                   output: p.output ?? m.terminalConfirmation.output,
+                   error: p.error ?? m.terminalConfirmation.error,
+                 },
+               }
+             : m
+         );
+         messagesRef.current = next;
+         return next;
+       });
+     }
+   );
+   if (disposed) return unConfirmRes();
+   unsubs.push(unConfirmRes);
 
       // The bar was hidden (hotkey, Esc, closed, or handed over to the main window). Rust has
       // already stopped this window's requests.

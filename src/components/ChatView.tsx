@@ -1482,45 +1482,50 @@ const activeToolLabel = rawToolLabel ? formatSafeToolBadgeLabel(rawToolLabel) : 
                         </div>
                       )}
 
-                {m.role === "assistant" && m.toolSteps && m.toolSteps.length > 0 && (
-                  <div className="quickbar-tools" data-tts-ignore="true">
-                    {m.toolSteps.map((s) => (
-                      <span key={s.stepId} className="quickbar-tool-pill">
-                        {s.status === "done" ? (
-                          <QuickBarIcon name="check" size={13} />
-                        ) : (
-                          <QuickBarIcon name="loading" size={13} className="quickbar-icon-spin" />
-                        )}
-                        <span>{formatSafeToolBadgeLabel(s.label)}</span>
-                      </span>
-                    ))}
-                  </div>
-                )}
-
-                      <div className={`msg-body msg-body-${m.role}`}>
-                        {m.role === "user" ? (
-                          m.content
-                        ) : m.content ? (
-                          <MarkdownMessage content={m.content} />
-                    {m.role === "assistant" && m.terminalConfirmation && (
-  <TerminalConfirmationCard
-    confirmation={m.terminalConfirmation}
-    onApprove={onApproveTerminalConfirmation}
-    onCancel={onCancelTerminalConfirmation}
-  />
+                     {m.role === "assistant" && m.toolSteps && m.toolSteps.length > 0 && (
+  <div className="tool-steps" data-tts-ignore="true">
+    {m.toolSteps.map((step) => (
+      <span
+        key={step.stepId}
+        className={`tool-badge tool-badge-${step.status}`}
+      >
+        {step.status === "done" ? "✓" : "⋯"} {formatSafeToolBadgeLabel(step.label)}
+      </span>
+    ))}
+  </div>
 )}
-{m.role === "assistant" && m.locatedFiles && m.locatedFiles.length > 0 && (
-  <LocatedFilesBar files={m.locatedFiles} />
-)}
-                        ) : isStreamingHere &&
-                          !m.toolSteps?.some((step) => step.status !== "done") ? (
-                          <TypingDots />
-                        ) : null}
-                      </div>
 
-                      {m.role === "assistant" && m.interrupted && !isStreamingHere && (
-                        <div className="reply-stopped-note">Stopped</div>
-                      )}
+<div className={`msg-body msg-body-${m.role}`}>
+  {m.role === "user" ? (
+    m.content
+  ) : (
+    <>
+      {m.content ? (
+        <MarkdownMessage content={m.content} />
+      ) : isStreamingHere &&
+        !m.terminalConfirmation &&
+        !m.toolSteps?.some((step) => step.status !== "done") ? (
+        <TypingDots />
+      ) : null}
+
+      {m.terminalConfirmation && (
+        <TerminalConfirmationCard
+          confirmation={m.terminalConfirmation}
+          onApprove={onApproveTerminalConfirmation}
+          onCancel={onCancelTerminalConfirmation}
+        />
+      )}
+
+      {m.locatedFiles && m.locatedFiles.length > 0 && (
+        <LocatedFilesBar files={m.locatedFiles} />
+      )}
+    </>
+  )}
+</div>
+
+{m.role === "assistant" && m.interrupted && !isStreamingHere && (
+  <div className="reply-stopped-note">Stopped</div>
+)}
 
                       {m.role === "assistant" && m.content && !isStreamingHere && (
                         <div className="msg-footer-bar">

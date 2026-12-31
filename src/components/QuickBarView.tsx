@@ -116,7 +116,10 @@ function dropEmptyReplies(list: UiChatMessage[], keepId: string | null): UiChatM
       m.id === keepId ||
       m.content.trim().length > 0 ||
       (m.images?.length ?? 0) > 0 ||
-      (m.role === "assistant" && (m.toolSteps?.length ?? 0) > 0)
+      (m.role === "assistant" &&
+        ((m.toolSteps?.length ?? 0) > 0 ||
+          Boolean(m.terminalConfirmation) ||
+          (m.locatedFiles?.length ?? 0) > 0))
   );
 }
 
@@ -142,7 +145,13 @@ function markRequestFailed(list: UiChatMessage[], assistantId: string): UiChatMe
     return cut;
   }
   const next = list.slice();
-  if ((next[idx].toolSteps?.length ?? 0) === 0) next.splice(idx, 1);
+  if (
+    (next[idx].toolSteps?.length ?? 0) === 0 &&
+    !next[idx].terminalConfirmation &&
+    (next[idx].locatedFiles?.length ?? 0) === 0
+  ) {
+    next.splice(idx, 1);
+  }
   // The question sits right before its reply: nothing else is added while a request is active.
   const userIdx = idx - 1;
   if (userIdx >= 0 && next[userIdx].role === "user") {
@@ -201,6 +210,7 @@ export function QuickBarView() {
   const lastCaptureAtRef = useRef<number>(0);
   const permissionMissingRef = useRef(permissionMissing);
   const allowOnlineRef = useRef(allowOnline);
+  const persistedUserNameRef = useRef<string | null>(null);
   const ttsEnabledLatestRef = useRef(false);
   const prepareSpeechRef = useRef<(msgId: string) => void>(() => {});
   /** voice.abandonTurn, reachable from callbacks that are created before the voice hook. */
@@ -239,6 +249,7 @@ export function QuickBarView() {
   isCapturingScreenRef.current = isCapturingScreen;
   permissionMissingRef.current = permissionMissing;
   allowOnlineRef.current = allowOnline;
+  persistedUserNameRef.current = persistedUserName;
 
   const applyFreshCapture = useCallback((captured: ScreenCapturePayload) => {
     screenCaptureRef.current = captured;
@@ -326,7 +337,14 @@ export function QuickBarView() {
       updateMessages((prev) =>
         prev.flatMap((m) => {
           if (m.id !== cancelledId || m.role !== "assistant") return [m];
-          if (m.content.trim().length === 0 && (m.toolSteps?.length ?? 0) === 0) return [];
+          if (
+            m.content.trim().length === 0 &&
+            (m.toolSteps?.length ?? 0) === 0 &&
+            !m.terminalConfirmation &&
+            (m.locatedFiles?.length ?? 0) === 0
+          ) {
+            return [];
+          }
           return [{ ...m, interrupted: true }];
         })
       );
@@ -538,7 +556,7 @@ export function QuickBarView() {
             allowOnlineTools: allowOnlineRef.current,
             responseStyle: "quick",
             language: "English",
-            userName: persistedUserName || storedUserName || null,
+            userName: persistedUserNameRef.current || storedUserName || null,
             screenContext,
             voiceMode: fromVoice || ttsEnabledLatestRef.current,
           });
@@ -678,42 +696,127 @@ export function QuickBarView() {
   );
 
   async function handleApproveConfirm(confirmationId: string) {
-  setMessages((prev) => {
-    const next = prev.map((m) =>
-      m.terminalConfirmation?.confirmationId === confirmationId
-        ? { ...m, terminalConfirmation: { ...m.terminalConfirmation, status: "running" as const } }
-        : m
+    const targetThreadId = threadIdRef.current;
+    updateMessages((prev) =>
+      prev.map((m) =>
+        m.terminalConfirmation?.confirmationId === confirmationId
+          ? {
+              ...m,
+              terminalConfirmation: {
+                ...m.terminalConfirmation,
+                status: "running" as const,
+                error: null,
+              },
+            }
+          : m
+      )
     );
-    messagesRef.current = next;
-    return next;
-  });
-  try {
-    const res = await invoke<TerminalExecutionResult>("approve_terminal_command", {
-      threadId: threadIdRef.current,
-      confirmationId,
-    });
-    const noteMsg: UiChatMessage = {
-      id: crypto.randomUUID(),
-      role: "assistant",
-      content: `Approved and ran \`${res.command}\` (exit ${res.exitCode ?? 0}).`,
-      localAction: true,
-    };
-    setMessages((prev) => {
-      const next = [...prev, noteMsg];
-      messagesRef.current = next;
-      return next;
-    });
-  } catch (err) {
-    setErrorText(String(err));
+  
+    try {
+      const res = await invoke<TerminalExecutionResult>("approve_terminal_command", {
+        threadId: targetThreadId,
+        confirmationId,
+      });
+      if (threadIdRef.current !== targetThreadId) return;
+  
+      const ok = !res.timedOut && !res.permissionDenied && res.exitCode === 0;
+      const outcomeText = ok
+        ? "exit 0"
+        : res.timedOut
+          ? "timed out"
+          : res.permissionDenied
+            ? "permission denied"
+            : `exit ${res.exitCode ?? "error"}`;
+  
+      const noteMsg: UiChatMessage = {
+        id: crypto.randomUUID(),
+        role: "assistant",
+        content: ok
+          ? `Approved and ran \`${res.command}\` in ${res.displayWorkingDir} (${outcomeText}).`
+          : `Approved \`${res.command}\` in ${res.displayWorkingDir} (${outcomeText}).`,
+        localAction: true,
+        createdAt: Date.now(),
+      };
+  
+      updateMessages((prev) => [
+        ...prev.map((m) =>
+          m.terminalConfirmation?.confirmationId === confirmationId
+            ? {
+                ...m,
+                terminalConfirmation: {
+                  ...m.terminalConfirmation,
+                  status: ok ? ("approved" as const) : ("failed" as const),
+                  exitCode: res.exitCode,
+                  output: res.output,
+                  error: res.timedOut
+                    ? res.output
+                    : res.permissionDenied
+                      ? "Blocked by OS privacy permissions."
+                      : null,
+                },
+              }
+            : m
+        ),
+        noteMsg,
+      ]);
+    } catch (err) {
+      if (threadIdRef.current !== targetThreadId) return;
+      const errText = String(err);
+      const isExpired = errText.toLowerCase().includes("expired");
+      updateMessages((prev) =>
+        prev.map((m) =>
+          m.terminalConfirmation?.confirmationId === confirmationId
+            ? {
+                ...m,
+                terminalConfirmation: {
+                  ...m.terminalConfirmation,
+                  status: isExpired ? ("expired" as const) : ("failed" as const),
+                  error: errText,
+                },
+              }
+            : m
+        )
+      );
+      setErrorText(errText);
+    }
   }
-}
-
-async function handleCancelConfirm(confirmationId: string) {
-  await invoke("cancel_terminal_command", {
-    threadId: threadIdRef.current,
-    confirmationId,
-  }).catch(() => {});
-}
+  
+  async function handleCancelConfirm(confirmationId: string) {
+    const targetThreadId = threadIdRef.current;
+    const cancelledCmd =
+      messagesRef.current.find(
+        (m) => m.terminalConfirmation?.confirmationId === confirmationId
+      )?.terminalConfirmation?.command ?? "";
+  
+    await invoke("cancel_terminal_command", {
+      threadId: targetThreadId,
+      confirmationId,
+    }).catch(() => {});
+    if (threadIdRef.current !== targetThreadId) return;
+  
+    updateMessages((prev) => [
+      ...prev.map((m) =>
+        m.terminalConfirmation?.confirmationId === confirmationId
+          ? {
+              ...m,
+              terminalConfirmation: {
+                ...m.terminalConfirmation,
+                status: "cancelled" as const,
+              },
+            }
+          : m
+      ),
+      {
+        id: crypto.randomUUID(),
+        role: "assistant",
+        content: cancelledCmd
+          ? `Cancelled terminal command \`${cancelledCmd}\`.`
+          : "Cancelled terminal command.",
+        localAction: true,
+        createdAt: Date.now(),
+      },
+    ]);
+  }
 
   useEffect(() => {
     document.documentElement.classList.add("quickbar-transparent");
@@ -721,11 +824,12 @@ async function handleCancelConfirm(confirmationId: string) {
 
     invoke("set_quick_bar_see_screen", { enabled: seeScreenRef.current }).catch(() => {});
     invoke<AssistantConfig>("get_assistant_config")
-    .then((cfg) => {
-    setAllowOnline(cfg.allowOnlineTools);
-    setPersistedUserName(cfg.userName ?? null);
-  })
-  .catch(() => {});
+      .then((cfg) => {
+        setAllowOnline(cfg.allowOnlineTools);
+        setPersistedUserName(cfg.userName ?? null);
+      })
+      .catch(() => {});
+
     const onStorage = (e: StorageEvent) => {
       if (e.key === "local_desk_theme") {
         document.documentElement.dataset.theme = e.newValue === "dark" ? "dark" : "light";
@@ -936,94 +1040,88 @@ async function handleCancelConfirm(confirmationId: string) {
    if (disposed) return unCfg();
    unsubs.push(unCfg);
 
-   const unFiles = await listen<ChatFilesLocatedPayload>("chat-files-located", (e) => {
-     if (disposed || e.payload.threadId !== threadIdRef.current) return;
-     setMessages((prev) => {
-       const next = prev.map((m) =>
-         m.id === e.payload.requestId
-           ? {
-               ...m,
-               locatedFiles: [
-                 ...(m.locatedFiles ?? []).filter(
-                   (old) => !e.payload.files.some((inc) => inc.path === old.path)
-                 ),
-                 ...e.payload.files,
-               ].slice(0, 6),
-             }
-           : m
-       );
-       messagesRef.current = next;
-       return next;
-     });
-   });
+  const unFiles = await listen<ChatFilesLocatedPayload>("chat-files-located", (e) => {
+    if (disposed || e.payload.threadId !== threadIdRef.current) return;
+    updateMessages((prev) =>
+      prev.map((m) =>
+        m.id === e.payload.requestId
+          ? {
+              ...m,
+              locatedFiles: [
+                ...(m.locatedFiles ?? []).filter(
+                  (old) => !e.payload.files.some((inc) => inc.path === old.path)
+                ),
+                ...e.payload.files,
+              ].slice(-6),
+            }
+          : m
+      )
+    );
+  });
    if (disposed) return unFiles();
    unsubs.push(unFiles);
 
-   const unConfirmReq = await listen<TerminalConfirmationPayload>(
-     "terminal-confirmation-requested",
-     (e) => {
-       if (disposed || e.payload.threadId !== threadIdRef.current) return;
-       const p = e.payload;
-       setMessages((prev) => {
-         const next = prev.map((m) => {
-           if (m.id === p.requestId) {
-             return {
-               ...m,
-               terminalConfirmation: {
-                 confirmationId: p.confirmationId,
-                 threadId: p.threadId,
-                 command: p.command,
-                 workingDir: p.workingDir,
-                 displayWorkingDir: p.displayWorkingDir,
-                 reason: p.reason,
-                 expiresAtMs: p.expiresAtMs,
-                 status: "pending" as const,
-               },
-             };
-           }
-           if (m.terminalConfirmation?.status === "pending") {
-             return {
-               ...m,
-               terminalConfirmation: { ...m.terminalConfirmation, status: "superseded" as const },
-             };
-           }
-           return m;
-         });
-         messagesRef.current = next;
-         return next;
-       });
-     }
-   );
-   if (disposed) return unConfirmReq();
-   unsubs.push(unConfirmReq);
+const unConfirmReq = await listen<TerminalConfirmationPayload>(
+        "terminal-confirmation-requested",
+        (e) => {
+          if (disposed || e.payload.threadId !== threadIdRef.current) return;
+          const p = e.payload;
+          updateMessages((prev) =>
+            prev.map((m) => {
+              if (m.id === p.requestId) {
+                return {
+                  ...m,
+                  terminalConfirmation: {
+                    confirmationId: p.confirmationId,
+                    threadId: p.threadId,
+                    command: p.command,
+                    workingDir: p.workingDir,
+                    displayWorkingDir: p.displayWorkingDir,
+                    reason: p.reason,
+                    expiresAtMs: p.expiresAtMs,
+                    status: "pending" as const,
+                  },
+                };
+              }
+              if (m.terminalConfirmation?.status === "pending") {
+                return {
+                  ...m,
+                  terminalConfirmation: { ...m.terminalConfirmation, status: "superseded" as const },
+                };
+              }
+              return m;
+            })
+          );
+        }
+      );
+      if (disposed) return unConfirmReq();
+      unsubs.push(unConfirmReq);
 
-   const unConfirmRes = await listen<TerminalConfirmationResolvedPayload>(
-     "terminal-confirmation-resolved",
-     (e) => {
-       if (disposed || e.payload.threadId !== threadIdRef.current) return;
-       const p = e.payload;
-       setMessages((prev) => {
-         const next = prev.map((m) =>
-           m.terminalConfirmation?.confirmationId === p.confirmationId
-             ? {
-                 ...m,
-                 terminalConfirmation: {
-                   ...m.terminalConfirmation,
-                   status: p.status,
-                   exitCode: p.exitCode ?? m.terminalConfirmation.exitCode,
-                   output: p.output ?? m.terminalConfirmation.output,
-                   error: p.error ?? m.terminalConfirmation.error,
-                 },
-               }
-             : m
-         );
-         messagesRef.current = next;
-         return next;
-       });
-     }
-   );
-   if (disposed) return unConfirmRes();
-   unsubs.push(unConfirmRes);
+      const unConfirmRes = await listen<TerminalConfirmationResolvedPayload>(
+        "terminal-confirmation-resolved",
+        (e) => {
+          if (disposed || e.payload.threadId !== threadIdRef.current) return;
+          const p = e.payload;
+          updateMessages((prev) =>
+            prev.map((m) =>
+              m.terminalConfirmation?.confirmationId === p.confirmationId
+                ? {
+                    ...m,
+                    terminalConfirmation: {
+                      ...m.terminalConfirmation,
+                      status: p.status,
+                      exitCode: p.exitCode ?? m.terminalConfirmation.exitCode,
+                      output: p.output ?? m.terminalConfirmation.output,
+                      error: p.error ?? m.terminalConfirmation.error,
+                    },
+                  }
+                : m
+            )
+          );
+        }
+      );
+      if (disposed) return unConfirmRes();
+      unsubs.push(unConfirmRes);
 
       // The bar was hidden (hotkey, Esc, closed, or handed over to the main window). Rust has
       // already stopped this window's requests.
@@ -1221,7 +1319,11 @@ async function handleCancelConfirm(confirmationId: string) {
     // model about those steps, so it still knows what was done.
     const nonEmpty = messagesRef.current.filter(
       (m) =>
-        m.content.trim().length > 0 || (m.role === "assistant" && (m.toolSteps?.length ?? 0) > 0)
+        m.content.trim().length > 0 ||
+        (m.role === "assistant" &&
+          ((m.toolSteps?.length ?? 0) > 0 ||
+            Boolean(m.terminalConfirmation) ||
+            (m.locatedFiles?.length ?? 0) > 0))
     );
     if (nonEmpty.length === 0) {
       await invoke("open_main_window", { threadId: null });
@@ -1246,6 +1348,8 @@ async function handleCancelConfirm(confirmationId: string) {
       ...(m.screenApp ? { screenApp: appNameOnly(m.screenApp) } : {}),
       ...(m.interrupted ? { interrupted: true } : {}),
       ...(m.failed ? { failed: true } : {}),
+      ...(m.locatedFiles && m.locatedFiles.length > 0 ? { locatedFiles: m.locatedFiles } : {}),
+      ...(m.terminalConfirmation ? { terminalConfirmation: m.terminalConfirmation } : {}),
     }));
 
     const payload: StoredChatThread = {
@@ -1425,15 +1529,14 @@ async function handleCancelConfirm(confirmationId: string) {
                   <button
                     type="button"
                     className="quickbar-option-row"
-                     onClick={() =>
-                      setAllowOnline((value) => {
-                        const next = !value;
-                        void invoke("update_assistant_preferences", {
-                          patch: { allowOnlineTools: next },
-                        }).catch(() => {});
-                        return next;
-                      })
-                    }
+                    onClick={() => {
+                      const next = !allowOnlineRef.current;
+                      allowOnlineRef.current = next;
+                      setAllowOnline(next);
+                      void invoke("update_assistant_preferences", {
+                        patch: { allowOnlineTools: next },
+                      }).catch(() => {});
+                    }}
                     aria-pressed={allowOnline}
                   >
                     <QuickBarIcon name="globe" size={15} />
@@ -1858,28 +1961,37 @@ async function handleCancelConfirm(confirmationId: string) {
                 </div>
               )}
 
-                  {m.role === "user" ? (
-                    <div className="quickbar-user-bubble">{m.content}</div>
-                  ) : m.content ? (
+              {m.role === "user" ? (
+                <div className="quickbar-user-bubble">{m.content}</div>
+              ) : (
+                <>
+                  {m.content ? (
                     <div className="quickbar-assistant-body">
                       <MarkdownMessage content={m.content} />
-                      {m.role === "assistant" && m.terminalConfirmation && (
-  <TerminalConfirmationCard
-    compact
-    confirmation={m.terminalConfirmation}
-    onApprove={handleApproveConfirm}
-    onCancel={handleCancelConfirm}
-  />
-)}
-{m.role === "assistant" && m.locatedFiles && m.locatedFiles.length > 0 && (
-  <LocatedFilesBar compact files={m.locatedFiles} />
-)}
                     </div>
-                  ) : isStreaming && isLast && !m.toolSteps?.some((s) => s.status !== "done") ? (
+                  ) : isStreaming &&
+                    isLast &&
+                    !m.terminalConfirmation &&
+                    !m.toolSteps?.some((s) => s.status !== "done") ? (
                     <div className="quickbar-thinking">
                       <TypingDots />
                     </div>
                   ) : null}
+              
+                  {m.terminalConfirmation && (
+                    <TerminalConfirmationCard
+                      compact
+                      confirmation={m.terminalConfirmation}
+                      onApprove={handleApproveConfirm}
+                      onCancel={handleCancelConfirm}
+                    />
+                  )}
+              
+                  {m.locatedFiles && m.locatedFiles.length > 0 && (
+                    <LocatedFilesBar compact files={m.locatedFiles} />
+                  )}
+                </>
+              )}
 
                   {m.role === "assistant" && m.interrupted && (
                     <div className="reply-stopped-note">Stopped</div>

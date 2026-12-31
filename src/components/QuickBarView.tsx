@@ -538,7 +538,7 @@ export function QuickBarView() {
             allowOnlineTools: allowOnlineRef.current,
             responseStyle: "quick",
             language: "English",
-            userName: storedUserName || null,
+            userName: persistedUserName || storedUserName || null,
             screenContext,
             voiceMode: fromVoice || ttsEnabledLatestRef.current,
           });

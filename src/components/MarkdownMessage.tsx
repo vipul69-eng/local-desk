@@ -2,6 +2,7 @@ import { isValidElement, useState, type ReactNode } from "react";
 import Markdown, { type Components } from "react-markdown";
 import remarkGfm from "remark-gfm";
 import { open } from "@tauri-apps/plugin-shell";
+import { InlineRevealPathChip, isRevealableHomePath } from "./ActionCards";
 
 interface Props {
   content: string;
@@ -83,6 +84,18 @@ const markdownComponents: Components = {
       >
         {children}
       </a>
+    );
+  },
+  code({ className, children, ...props }) {
+    const rawText = String(children ?? "").replace(/\n$/, "");
+    const isBlock = Boolean(className && className.includes("language-")) || rawText.includes("\n");
+    if (!isBlock && isRevealableHomePath(rawText)) {
+      return <InlineRevealPathChip pathText={rawText} />;
+    }
+    return (
+      <code className={className} {...props}>
+        {children}
+      </code>
     );
   },
 };

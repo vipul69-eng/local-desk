@@ -578,6 +578,8 @@ export function QuickBarView() {
       : null;
   const activeToolLabel = rawToolLabel ? formatSafeToolBadgeLabel(rawToolLabel) : null;
 
+  
+
   const voice = useLocalVoice({
     windowLabel: "quick-bar",
     languageName: "English",
@@ -674,6 +676,44 @@ export function QuickBarView() {
     },
     [applyFreshCapture]
   );
+
+  async function handleApproveConfirm(confirmationId: string) {
+  setMessages((prev) => {
+    const next = prev.map((m) =>
+      m.terminalConfirmation?.confirmationId === confirmationId
+        ? { ...m, terminalConfirmation: { ...m.terminalConfirmation, status: "running" as const } }
+        : m
+    );
+    messagesRef.current = next;
+    return next;
+  });
+  try {
+    const res = await invoke<TerminalExecutionResult>("approve_terminal_command", {
+      threadId: threadIdRef.current,
+      confirmationId,
+    });
+    const noteMsg: UiChatMessage = {
+      id: crypto.randomUUID(),
+      role: "assistant",
+      content: `Approved and ran \`${res.command}\` (exit ${res.exitCode ?? 0}).`,
+      localAction: true,
+    };
+    setMessages((prev) => {
+      const next = [...prev, noteMsg];
+      messagesRef.current = next;
+      return next;
+    });
+  } catch (err) {
+    setErrorText(String(err));
+  }
+}
+
+async function handleCancelConfirm(confirmationId: string) {
+  await invoke("cancel_terminal_command", {
+    threadId: threadIdRef.current,
+    confirmationId,
+  }).catch(() => {});
+}
 
   useEffect(() => {
     document.documentElement.classList.add("quickbar-transparent");
@@ -1823,6 +1863,17 @@ export function QuickBarView() {
                   ) : m.content ? (
                     <div className="quickbar-assistant-body">
                       <MarkdownMessage content={m.content} />
+                      {m.role === "assistant" && m.terminalConfirmation && (
+  <TerminalConfirmationCard
+    compact
+    confirmation={m.terminalConfirmation}
+    onApprove={handleApproveConfirm}
+    onCancel={handleCancelConfirm}
+  />
+)}
+{m.role === "assistant" && m.locatedFiles && m.locatedFiles.length > 0 && (
+  <LocatedFilesBar compact files={m.locatedFiles} />
+)}
                     </div>
                   ) : isStreaming && isLast && !m.toolSteps?.some((s) => s.status !== "done") ? (
                     <div className="quickbar-thinking">

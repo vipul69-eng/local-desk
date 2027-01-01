@@ -22,20 +22,34 @@ static NEXT_CONFIRM_ID: AtomicU64 = AtomicU64::new(1);
 const TERMINAL_CONFIRM_TTL_SECS: u64 = 600;
 
 #[derive(Clone, Debug)]
+enum PendingActionKind {
+    Shell {
+        command: String,
+        working_dir: PathBuf,
+        timeout_secs: u64,
+    },
+    WriteFile {
+        target_path: PathBuf,
+        parent_dir: PathBuf,
+        content: String,
+        append: bool,
+    },
+}
+
+#[derive(Clone, Debug)]
 struct PendingTerminalCommand {
     confirmation_id: String,
     thread_id: String,
     request_id: String,
-    command: String,
+    display_command: String,
     working_dir: PathBuf,
-    #[allow(dead_code)]
     reason: String,
-    timeout_secs: u64,
+    kind: PendingActionKind,
     expires_at: Instant,
 }
 
-/// Tracks staged confirmation-gated terminal commands per `thread_id`, binding exact
-/// `(command, working_dir)` payloads and preventing same-turn self-approval.
+/// Tracks staged confirmation-gated actions per `thread_id`, binding exact payloads and
+/// preventing same-turn self-approval.
 static PENDING_TERMINAL_CONFIRMATIONS: OnceLock<StdMutex<HashMap<String, PendingTerminalCommand>>> =
     OnceLock::new();
 
@@ -248,7 +262,7 @@ Current local clock: {today_human} ({today_iso}), {time_now}.\n\
 Operating principles:\n\
 - {CONVERSATION_RULE}\n\
 - Anchor temporal reasoning to {today_iso}: dates earlier than {today_iso} are in the past; dates after {today_iso} are in the future.\n\
-- Local system & file tools: use `find_local_files` to locate downloads, images, documents, or folders in the user's home directory; use `inspect_local_file` to check a file's size/date or preview text/code/config/CSV/JSON files; use `get_system_info` for OS/hardware specs, disk free space, battery, top CPU/memory processes, network status, or connected displays/audio; and use `run_terminal_command` for deeper read-only CLI checks or user-requested shell actions.\n\
+- Local system & file tools: use `find_local_files` to locate downloads, images, documents, or folders in the user's home directory; use `inspect_local_file` to check a file's size/date or preview text/code/config/CSV/JSON files; use `write_local_file` to create or update a file inside the user's home directory; use `get_system_info` for OS/hardware specs, disk free space, battery, top CPU/memory processes, network status, or connected displays/audio; and use `run_terminal_command` for deeper read-only CLI checks or user-requested shell actions.\n\
 - Confirmation & privacy rules: if `run_terminal_command` returns `needs_confirmation: true`, stop and let the user click Approve on the confirmation card or confirm in their next message—only set `confirmed: true` with the exact same `command` and `working_dir` after the user explicitly approves. If any tool returns `permission_denied` (macOS TCC privacy restriction), state plainly which folder or resource macOS blocked instead of looping on alternative shell commands.\n\
 - Attaching local files & images to chat: when the user asks (by voice or text) to attach, add, load, or pull local files, PDFs, Word docs, CSVs, code files, screenshots, or images into this chat for RAG or visual analysis—even without giving an exact path (e.g., 'attach the latest PDF from Downloads' or 'attach the two images on my Desktop')—call `attach_files_to_chat` directly.\n\
 - Other local tools: use `index_local_document` only when the user wants you to read or summarise a specific rich document/image by path; use `search_documents`, `read_document_pages`, `read_document_chunks`, or `inspect_pdf_page_visually` for indexed documents; `evaluate_math` for exact arithmetic; `manage_records` for Local Desk's own saved lists/notes; and `set_timer` for countdowns.\n\
@@ -493,6 +507,40 @@ pub fn tool_definitions(allow_online: bool, has_indexed_docs: bool) -> Vec<Value
                         }
                     },
                     "required": ["command", "reason"]
+                }
+            }
+        }),
+        json!({
+            "type": "function",
+            "function": {
+                "name": "write_local_file",
+                "description": "Write or append text to a file inside $HOME. This action always requires explicit user confirmation before changing the file.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "file_path": {
+                            "type": "string",
+                            "description": "Target file path inside $HOME (supports '~/...' and new parent folders)."
+                        },
+                        "content": {
+                            "type": "string",
+                            "description": "Text to write to the file."
+                        },
+                        "mode": {
+                            "type": "string",
+                            "enum": ["overwrite", "append"],
+                            "description": "Whether to replace the file or append to it. Defaults to overwrite."
+                        },
+                        "reason": {
+                            "type": "string",
+                            "description": "Brief plain-language reason for writing the file."
+                        },
+                        "confirmed": {
+                            "type": "boolean",
+                            "description": "Set true ONLY after the user explicitly confirmed the exact previously proposed file write."
+                        }
+                    },
+                    "required": ["file_path", "content", "reason"]
                 }
             }
         }),
@@ -812,6 +860,20 @@ pub fn friendly_tool_label(name: &str, args: &Value, done: bool) -> String {
                 "Checking terminal action safety...".into()
             }
         }
+        "write_local_file" => {
+            let file = friendly_basename(args["file_path"].as_str().unwrap_or("file"));
+            if args["confirmed"].as_bool().unwrap_or(false) {
+                if done {
+                    format!("Wrote approved file \"{file}\"")
+                } else {
+                    format!("Writing approved file \"{file}\"...")
+                }
+            } else if done {
+                format!("Prepared file write for \"{file}\"")
+            } else {
+                format!("Preparing file write for \"{file}\"...")
+            }
+        }
         "index_local_document" => {
             let short = friendly_basename(args["file_path"].as_str().unwrap_or("document"));
             if done {
@@ -961,6 +1023,10 @@ pub async fn execute_tool(
         "get_system_info" => (run_get_system_info(args).await, Vec::new()),
         "run_terminal_command" => (
             run_terminal_command(app, thread_id, request_id, args).await,
+            Vec::new(),
+        ),
+        "write_local_file" => (
+            run_write_local_file(app, thread_id, request_id, args).await,
             Vec::new(),
         ),
         "attach_files_to_chat" => {
@@ -4280,8 +4346,132 @@ async fn execute_validated_shell_command(
     })
 }
 
+/// Resolves a target file path inside `$HOME` even when the file (or new parent subfolders)
+/// does not exist yet, while rejecting `..` traversal and symlinks escaping `$HOME`.
+fn resolve_target_file_within_home(
+    raw: &str,
+    canonical_home: &Path,
+) -> Result<(PathBuf, PathBuf), HomePathError> {
+    let trimmed = raw.trim().trim_matches('"').trim_matches('\'');
+    if trimmed.is_empty() || trimmed == "~" {
+        return Err(HomePathError::Invalid("Provide a valid file path.".into()));
+    }
+    if contains_parent_traversal(trimmed) {
+        return Err(HomePathError::Invalid(
+            "Path traversal ('..') is not allowed.".into(),
+        ));
+    }
+
+    let candidate = if let Some(rest) = trimmed
+        .strip_prefix("~/")
+        .or_else(|| trimmed.strip_prefix("~\\"))
+    {
+        canonical_home.join(rest)
+    } else if trimmed.starts_with('~') {
+        return Err(HomePathError::Invalid(
+            "Accessing another user's home directory is not allowed.".into(),
+        ));
+    } else if Path::new(trimmed).is_absolute() {
+        PathBuf::from(trimmed)
+    } else {
+        canonical_home.join(trimmed)
+    };
+
+    if candidate.file_name().is_none() {
+        return Err(HomePathError::Invalid(
+            "File path must include a filename.".into(),
+        ));
+    }
+
+    if std::fs::symlink_metadata(&candidate).is_ok() {
+        let canon = std::fs::canonicalize(&candidate).map_err(|e| {
+            if e.kind() == std::io::ErrorKind::PermissionDenied
+                || is_tcc_permission_text(&e.to_string())
+            {
+                HomePathError::PermissionDenied(format!(
+                    "macOS blocked access to '{}'.",
+                    candidate.display()
+                ))
+            } else {
+                HomePathError::Invalid(format!("Cannot access '{}': {e}", candidate.display()))
+            }
+        })?;
+        if !canon.starts_with(canonical_home) {
+            return Err(HomePathError::Invalid(
+                "Target file resolves outside the user's home directory.".into(),
+            ));
+        }
+        if canon.is_dir() {
+            return Err(HomePathError::Invalid(format!(
+                "'{}' is a directory, not a regular file.",
+                trimmed
+            )));
+        }
+        let parent = canon
+            .parent()
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| canonical_home.to_path_buf());
+        return Ok((canon, parent));
+    }
+
+    let mut missing_parts: Vec<std::ffi::OsString> = Vec::new();
+    let mut cursor = candidate.as_path();
+    let canonical_ancestor = loop {
+        if let Some(name) = cursor.file_name() {
+            if cursor.exists() {
+                break std::fs::canonicalize(cursor).map_err(|e| {
+                    HomePathError::Invalid(format!(
+                        "Cannot access parent folder '{}': {e}",
+                        cursor.display()
+                    ))
+                })?;
+            }
+            missing_parts.push(name.to_os_string());
+            cursor = cursor.parent().ok_or_else(|| {
+                HomePathError::Invalid("Could not resolve parent folder inside $HOME.".into())
+            })?;
+        } else {
+            return Err(HomePathError::Invalid(
+                "Target path has no valid ancestor inside $HOME.".into(),
+            ));
+        }
+    };
+
+    if !canonical_ancestor.starts_with(canonical_home) {
+        return Err(HomePathError::Invalid(format!(
+            "Path '{}' resolves outside the user's home directory.",
+            trimmed
+        )));
+    }
+
+    let mut resolved = canonical_ancestor;
+    for part in missing_parts.iter().rev() {
+        resolved.push(part);
+    }
+    let parent = resolved
+        .parent()
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| canonical_home.to_path_buf());
+    Ok((resolved, parent))
+}
+
+fn format_file_write_preview(display_target: &str, content: &str, append: bool) -> String {
+    let verb = if append { "Append" } else { "Write" };
+    let byte_len = content.len();
+    let preview = if content.chars().count() > 500 {
+        format!("{}…", truncate_chars(content, 500))
+    } else {
+        content.to_string()
+    };
+    if preview.trim().is_empty() {
+        format!("{verb} empty file (0 B) → {display_target}")
+    } else {
+        format!("{verb} ({byte_len} B) → {display_target}\n───\n{preview}")
+    }
+}
+
 enum ConfirmationCheck {
-    Approved(String), // confirmation_id
+    Approved(PendingTerminalCommand),
     NeedsPrompt {
         confirmation_id: String,
         expires_at_ms: i64,
@@ -4289,6 +4479,120 @@ enum ConfirmationCheck {
     },
 }
 
+fn pending_kind_matches(a: &PendingActionKind, b: &PendingActionKind) -> bool {
+    match (a, b) {
+        (
+            PendingActionKind::Shell {
+                command: c1,
+                working_dir: w1,
+                ..
+            },
+            PendingActionKind::Shell {
+                command: c2,
+                working_dir: w2,
+                ..
+            },
+        ) => normalize_command_for_binding(c1) == normalize_command_for_binding(c2) && w1 == w2,
+        (
+            PendingActionKind::WriteFile {
+                target_path: p1,
+                content: t1,
+                append: a1,
+                ..
+            },
+            PendingActionKind::WriteFile {
+                target_path: p2,
+                content: t2,
+                append: a2,
+                ..
+            },
+        ) => p1 == p2 && t1 == t2 && a1 == a2,
+        _ => false,
+    }
+}
+
+fn check_or_stage_pending_action(
+    thread_id: &str,
+    request_id: &str,
+    display_command: String,
+    working_dir: PathBuf,
+    reason: &str,
+    kind: PendingActionKind,
+    confirmed_arg: bool,
+) -> ConfirmationCheck {
+    let now = Instant::now();
+    let mut map = pending_confirmations()
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    let mut mismatch_notice: Option<&'static str> = None;
+
+    if confirmed_arg {
+        enum PriorMatch {
+            SameTurn(String),
+            Expired,
+            Approved,
+            Drifted,
+        }
+        let outcome = map.get(thread_id).map(|existing| {
+            if existing.request_id == request_id {
+                PriorMatch::SameTurn(existing.confirmation_id.clone())
+            } else if now > existing.expires_at {
+                PriorMatch::Expired
+            } else if pending_kind_matches(&existing.kind, &kind) {
+                PriorMatch::Approved
+            } else {
+                PriorMatch::Drifted
+            }
+        });
+        match outcome {
+            Some(PriorMatch::SameTurn(cid)) => {
+                return ConfirmationCheck::NeedsPrompt {
+                    confirmation_id: cid,
+                    expires_at_ms: Utc::now().timestamp_millis()
+                        + (TERMINAL_CONFIRM_TTL_SECS as i64 * 1000),
+                    mismatch_notice: None,
+                }
+            }
+            Some(PriorMatch::Expired) => {
+                map.remove(thread_id);
+                mismatch_notice = Some(
+                    "Previous confirmation expired. Ask the user to confirm this action again.",
+                );
+            }
+            Some(PriorMatch::Approved) => {
+                return ConfirmationCheck::Approved(map.remove(thread_id).unwrap())
+            }
+            Some(PriorMatch::Drifted) => {
+                mismatch_notice = Some("The parameters differed from the previously proposed action; ask the user to confirm this updated action.");
+            }
+            None => {}
+        }
+    }
+
+    let confirmation_id = format!("confirm_{}", NEXT_CONFIRM_ID.fetch_add(1, Ordering::SeqCst));
+    let expires_at = now + Duration::from_secs(TERMINAL_CONFIRM_TTL_SECS);
+    let expires_at_ms = Utc::now().timestamp_millis() + (TERMINAL_CONFIRM_TTL_SECS as i64 * 1000);
+    map.insert(
+        thread_id.to_string(),
+        PendingTerminalCommand {
+            confirmation_id: confirmation_id.clone(),
+            thread_id: thread_id.to_string(),
+            request_id: request_id.to_string(),
+            display_command,
+            working_dir,
+            reason: reason.to_string(),
+            kind,
+            expires_at,
+        },
+    );
+    ConfirmationCheck::NeedsPrompt {
+        confirmation_id,
+        expires_at_ms,
+        mismatch_notice,
+    }
+}
+
+#[cfg(test)]
 fn check_or_stage_terminal_confirmation(
     thread_id: &str,
     request_id: &str,
@@ -4298,87 +4602,254 @@ fn check_or_stage_terminal_confirmation(
     timeout_secs: u64,
     confirmed_arg: bool,
 ) -> ConfirmationCheck {
-    let normalized_cmd = normalize_command_for_binding(command_str);
-    let now = Instant::now();
-    let mut map = pending_confirmations()
-        .lock()
-        .unwrap_or_else(|p| p.into_inner());
+    let norm = normalize_command_for_binding(command_str);
+    check_or_stage_pending_action(
+            thread_id,
+            request_id,
+        norm.clone(),
+        working_dir.to_path_buf(),
+            reason,
+        PendingActionKind::Shell {
+            command: norm,
+            working_dir: working_dir.to_path_buf(),
+            timeout_secs,
+        },
+            confirmed_arg,
+    )
+            }
 
-    let mut mismatch_notice: Option<&'static str> = None;
+async fn execute_pending_entry(
+    app: &AppHandle,
+    entry: PendingTerminalCommand,
+    request_id_for_chips: Option<&str>,
+) -> Result<TerminalExecutionResult, String> {
+    let canonical_home = canonical_home_dir().map_err(|e| match e {
+        HomePathError::PermissionDenied(d) | HomePathError::Invalid(d) => d,
+    })?;
+    if !entry.working_dir.starts_with(&canonical_home) {
+        return Err("Working directory resolves outside $HOME.".into());
+            }
+    let display_wd = display_home_path(&entry.working_dir, &canonical_home);
 
-    if confirmed_arg {
-        enum PriorMatch {
-            SameTurn(String),
-            Expired,
-            Approved(String),
-            Drifted,
+    match entry.kind {
+        PendingActionKind::Shell {
+            ref command,
+            ref working_dir,
+            timeout_secs,
+        } => {
+            if let Some(blocked) = check_hard_blocklist(command) {
+                return Err(format!("Blocked command: {blocked}"));
         }
-
-        let outcome = map.get(thread_id).map(|existing| {
-            if existing.request_id == request_id {
-                PriorMatch::SameTurn(existing.confirmation_id.clone())
-            } else if now > existing.expires_at {
-                PriorMatch::Expired
-            } else if existing.command == normalized_cmd && existing.working_dir == working_dir {
-                PriorMatch::Approved(existing.confirmation_id.clone())
-            } else {
-                PriorMatch::Drifted
+            if !working_dir.is_dir() {
+                return Err("Working directory no longer exists.".into());
+    }
+            let exec = execute_validated_shell_command(command, working_dir, timeout_secs).await?;
+            let succeeded = !exec.timed_out && !exec.permission_denied && exec.exit_code == Some(0);
+                let _ = app.emit(
+                    "terminal-confirmation-resolved",
+                    TerminalConfirmationResolvedPayload {
+                    confirmation_id: entry.confirmation_id.clone(),
+                    thread_id: entry.thread_id.clone(),
+                    status: if succeeded { "approved" } else { "failed" }.into(),
+                exit_code: exec.exit_code,
+                output: Some(exec.output.clone()),
+                error: if exec.timed_out {
+                    Some(exec.output.clone())
+                } else if exec.permission_denied {
+                    Some("Blocked by OS privacy permissions.".into())
+                } else {
+                    None
+                },
+            },
+        );
+            Ok(TerminalExecutionResult {
+                confirmation_id: entry.confirmation_id,
+                thread_id: entry.thread_id,
+                command: entry.display_command,
+                display_working_dir: display_wd,
+                exit_code: exec.exit_code,
+                output: exec.output,
+                truncated: exec.truncated,
+                permission_denied: exec.permission_denied,
+                timed_out: exec.timed_out,
+        })
+        }
+        PendingActionKind::WriteFile {
+            ref target_path,
+            ref parent_dir,
+            ref content,
+            append,
+        } => {
+            if !target_path.starts_with(&canonical_home) || !parent_dir.starts_with(&canonical_home)
+            {
+                return Err("Target file resolves outside $HOME.".into());
             }
-        });
-
-        match outcome {
-            Some(PriorMatch::SameTurn(cid)) => {
-                return ConfirmationCheck::NeedsPrompt {
-                    confirmation_id: cid,
-                    expires_at_ms: Utc::now().timestamp_millis()
-                        + (TERMINAL_CONFIRM_TTL_SECS as i64 * 1000),
-                    mismatch_notice: None,
-                };
+            let write_res: Result<(), std::io::Error> = async {
+                fs::create_dir_all(parent_dir).await?;
+                if append {
+                    use tokio::io::AsyncWriteExt;
+                    let mut f = fs::OpenOptions::new()
+                        .create(true)
+                        .append(true)
+                        .open(target_path)
+                        .await?;
+                    f.write_all(content.as_bytes()).await?;
+                    f.flush().await?;
+                } else {
+                    fs::write(target_path, content.as_bytes()).await?;
+                }
+                Ok(())
             }
-            Some(PriorMatch::Expired) => {
-                map.remove(thread_id);
-                mismatch_notice = Some(
-                    "Previous confirmation expired. Ask the user to confirm this command again.",
-                );
+            .await;
+            match write_res {
+                Ok(()) => {
+                    let display_target = display_home_path(target_path, &canonical_home);
+                    let msg = format!(
+                        "{} {} bytes to {}",
+                        if append { "Appended" } else { "Wrote" },
+                        content.len(),
+                        display_target
+                    );
+                    let _ = app.emit(
+                        "terminal-confirmation-resolved",
+                        TerminalConfirmationResolvedPayload {
+                            confirmation_id: entry.confirmation_id.clone(),
+                            thread_id: entry.thread_id.clone(),
+                            status: "approved".into(),
+                            exit_code: Some(0),
+                            output: Some(msg.clone()),
+                            error: None,
+                        },
+                    );
+                    let chip_req_id = request_id_for_chips.unwrap_or(&entry.request_id);
+                    if let Ok(meta) = std::fs::metadata(target_path) {
+                        let fname = target_path
+                            .file_name()
+                            .and_then(|s| s.to_str())
+                            .unwrap_or("file")
+        .to_string();
+                        let (_, mod_str) =
+                            format_system_time(meta.modified().unwrap_or(SystemTime::UNIX_EPOCH));
+                        emit_located_files(
+                            app,
+                            &entry.thread_id,
+                            chip_req_id,
+                            vec![LocatedFileChip {
+                                file_name: fname,
+                                path: strip_windows_verbatim_prefix(target_path)
+                                    .to_string_lossy()
+                                    .into_owned(),
+                                display_path: display_target.clone(),
+                                size_bytes: meta.len(),
+                                modified_at: Some(mod_str),
+                            }],
+                        );
+    }
+                    Ok(TerminalExecutionResult {
+                        confirmation_id: entry.confirmation_id,
+                        thread_id: entry.thread_id,
+                        command: display_target,
+                        display_working_dir: display_wd,
+                        exit_code: Some(0),
+                        output: msg,
+                        truncated: false,
+                        permission_denied: false,
+                        timed_out: false,
+        })
+    }
+                Err(e) => {
+                    let perm = e.kind() == std::io::ErrorKind::PermissionDenied
+                        || is_tcc_permission_text(&e.to_string());
+                    let err_msg = format!("Failed writing file: {e}");
+                    let _ = app.emit(
+                        "terminal-confirmation-resolved",
+                        TerminalConfirmationResolvedPayload {
+                            confirmation_id: entry.confirmation_id.clone(),
+                            thread_id: entry.thread_id.clone(),
+                            status: "failed".into(),
+                            exit_code: Some(1),
+                            output: None,
+                            error: Some(err_msg.clone()),
+                        },
+                    );
+                    Ok(TerminalExecutionResult {
+                        confirmation_id: entry.confirmation_id,
+                        thread_id: entry.thread_id,
+                        command: entry.display_command,
+                        display_working_dir: display_wd,
+                        exit_code: Some(1),
+                        output: err_msg,
+                        truncated: false,
+                        permission_denied: perm,
+                        timed_out: false,
+    })
+                }
             }
-            Some(PriorMatch::Approved(cid)) => {
-                map.remove(thread_id);
-                return ConfirmationCheck::Approved(cid);
-            }
-            Some(PriorMatch::Drifted) => {
-                mismatch_notice = Some(
-                    "Command or working_dir differed from the previously proposed command; ask the user to confirm this exact updated command.",
-                );
-            }
-            None => {}
         }
     }
+}
 
-    let confirmation_id = format!(
-        "confirm_{}",
-        NEXT_CONFIRM_ID.fetch_add(1, Ordering::SeqCst)
-    );
-    let expires_at = now + Duration::from_secs(TERMINAL_CONFIRM_TTL_SECS);
-    let expires_at_ms = Utc::now().timestamp_millis() + (TERMINAL_CONFIRM_TTL_SECS as i64 * 1000);
+async fn run_write_local_file(
+    app: &AppHandle,
+    thread_id: &str,
+    request_id: &str,
+    args: &Value,
+) -> String {
+    let raw_path = args["file_path"].as_str().unwrap_or("").trim();
+    if raw_path.is_empty() {
+        return json!({ "error": "Parameter 'file_path' is required." }).to_string();
+    }
+    let Some(content_str) = args["content"].as_str() else {
+        return json!({ "error": "Parameter 'content' (string) is required." }).to_string();
+    };
+    let append = args["mode"]
+        .as_str()
+        .map(|m| m.trim().eq_ignore_ascii_case("append"))
+        .unwrap_or(false);
+    let canonical_home = match canonical_home_dir() {
+        Ok(h) => h,
+        Err(e) => return e.into_json_string(),
+    };
+    let (target_path, parent_dir) = match resolve_target_file_within_home(raw_path, &canonical_home)
+    {
+        Ok(pair) => pair,
+        Err(e) => return e.into_json_string(),
+    };
+    let display_target = display_home_path(&target_path, &canonical_home);
+    let display_wd = display_home_path(&parent_dir, &canonical_home);
+    let clean_wd_str = strip_windows_verbatim_prefix(&parent_dir)
+        .to_string_lossy()
+        .into_owned();
+    let default_reason = if append {
+        format!("Append to {}", friendly_basename(raw_path))
+    } else {
+        format!("Write to {}", friendly_basename(raw_path))
+    };
+    let reason = args["reason"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(&default_reason);
+    let display_cmd = format_file_write_preview(&display_target, content_str, append);
+    let confirmed_arg = args["confirmed"].as_bool().unwrap_or(false);
 
-    map.insert(
-        thread_id.to_string(),
-        PendingTerminalCommand {
-            confirmation_id: confirmation_id.clone(),
-            thread_id: thread_id.to_string(),
-            request_id: request_id.to_string(),
-            command: normalized_cmd,
-            working_dir: working_dir.to_path_buf(),
-            reason: reason.to_string(),
-            timeout_secs,
-            expires_at,
+    match check_or_stage_pending_action(thread_id, request_id, display_cmd.clone(), parent_dir.clone(), reason,
+        PendingActionKind::WriteFile { target_path: target_path.clone(), parent_dir: parent_dir.clone(), content: content_str.to_string(), append }, confirmed_arg) {
+        ConfirmationCheck::Approved(entry) => match execute_pending_entry(app, entry, Some(request_id)).await {
+            Ok(res) => json!({ "status": if res.exit_code == Some(0) { "written" } else { "failed" },
+                "file_path": display_target, "output": res.output, "permission_denied": res.permission_denied }).to_string(),
+            Err(e) => json!({ "error": e }).to_string(),
         },
-    );
-
-    ConfirmationCheck::NeedsPrompt {
-        confirmation_id,
-        expires_at_ms,
-        mismatch_notice,
+        ConfirmationCheck::NeedsPrompt { confirmation_id, expires_at_ms, mismatch_notice } => {
+            let _ = app.emit("terminal-confirmation-requested", TerminalConfirmationPayload {
+                confirmation_id: confirmation_id.clone(), thread_id: thread_id.to_string(), request_id: request_id.to_string(),
+                command: display_cmd, working_dir: clean_wd_str, display_working_dir: display_wd,
+                reason: reason.to_string(), expires_at_ms,
+            });
+            let instruction = mismatch_notice.unwrap_or("File write staged—an Approve & Run card is now visible to the user. Briefly state what file will be written and ask them to click Approve & Run or say 'yes' to confirm.");
+            json!({ "needs_confirmation": true, "confirmation_id": confirmation_id, "file_path": display_target,
+                "mode": if append { "append" } else { "overwrite" }, "bytes": content_str.len(), "instruction": instruction }).to_string()
+        }
     }
 }
 
@@ -4394,42 +4865,24 @@ async fn run_terminal_command(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .unwrap_or("Run local command");
-
     if command_str.is_empty() {
         return json!({ "error": "Parameter 'command' cannot be empty." }).to_string();
     }
-
     if let Some(blocked_reason) = check_hard_blocklist(command_str) {
-        return json!({
-            "error": "blocked_command",
-            "detail": blocked_reason
-        })
-        .to_string();
+        return json!({ "error": "blocked_command", "detail": blocked_reason }).to_string();
     }
-
     let canonical_home = match canonical_home_dir() {
         Ok(h) => h,
         Err(e) => return e.into_json_string(),
     };
-
-    let working_dir = match args["working_dir"]
-        .as_str()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
+    let working_dir = match args["working_dir"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
         Some(raw_wd) => match resolve_path_within_home(raw_wd, &canonical_home) {
             Ok(dir) if dir.is_dir() => dir,
-            Ok(not_dir) => {
-                return json!({
-                    "error": format!("working_dir '{}' is not a directory.", not_dir.display())
-                })
-                .to_string();
-            }
+            Ok(not_dir) => return json!({ "error": format!("working_dir '{}' is not a directory.", not_dir.display()) }).to_string(),
             Err(e) => return e.into_json_string(),
         },
         None => canonical_home.clone(),
     };
-
     let timeout_secs = args["timeout_secs"].as_u64().unwrap_or(10).clamp(1, 25);
     let is_read_only = is_readonly_shell_command(command_str);
     let confirmed_arg = args["confirmed"].as_bool().unwrap_or(false);
@@ -4437,130 +4890,45 @@ async fn run_terminal_command(
     let clean_wd_str = strip_windows_verbatim_prefix(&working_dir)
         .to_string_lossy()
         .into_owned();
-
-    let mut approved_cid: Option<String> = None;
-
     if !is_read_only {
-        match check_or_stage_terminal_confirmation(
-            thread_id,
-            request_id,
-            command_str,
-            &working_dir,
-            reason,
-            timeout_secs,
-            confirmed_arg,
-        ) {
-            ConfirmationCheck::Approved(cid) => {
-                approved_cid = Some(cid);
-            }
-            ConfirmationCheck::NeedsPrompt {
-                confirmation_id,
-                expires_at_ms,
-                mismatch_notice,
-            } => {
-                let _ = app.emit(
-                    "terminal-confirmation-requested",
-                    TerminalConfirmationPayload {
-                        confirmation_id: confirmation_id.clone(),
-                        thread_id: thread_id.to_string(),
-                        request_id: request_id.to_string(),
-                        command: command_str.to_string(),
-                        working_dir: clean_wd_str.clone(),
-                        display_working_dir: display_wd,
-                        reason: reason.to_string(),
-                        expires_at_ms,
-                    },
-                );
-
-                let instruction = mismatch_notice.unwrap_or(
-                    "Do not execute yet. An Approve/Cancel confirmation card is now shown to the user. Briefly explain the command and wait for the user to click Approve or reply with confirmation.",
-                );
-
-                return json!({
-                    "needs_confirmation": true,
-                    "confirmation_id": confirmation_id,
-                    "command": command_str,
-                    "working_dir": clean_wd_str,
-                    "reason": reason,
-                    "instruction": instruction
-                })
-                .to_string();
+        let norm_cmd = normalize_command_for_binding(command_str);
+        match check_or_stage_pending_action(thread_id, request_id, norm_cmd.clone(), working_dir.clone(), reason,
+            PendingActionKind::Shell { command: norm_cmd, working_dir: working_dir.clone(), timeout_secs }, confirmed_arg) {
+            ConfirmationCheck::Approved(entry) => return match execute_pending_entry(app, entry, Some(request_id)).await {
+                Ok(res) => json!({ "exit_code": res.exit_code, "working_dir": clean_wd_str, "truncated": res.truncated,
+                    "partial_permission_denied": res.permission_denied, "output": res.output }).to_string(),
+                Err(e) => json!({ "error": e }).to_string(),
+            },
+            ConfirmationCheck::NeedsPrompt { confirmation_id, expires_at_ms, mismatch_notice } => {
+                let _ = app.emit("terminal-confirmation-requested", TerminalConfirmationPayload {
+                    confirmation_id: confirmation_id.clone(), thread_id: thread_id.to_string(), request_id: request_id.to_string(),
+                    command: command_str.to_string(), working_dir: clean_wd_str.clone(), display_working_dir: display_wd,
+                    reason: reason.to_string(), expires_at_ms,
+                });
+                let instruction = mismatch_notice.unwrap_or("Do not execute yet. An Approve & Run card is now shown to the user. Briefly explain the action and ask them to click Approve & Run or say 'yes' to confirm.");
+                return json!({ "needs_confirmation": true, "confirmation_id": confirmation_id, "command": command_str,
+                    "working_dir": clean_wd_str, "reason": reason, "instruction": instruction }).to_string();
             }
         }
     }
-
     let exec = match execute_validated_shell_command(command_str, &working_dir, timeout_secs).await
     {
         Ok(r) => r,
         Err(e) => {
-            if let Some(cid) = approved_cid {
-                let _ = app.emit(
-                    "terminal-confirmation-resolved",
-                    TerminalConfirmationResolvedPayload {
-                        confirmation_id: cid,
-                        thread_id: thread_id.to_string(),
-                        status: "failed".into(),
-                        exit_code: None,
-                        output: None,
-                        error: Some(e.clone()),
-                    },
-                );
-            }
             if is_tcc_permission_text(&e) {
                 return json!({ "error": "permission_denied", "detail": e }).to_string();
             }
             return json!({ "error": e }).to_string();
         }
     };
-
-    if let Some(cid) = approved_cid {
-        let ok_status = !exec.timed_out && !exec.permission_denied && exec.exit_code == Some(0);
-        let _ = app.emit(
-            "terminal-confirmation-resolved",
-            TerminalConfirmationResolvedPayload {
-                confirmation_id: cid,
-                thread_id: thread_id.to_string(),
-                status: if ok_status { "approved" } else { "failed" }.into(),
-                exit_code: exec.exit_code,
-                output: Some(exec.output.clone()),
-                error: if exec.timed_out {
-                    Some(exec.output.clone())
-                } else if exec.permission_denied {
-                    Some("Blocked by OS privacy permissions.".into())
-                } else {
-                    None
-                },
-            },
-        );
-    }
-
     if exec.timed_out {
-        return json!({
-            "error": "timeout",
-            "detail": exec.output
-        })
-        .to_string();
+        return json!({ "error": "timeout", "detail": exec.output }).to_string();
     }
-
     if exec.permission_denied && exec.output.starts_with("[stderr]") {
-        return json!({
-            "error": "permission_denied",
-            "detail": format!(
-                "System privacy permissions blocked this command: {}",
-                truncate_chars(&exec.raw_stderr, 600)
-            ),
-            "exit_code": exec.exit_code
-        })
-        .to_string();
+        return json!({ "error": "permission_denied", "detail": format!("System privacy permissions blocked this command: {}", truncate_chars(&exec.raw_stderr, 600)), "exit_code": exec.exit_code }).to_string();
     }
-
-    json!({
-        "exit_code": exec.exit_code,
-        "working_dir": clean_wd_str,
-        "truncated": exec.truncated,
-        "partial_permission_denied": exec.permission_denied,
-        "output": exec.output
-    })
+    json!({ "exit_code": exec.exit_code, "working_dir": clean_wd_str, "truncated": exec.truncated,
+        "partial_permission_denied": exec.permission_denied, "output": exec.output })
     .to_string()
 }
 
@@ -4574,20 +4942,16 @@ pub async fn approve_terminal_command(
         let mut map = pending_confirmations()
             .lock()
             .unwrap_or_else(|p| p.into_inner());
-        let matches_id = map
+        if map
             .get(&thread_id)
             .map(|p| p.confirmation_id == confirmation_id)
-            .unwrap_or(false);
-        if matches_id {
+            .unwrap_or(false)
+        {
             map.remove(&thread_id).unwrap()
         } else {
-            return Err(
-                "This confirmation request is no longer active (it may have already run or been superseded)."
-                    .into(),
-            );
+            return Err("This confirmation request is no longer active (it may have already run or been superseded).".into());
         }
     };
-
     if Instant::now() > entry.expires_at {
         let _ = app.emit(
             "terminal-confirmation-resolved",
@@ -4602,53 +4966,7 @@ pub async fn approve_terminal_command(
         );
         return Err("Confirmation expired. Ask the assistant to propose the action again.".into());
     }
-
-    if let Some(blocked) = check_hard_blocklist(&entry.command) {
-        return Err(format!("Blocked command: {blocked}"));
-    }
-
-    let canonical_home = canonical_home_dir().map_err(|e| match e {
-        HomePathError::PermissionDenied(d) | HomePathError::Invalid(d) => d,
-    })?;
-    if !entry.working_dir.starts_with(&canonical_home) || !entry.working_dir.is_dir() {
-        return Err("Working directory is invalid or outside $HOME.".into());
-    }
-
-    let display_wd = display_home_path(&entry.working_dir, &canonical_home);
-    let exec =
-        execute_validated_shell_command(&entry.command, &entry.working_dir, entry.timeout_secs)
-            .await?;
-
-    let succeeded = !exec.timed_out && !exec.permission_denied && exec.exit_code == Some(0);
-    let _ = app.emit(
-        "terminal-confirmation-resolved",
-        TerminalConfirmationResolvedPayload {
-            confirmation_id: entry.confirmation_id.clone(),
-            thread_id: entry.thread_id.clone(),
-            status: if succeeded { "approved" } else { "failed" }.into(),
-            exit_code: exec.exit_code,
-            output: Some(exec.output.clone()),
-            error: if exec.timed_out {
-                Some(exec.output.clone())
-            } else if exec.permission_denied {
-                Some("Blocked by OS privacy permissions.".into())
-            } else {
-                None
-            },
-        },
-    );
-
-    Ok(TerminalExecutionResult {
-        confirmation_id: entry.confirmation_id,
-        thread_id: entry.thread_id,
-        command: entry.command,
-        display_working_dir: display_wd,
-        exit_code: exec.exit_code,
-        output: exec.output,
-        truncated: exec.truncated,
-        permission_denied: exec.permission_denied,
-        timed_out: exec.timed_out,
-    })
+    execute_pending_entry(&app, entry, None).await
 }
 
 #[tauri::command]
@@ -4661,15 +4979,14 @@ pub async fn cancel_terminal_command(
         let mut map = pending_confirmations()
             .lock()
             .unwrap_or_else(|p| p.into_inner());
-        let matches_id = map
+        if map
             .get(&thread_id)
             .map(|p| p.confirmation_id == confirmation_id)
-            .unwrap_or(false);
-        if matches_id {
+            .unwrap_or(false)
+        {
             map.remove(&thread_id);
         }
     }
-
     let _ = app.emit(
         "terminal-confirmation-resolved",
         TerminalConfirmationResolvedPayload {
@@ -4682,6 +4999,450 @@ pub async fn cancel_terminal_command(
         },
     );
     Ok(())
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum UserConfirmationIntent {
+    Approve,
+    Cancel,
+    Other,
+}
+
+fn classify_confirmation_reply(raw: &str) -> UserConfirmationIntent {
+    let cleaned: String = raw
+        .trim()
+        .to_ascii_lowercase()
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '\'' || c.is_whitespace() {
+                c
+            } else {
+                ' '
+            }
+        })
+        .collect::<String>()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    if cleaned.is_empty() || cleaned.split_whitespace().count() > 8 {
+        return UserConfirmationIntent::Other;
+    }
+    let words: Vec<&str> = cleaned.split_whitespace().collect();
+    if words.iter().any(|w| {
+        matches!(
+            *w,
+            "but" | "instead" | "change" | "different" | "other" | "except" | "wait"
+        )
+    }) {
+        return UserConfirmationIntent::Other;
+    }
+    if matches!(
+        cleaned.as_str(),
+        "no" | "nope"
+            | "nah"
+            | "no thanks"
+            | "cancel"
+            | "cancel it"
+            | "cancel that"
+            | "abort"
+            | "stop"
+            | "dont"
+            | "don't"
+            | "do not"
+            | "dont do it"
+            | "don't do it"
+            | "do not do it"
+            | "dont run it"
+            | "don't run it"
+            | "never mind"
+            | "nevermind"
+            | "forget it"
+    ) {
+        return UserConfirmationIntent::Cancel;
+    }
+    if matches!(
+        cleaned.as_str(),
+        "yes"
+            | "yeah"
+            | "yep"
+            | "yup"
+            | "sure"
+            | "ok"
+            | "okay"
+            | "approve"
+            | "approved"
+            | "approve it"
+            | "approve and run"
+            | "click approve"
+            | "confirm"
+            | "confirmed"
+            | "go ahead"
+            | "do it"
+            | "run it"
+            | "execute"
+            | "execute it"
+            | "save it"
+            | "write it"
+            | "proceed"
+            | "yes please"
+            | "yes do it"
+            | "yes run it"
+            | "yes approve"
+            | "yes approve it"
+            | "yes go ahead"
+            | "ok do it"
+            | "okay do it"
+            | "ok go ahead"
+            | "okay go ahead"
+            | "sure go ahead"
+            | "sure do it"
+            | "please do it"
+            | "please approve"
+    ) {
+        return UserConfirmationIntent::Approve;
+    }
+    UserConfirmationIntent::Other
+}
+
+pub fn describe_pending_confirmation(thread_id: &str) -> Option<String> {
+    let now = Instant::now();
+    let mut map = pending_confirmations()
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    match map.get(thread_id) {
+        Some(entry) if now <= entry.expires_at => Some(format!(
+            "Reason: {} | Action: {}",
+            entry.reason,
+            truncate_chars(&entry.display_command, 280)
+        )),
+        Some(_) => {
+            map.remove(thread_id);
+            None
+        }
+        None => None,
+    }
+}
+
+pub async fn try_resolve_spoken_or_typed_confirmation(
+    app: &AppHandle,
+    thread_id: &str,
+    request_id: &str,
+    user_text: &str,
+) -> Option<(String, String)> {
+    let intent = classify_confirmation_reply(user_text);
+    if intent == UserConfirmationIntent::Other {
+        return None;
+    }
+    let entry = {
+        let now = Instant::now();
+        let mut map = pending_confirmations()
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        match map.get(thread_id) {
+            Some(p) if now <= p.expires_at => map.remove(thread_id),
+            Some(_) => {
+                map.remove(thread_id);
+                None
+            }
+            None => None,
+        }
+    }?;
+    match intent {
+        UserConfirmationIntent::Approve => match execute_pending_entry(app, entry, Some(request_id)).await {
+            Ok(res) => Some(("Completed approved action".into(), format!("[SYSTEM: The user just confirmed the pending action, and it has ALREADY been executed. Outcome: exit_code={:?}, output=\"{}\". Confirm the completed result naturally to the user without calling the tool again.]", res.exit_code, truncate_chars(&res.output, 800)))),
+            Err(err) => Some(("Approved action failed".into(), format!("[SYSTEM: The user confirmed the pending action, but execution failed with: {err}. Report this plainly.]"))),
+        },
+        UserConfirmationIntent::Cancel => {
+            let _ = app.emit("terminal-confirmation-resolved", TerminalConfirmationResolvedPayload {
+                confirmation_id: entry.confirmation_id, thread_id: entry.thread_id, status: "cancelled".into(),
+                exit_code: None, output: None, error: None,
+            });
+            Some(("Cancelled pending action".into(), format!("[SYSTEM: The user cancelled the pending action ({}). Acknowledge briefly that it was cancelled and nothing was changed.]", entry.reason)))
+        }
+        UserConfirmationIntent::Other => None,
+    }
+}
+
+pub fn needs_uncalled_tool_retry(assistant_text: &str, user_text: &str, thread_id: &str) -> bool {
+    let reply_low = assistant_text.to_ascii_lowercase();
+    let has_pending = describe_pending_confirmation(thread_id).is_some();
+    if !has_pending
+        && [
+            "click approve",
+            "click on approve",
+            "tap approve",
+            "press approve",
+            "approve & run",
+            "approve and run",
+            "approve button",
+            "confirmation card",
+        ]
+        .iter()
+        .any(|s| reply_low.contains(s))
+    {
+        return true;
+    }
+    let user_low = user_text.to_ascii_lowercase();
+    let asks_mutation = [
+        "write ",
+        "save ",
+        "append ",
+        "create ",
+        "make a ",
+        "move ",
+        "rename ",
+        "delete ",
+        "set a timer",
+        "start a timer",
+        "attach ",
+    ]
+    .iter()
+    .any(|s| user_low.contains(s))
+        && [
+            "file",
+            "folder",
+            "directory",
+            ".txt",
+            ".md",
+            ".json",
+            ".csv",
+            "desktop",
+            "downloads",
+            "documents",
+            "timer",
+        ]
+        .iter()
+        .any(|s| user_low.contains(s));
+    let claims_action = !reply_low.contains('?')
+        && [
+            "i'll ", "i will ", "i've ", "i have ", "done", "created ", "written ", "saved ",
+        ]
+        .iter()
+        .any(|s| reply_low.contains(s));
+    asks_mutation && claims_action
+}
+
+const GEMMA_STR_DELIM: &str = "<|\"|>";
+
+fn escape_raw_newlines_in_json_strings(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len() + 8);
+    let mut in_str = false;
+    let mut esc = false;
+    for c in raw.chars() {
+        if in_str {
+            if esc {
+                esc = false;
+                out.push(c);
+                continue;
+            }
+            if c == '\\' {
+                esc = true;
+                out.push(c);
+            } else if c == '"' {
+                in_str = false;
+                out.push(c);
+            } else if c == '\n' {
+                out.push_str("\\n");
+            } else if c == '\r' {
+                out.push_str("\\r");
+            } else if c == '\t' {
+                out.push_str("\\t");
+            } else {
+                out.push(c);
+            }
+        } else {
+            if c == '"' {
+                in_str = true;
+            }
+            out.push(c);
+        }
+    }
+    out
+}
+
+fn parse_gemma_value(input: &str) -> Option<(Value, &str)> {
+    let s = input.trim_start();
+    if s.is_empty() {
+        return None;
+    }
+    if let Some(after_open) = s.strip_prefix(GEMMA_STR_DELIM) {
+        return if let Some(end_idx) = after_open.find(GEMMA_STR_DELIM) {
+            Some((
+                Value::String(after_open[..end_idx].to_string()),
+                &after_open[end_idx + GEMMA_STR_DELIM.len()..],
+            ))
+        } else {
+            Some((Value::String(after_open.to_string()), ""))
+        };
+    }
+    if s.starts_with('"') || s.starts_with('\'') {
+        let quote = s.chars().next()?;
+        let after_q = &s[quote.len_utf8()..];
+        let mut out = String::new();
+        let mut chars = after_q.char_indices();
+        while let Some((idx, ch)) = chars.next() {
+            if ch == '\\' {
+                if let Some((_, next_ch)) = chars.next() {
+                    out.push(match next_ch {
+                        'n' => '\n',
+                        'r' => '\r',
+                        't' => '\t',
+                        '\\' => '\\',
+                        '"' => '"',
+                        '\'' => '\'',
+                        other => other,
+                    });
+                }
+                continue;
+            }
+            if ch == quote {
+                return Some((Value::String(out), &after_q[idx + quote.len_utf8()..]));
+            }
+            out.push(ch);
+        }
+        return Some((Value::String(out), ""));
+    }
+    if let Some(mut rest) = s.strip_prefix('{') {
+        let mut map = serde_json::Map::new();
+        loop {
+            rest = rest.trim_start();
+            if rest.is_empty() {
+                break;
+            }
+            if let Some(after_close) = rest.strip_prefix('}') {
+                return Some((Value::Object(map), after_close));
+            }
+            let (key, after_key) = if rest.starts_with(GEMMA_STR_DELIM)
+                || rest.starts_with('"')
+                || rest.starts_with('\'')
+            {
+                let (k, rem) = parse_gemma_value(rest)?;
+                (k.as_str()?.to_string(), rem)
+            } else {
+                let colon = rest.find(':')?;
+                (rest[..colon].trim().to_string(), &rest[colon..])
+            };
+            rest = after_key.trim_start().strip_prefix(':')?;
+            let (val, after_val) = parse_gemma_value(rest)?;
+            map.insert(key, val);
+            rest = after_val.trim_start();
+            if let Some(after_comma) = rest.strip_prefix(',') {
+                rest = after_comma;
+            }
+        }
+        return Some((Value::Object(map), rest));
+    }
+    if let Some(mut rest) = s.strip_prefix('[') {
+        let mut arr = Vec::new();
+        loop {
+            rest = rest.trim_start();
+            if rest.is_empty() {
+                break;
+            }
+            if let Some(after_close) = rest.strip_prefix(']') {
+                return Some((Value::Array(arr), after_close));
+            }
+            let (val, after_val) = parse_gemma_value(rest)?;
+            arr.push(val);
+            rest = after_val.trim_start();
+            if let Some(after_comma) = rest.strip_prefix(',') {
+                rest = after_comma;
+            }
+        }
+        return Some((Value::Array(arr), rest));
+    }
+    let end = s
+        .find(|c: char| matches!(c, ',' | '}' | ']') || c.is_whitespace())
+        .unwrap_or(s.len());
+    let token = &s[..end];
+    if token.is_empty() {
+        return None;
+    }
+    let val = match token {
+        "true" | "True" => Value::Bool(true),
+        "false" | "False" => Value::Bool(false),
+        "null" | "None" => Value::Null,
+        _ => {
+            if let Ok(i) = token.parse::<i64>() {
+                Value::Number(i.into())
+            } else if let Ok(f) = token.parse::<f64>() {
+                serde_json::Number::from_f64(f)
+                    .map(Value::Number)
+                    .unwrap_or_else(|| Value::String(token.to_string()))
+            } else {
+                Value::String(token.to_string())
+            }
+        }
+    };
+    Some((val, &s[end..]))
+}
+
+pub fn parse_tool_arguments(raw: &str) -> Value {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return json!({});
+    }
+    if let Ok(v) = serde_json::from_str::<Value>(trimmed) {
+        if v.is_object() {
+            return v;
+        }
+    }
+    let newline_escaped = escape_raw_newlines_in_json_strings(trimmed);
+    if let Ok(v) = serde_json::from_str::<Value>(&newline_escaped) {
+        if v.is_object() {
+            return v;
+        }
+    }
+    if let Some((val, _)) = parse_gemma_value(trimmed) {
+        if val.is_object() {
+            return val;
+        }
+    }
+    json!({})
+}
+
+pub fn parse_raw_gemma_tool_call(raw_block: &str) -> Option<(String, Value)> {
+    let trimmed = raw_block
+        .trim()
+        .trim_start_matches("<|tool_call>")
+        .trim_end_matches("<tool_call|>")
+        .trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed.starts_with('{') {
+        let obj = parse_tool_arguments(trimmed);
+        let name = obj["name"]
+            .as_str()
+            .or_else(|| obj["function"]["name"].as_str())?
+            .trim()
+            .to_string();
+        let raw_args = obj
+            .get("arguments")
+            .or_else(|| obj.get("parameters"))
+            .or_else(|| obj["function"].get("arguments"));
+        let args = match raw_args {
+            Some(Value::String(s)) => parse_tool_arguments(s),
+            Some(Value::Object(m)) => Value::Object(m.clone()),
+            _ => json!({}),
+        };
+        return Some((name, args));
+    }
+    let without_call = trimmed.strip_prefix("call:").unwrap_or(trimmed).trim();
+    let brace_pos = without_call.find('{')?;
+    let fn_name = without_call[..brace_pos]
+        .trim()
+        .trim_end_matches('(')
+        .trim();
+    if fn_name.is_empty()
+        || !fn_name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_')
+    {
+        return None;
+    }
+    let args_slice = without_call[brace_pos..].trim_end_matches(')').trim();
+    Some((fn_name.to_string(), parse_tool_arguments(args_slice)))
 }
 
 #[cfg(test)]
@@ -4833,6 +5594,58 @@ mod system_tools_tests {
             true,
         );
         assert!(matches!(approved, ConfirmationCheck::Approved(_)));
+    }
+
+    #[test]
+    fn confirmation_reply_rejects_qualified_approval() {
+        assert_eq!(
+            classify_confirmation_reply("Yes, please."),
+            UserConfirmationIntent::Approve
+        );
+        assert_eq!(
+            classify_confirmation_reply("yes, but use a different file"),
+            UserConfirmationIntent::Other
+        );
+        assert_eq!(
+            classify_confirmation_reply("cancel that"),
+            UserConfirmationIntent::Cancel
+        );
+    }
+
+    #[test]
+    fn gemma_tool_call_parser_handles_native_arguments() {
+        let (name, args) = parse_raw_gemma_tool_call(
+            "<|tool_call>call:write_local_file({file_path:<|\"|>~/notes/todo.txt<|\"|>,content:<|\"|>first line\nsecond line<|\"|>,mode:append,confirmed:False})<tool_call|>",
+        )
+        .expect("Gemma tool call should parse");
+
+        assert_eq!(name, "write_local_file");
+        assert_eq!(args["file_path"], "~/notes/todo.txt");
+        assert_eq!(args["content"], "first line\nsecond line");
+        assert_eq!(args["mode"], "append");
+        assert_eq!(args["confirmed"], false);
+    }
+
+    #[test]
+    fn new_file_path_resolution_allows_missing_parents_but_rejects_traversal() {
+        let root = std::env::temp_dir().join(format!(
+            "local-desk-home-path-{}-{}",
+            std::process::id(),
+            NEXT_CONFIRM_ID.fetch_add(1, Ordering::SeqCst)
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let home = std::fs::canonicalize(&root).unwrap();
+
+        let (target, parent) =
+            resolve_target_file_within_home("~/new/nested/file.txt", &home).unwrap();
+        assert_eq!(target, home.join("new/nested/file.txt"));
+        assert_eq!(parent, home.join("new/nested"));
+        assert!(matches!(
+            resolve_target_file_within_home("../outside.txt", &home),
+            Err(HomePathError::Invalid(_))
+        ));
+
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

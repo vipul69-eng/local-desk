@@ -22,15 +22,29 @@ static NEXT_CONFIRM_ID: AtomicU64 = AtomicU64::new(1);
 const TERMINAL_CONFIRM_TTL_SECS: u64 = 600;
 
 #[derive(Clone, Debug)]
+enum PendingActionKind {
+    Shell {
+        command: String,
+        working_dir: PathBuf,
+        timeout_secs: u64,
+    },
+    WriteFile {
+        target_path: PathBuf,
+        parent_dir: PathBuf,
+        content: String,
+        append: bool,
+    },
+}
+
+#[derive(Clone, Debug)]
 struct PendingTerminalCommand {
     confirmation_id: String,
     thread_id: String,
     request_id: String,
-    command: String,
+    display_command: String,
     working_dir: PathBuf,
-    #[allow(dead_code)]
     reason: String,
-    timeout_secs: u64,
+    kind: PendingActionKind,
     expires_at: Instant,
 }
 
@@ -248,8 +262,9 @@ Current local clock: {today_human} ({today_iso}), {time_now}.\n\
 Operating principles:\n\
 - {CONVERSATION_RULE}\n\
 - Anchor temporal reasoning to {today_iso}: dates earlier than {today_iso} are in the past; dates after {today_iso} are in the future.\n\
-- Local system & file tools: use `find_local_files` to locate downloads, images, documents, or folders in the user's home directory; use `inspect_local_file` to check a file's size/date or preview text/code/config/CSV/JSON files; use `get_system_info` for OS/hardware specs, disk free space, battery, top CPU/memory processes, network status, or connected displays/audio; and use `run_terminal_command` for deeper read-only CLI checks or user-requested shell actions.\n\
-- Confirmation & privacy rules: if `run_terminal_command` returns `needs_confirmation: true`, stop and let the user click Approve on the confirmation card or confirm in their next message—only set `confirmed: true` with the exact same `command` and `working_dir` after the user explicitly approves. If any tool returns `permission_denied` (macOS TCC privacy restriction), state plainly which folder or resource macOS blocked instead of looping on alternative shell commands.\n\
+- Local system & file tools: use `find_local_files` to locate files/folders; `inspect_local_file` to preview files; `write_local_file` whenever the user asks to create, save, write, or append text/code/notes into a file inside `$HOME`; `get_system_info` for hardware/OS/storage/battery/process checks; and `run_terminal_command` for CLI checks or shell actions (mv, cp, mkdir, rm, open).\n\
+- CRITICAL tool-first & confirmation rules: The Approve/Cancel confirmation card ONLY appears in the UI when you actually call `write_local_file` or `run_terminal_command`. NEVER tell the user to "click Approve", NEVER mention a confirmation card, and NEVER claim you created, wrote, moved, or changed a file or ran a command unless you called the tool in this turn. Always call the tool FIRST.\n\
+- If any tool returns `permission_denied` (macOS TCC privacy restriction), state plainly which folder or resource macOS blocked instead of looping on alternative shell commands.\n\
 - Attaching local files & images to chat: when the user asks (by voice or text) to attach, add, load, or pull local files, PDFs, Word docs, CSVs, code files, screenshots, or images into this chat for RAG or visual analysis—even without giving an exact path (e.g., 'attach the latest PDF from Downloads' or 'attach the two images on my Desktop')—call `attach_files_to_chat` directly.\n\
 - Other local tools: use `index_local_document` only when the user wants you to read or summarise a specific rich document/image by path; use `search_documents`, `read_document_pages`, `read_document_chunks`, or `inspect_pdf_page_visually` for indexed documents; `evaluate_math` for exact arithmetic; `manage_records` for Local Desk's own saved lists/notes; and `set_timer` for countdowns.\n\
 - When answering from attached local documents, cite the document name and page number (e.g., `[report.pdf, p. 4]`).\n\
@@ -442,6 +457,40 @@ pub fn tool_definitions(allow_online: bool, has_indexed_docs: bool) -> Vec<Value
                         }
                     },
                     "required": ["file_path"]
+                }
+            }
+        }),
+        json!({
+            "type": "function",
+            "function": {
+                "name": "write_local_file",
+                "description": "Create, overwrite, or append text/code/markdown/JSON/CSV content to a local file inside $HOME (such as '~/Desktop/notes.txt' or '~/Documents/todo.md'). Automatically displays an Approve/Cancel confirmation card in the UI before writing to disk. Always call this tool instead of shell echo/cat redirects when writing files.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "file_path": {
+                            "type": "string",
+                            "description": "Target file path inside $HOME (supports '~/...')."
+                        },
+                        "content": {
+                            "type": "string",
+                            "description": "Exact text content to write or append."
+                        },
+                        "mode": {
+                            "type": "string",
+                            "enum": ["overwrite", "append"],
+                            "description": "Whether to overwrite the file (default) or append to the end."
+                        },
+                        "reason": {
+                            "type": "string",
+                            "description": "Short plain-language description shown on the Approve card."
+                        },
+                        "confirmed": {
+                            "type": "boolean",
+                            "description": "Set true ONLY after the user explicitly approved a prior confirmation prompt."
+                        }
+                    },
+                    "required": ["file_path", "content"]
                 }
             }
         }),
@@ -773,6 +822,14 @@ pub fn friendly_tool_label(name: &str, args: &Value, done: bool) -> String {
                 format!("Inspecting \"{short}\"...")
             }
         }
+        "write_local_file" => {
+            let short = friendly_basename(args["file_path"].as_str().unwrap_or("file"));
+            if done {
+                format!("Prepared file write to \"{short}\" for approval")
+            } else {
+                format!("Preparing write to \"{short}\"...")
+            }
+        }
         "get_system_info" => {
             let cat = args["category"].as_str().unwrap_or("overview").trim();
             match (cat, done) {
@@ -956,6 +1013,10 @@ pub async fn execute_tool(
         ),
         "inspect_local_file" => (
             run_inspect_local_file(app, thread_id, request_id, args).await,
+            Vec::new(),
+        ),
+        "write_local_file" => (
+            run_write_local_file(app, thread_id, request_id, args).await,
             Vec::new(),
         ),
         "get_system_info" => (run_get_system_info(args).await, Vec::new()),
@@ -4683,6 +4744,7 @@ pub async fn cancel_terminal_command(
     );
     Ok(())
 }
+
 
 #[cfg(test)]
 mod system_tools_tests {

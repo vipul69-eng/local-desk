@@ -3,6 +3,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { joinSpokenFileNames, normalizeWhisperTranscript } from "../lib/whisperText";
 import { sanitizeSpeechTextClient } from "../lib/toolHygiene";
+import { friendlyVoiceError } from "../lib/voiceErrors";
 import type {
   SpeechModelProgress,
   SpeechSetupNeed,
@@ -570,7 +571,12 @@ export function useLocalVoice({
   const [liveTranscript, setLiveTranscript] = useState("");
   const [missingPermission, setMissingPermission] = useState<"microphone" | "speech" | null>(null);
   const [permissionDeniedHint, setPermissionDeniedHint] = useState(false);
-  const [voiceError, setVoiceError] = useState<string | null>(null);
+  const [voiceError, setVoiceErrorState] = useState<string | null>(null);
+  // Every voice error shown to the user is one of a few fixed sentences, never raw API text.
+  const setVoiceError = useCallback((raw: string | null) => {
+    if (raw !== null) console.warn("Voice error:", raw);
+    setVoiceErrorState(raw === null ? null : friendlyVoiceError(raw));
+  }, []);
   // Speech is transcribed by a local Whisper model. These say what is still missing for that
   // (shown only once the user actually tries to talk) and how its one-time download is going.
   const [speechSetup, setSpeechSetup] = useState<SpeechSetupNeed | null>(null);

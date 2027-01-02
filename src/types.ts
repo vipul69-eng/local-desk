@@ -20,6 +20,14 @@ export interface AppBootstrap {
   downloaded_bytes: number;
   server_status: ServerStatus;
   last_error: string | null;
+  /** Set when the Quick Bar keyboard shortcut couldn't be registered (usually taken by another app). */
+  shortcut_warning?: string | null;
+}
+
+export interface ChatThreadListing {
+  threads: ChatThreadSummary[];
+  /** Files that couldn't be read; they were moved to `chats/unreadable`. */
+  unreadable: string[];
 }
 
 export interface DownloadProgressPayload {
@@ -105,6 +113,8 @@ export interface StoredChatThread {
   createdAt: number;
   updatedAt: number;
   messages: UiChatMessage[];
+  /** Set by the backend; goes up with every write. Missing in files from older versions. */
+  revision?: number;
 }
 
 export interface ChatThreadSummary {
@@ -114,6 +124,7 @@ export interface ChatThreadSummary {
   updatedAt: number;
   messageCount: number;
   hasDocuments: boolean;
+  revision: number;
 }
 
 export interface TimerUpdatePayload {
@@ -348,6 +359,7 @@ export interface TerminalExecutionResult {
   truncated: boolean;
   permissionDenied: boolean;
   timedOut: boolean;
+  friendlyError?: string | null;
 }
 
 

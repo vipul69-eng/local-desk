@@ -177,7 +177,7 @@ export function isVoiceContinuation(
   nowMs: number
 ): boolean {
   if (!nextFromVoice || !prev) return false;
-  if (prev.role !== "user" || !prev.fromVoice || prev.localAction) return false;
+  if (prev.role !== "user" || !prev.fromVoice || prev.localAction || prev.failed) return false;
   if (typeof prev.createdAt !== "number" || !Number.isFinite(prev.createdAt)) return false;
   const gap = nowMs - prev.createdAt;
   return gap >= 0 && gap <= VOICE_CONTINUATION_MS;

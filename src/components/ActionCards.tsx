@@ -145,7 +145,7 @@ export function TerminalConfirmationCard({
   const [localBusy, setLocalBusy] = useState(false);
   const [localError, setLocalError] = useState<string | null>(null);
 
-  const { status, command, displayWorkingDir, reason, exitCode, output, error } = confirmation;
+  const { status, command, displayWorkingDir, reason, output, error } = confirmation;
   const isRunning = status === "running" || localBusy;
   const isPending = status === "pending" && !localBusy;
   const mergedError = error || localError;
@@ -194,14 +194,14 @@ export function TerminalConfirmationCard({
       : status === "pending"
       ? "Confirmation required"
       : status === "approved"
-      ? `Approved · Exit ${exitCode ?? 0}`
+      ? "Done"
       : status === "cancelled"
       ? "Cancelled"
       : status === "expired"
       ? "Expired"
       : status === "superseded"
       ? "Superseded"
-      : `Failed${exitCode != null ? ` · Exit ${exitCode}` : ""}`;
+      : "Didn't work";
 
   return (
     <div
@@ -250,7 +250,7 @@ export function TerminalConfirmationCard({
 
       {mergedError && <div className="p0-confirm-error">{mergedError}</div>}
 
-      {output && output.trim().length > 0 && (
+      {status !== "failed" && output && output.trim().length > 0 && (
         <div className="p0-confirm-output-wrap">
           <button
             type="button"

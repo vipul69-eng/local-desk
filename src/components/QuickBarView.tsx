@@ -12,7 +12,9 @@ import {
   useLocalVoice,
   type VoiceInterruptInfo,
 } from "../hooks/useLocalVoice";
+import { LANGUAGE_OPTIONS } from "../hooks/useLocalAi";
 import { buildHistoryForApi, isVoiceContinuation } from "../lib/chatHistory";
+import { stripErrorCode } from "../lib/errorCodes";
 import type {
   ChatStreamPayload,
   QuickBarShownPayload,
@@ -49,6 +51,12 @@ function readInitialSeeScreen(): boolean {
   } catch {
     return false;
   }
+}
+
+/** The language name for a saved language code; English when the code is unknown. */
+function languageNameFor(code: string | undefined): string {
+  const upper = (code ?? "").toUpperCase();
+  return (LANGUAGE_OPTIONS.find((opt) => opt.code === upper) ?? LANGUAGE_OPTIONS[0]).name;
 }
 
 function stripBase64DataUrls(text: string): string {
@@ -180,7 +188,7 @@ export function QuickBarView() {
   const [input, setInput] = useState("");
   const [messages, setMessages] = useState<UiChatMessage[]>([]);
   const [pendingImages, setPendingImages] = useState<{ id: string; dataUrl: string }[]>([]);
-  const [allowOnline, setAllowOnline] = useState(true);
+  const [allowOnline, setAllowOnline] = useState(false);
   const [seeScreen, setSeeScreen] = useState<boolean>(readInitialSeeScreen);
   const [screenCapture, setScreenCapture] = useState<ScreenCapturePayload | null>(null);
   const [screenDismissed, setScreenDismissed] = useState(false);
@@ -195,6 +203,8 @@ export function QuickBarView() {
   const [copied, setCopied] = useState(false);
   const [errorText, setErrorText] = useState<string | null>(null);
   const [persistedUserName, setPersistedUserName] = useState<string | null>(null);
+  /** The reply language chosen in the main window (e.g. "Hindi"). */
+  const [languageName, setLanguageName] = useState(LANGUAGE_OPTIONS[0].name);
 
   const threadIdRef = useRef<string>(crypto.randomUUID());
   const createdAtRef = useRef<number>(Date.now());
@@ -211,6 +221,8 @@ export function QuickBarView() {
   const permissionMissingRef = useRef(permissionMissing);
   const allowOnlineRef = useRef(allowOnline);
   const persistedUserNameRef = useRef<string | null>(null);
+  const languageNameRef = useRef(languageName);
+  const settingsLoadedRef = useRef<Promise<void> | null>(null);
   const ttsEnabledLatestRef = useRef(false);
   const prepareSpeechRef = useRef<(msgId: string) => void>(() => {});
   /** voice.abandonTurn, reachable from callbacks that are created before the voice hook. */
@@ -250,6 +262,7 @@ export function QuickBarView() {
   permissionMissingRef.current = permissionMissing;
   allowOnlineRef.current = allowOnline;
   persistedUserNameRef.current = persistedUserName;
+  languageNameRef.current = languageName;
 
   const applyFreshCapture = useCallback((captured: ScreenCapturePayload) => {
     screenCaptureRef.current = captured;
@@ -440,6 +453,7 @@ export function QuickBarView() {
           (fromVoice || !screenDismissedRef.current);
 
         let activeScreen = wantsLiveScreen ? screenCaptureRef.current : null;
+        let captureFailed = false;
 
         // Always grab a fresh screen + high-res OCR snapshot on spoken turns and any turn >450ms
         // after initial hotkey capture, so navigating tabs in Safari or switching apps is reflected immediately.
@@ -451,24 +465,30 @@ export function QuickBarView() {
               const fresh = await invoke<ScreenCapturePayload>("capture_active_screen", {
                 includeOcr: true,
               });
-              if (turn === turnSeqRef.current) {
+              // See screen may have been switched off while this capture was running.
+              if (turn === turnSeqRef.current && seeScreenRef.current) {
                 activeScreen = fresh;
                 applyFreshCapture(fresh);
               }
             } catch (err) {
-              const msg = String(err);
-              if (msg.toLowerCase().includes("permission")) {
+              // Never fall back to the older capture: it would be sent as "the screen now".
+              activeScreen = null;
+              setScreenCapture(null);
+              screenCaptureRef.current = null;
+              if (String(err).toLowerCase().includes("permission")) {
                 setPermissionMissing(true);
                 permissionMissingRef.current = true;
-                activeScreen = null;
-                setScreenCapture(null);
-                screenCaptureRef.current = null;
+              } else {
+                captureFailed = true;
               }
             } finally {
               stopCaptureIndicator(turn);
             }
           }
         }
+        // The saved settings (web search, language, name) are read when the bar opens; a
+        // request made before that finished waits for them.
+        await settingsLoadedRef.current;
         // Stopped, or a newer request came in, while the screen was being captured.
         if (turn !== turnSeqRef.current) return;
         // See screen switched off during the capture: the screen is not sent.
@@ -479,19 +499,21 @@ export function QuickBarView() {
           return;
         }
 
-        setErrorText(null);
-
-        const isScreenTurn = Boolean(activeScreen);
+        setErrorText(
+          captureFailed ? "Couldn't see your screen this time, so the answer doesn't use it." : null
+        ); = Boolean(activeScreen);
         const promptText =
           text ||
           (isScreenTurn
             ? "Explain what is currently on my screen."
             : "Analyze the attached image(s).");
 
+        // Pasted images go along with the screenshot, never instead of it or dropped.
+        const pastedImages = imgsSnapshot.map((img) => img.dataUrl);
         const currentTurnImages =
           isScreenTurn && activeScreen
-            ? [activeScreen.imageDataUrl]
-            : imgsSnapshot.map((img) => img.dataUrl);
+            ? [activeScreen.imageDataUrl, ...pastedImages]
+            : pastedImages;
 
         const screenContext: ScreenTurnContext | null =
           isScreenTurn && activeScreen
@@ -510,7 +532,7 @@ export function QuickBarView() {
           id: crypto.randomUUID(),
           role: "user",
           content: promptText,
-          images: !isScreenTurn && currentTurnImages.length > 0 ? currentTurnImages : undefined,
+          images: pastedImages.length > 0 ? pastedImages : undefined,
           screenApp: screenBadgeLabel,
           fromVoice,
           createdAt: arrivedAt,
@@ -555,7 +577,7 @@ export function QuickBarView() {
             messages: historyForApi,
             allowOnlineTools: allowOnlineRef.current,
             responseStyle: "quick",
-            language: "English",
+            language: languageNameRef.current,
             userName: persistedUserNameRef.current || storedUserName || null,
             screenContext,
             voiceMode: fromVoice || ttsEnabledLatestRef.current,
@@ -608,7 +630,7 @@ export function QuickBarView() {
 
   const voice = useLocalVoice({
     windowLabel: "quick-bar",
-    languageName: "English",
+    languageName,
     isStreaming,
     isCapturingScreen,
     hasStreamingText,
@@ -727,21 +749,14 @@ export function QuickBarView() {
       });
       if (threadIdRef.current !== targetThreadId) return;
   
-      const ok = !res.timedOut && !res.permissionDenied && res.exitCode === 0;
-      const outcomeText = ok
-        ? "exit 0"
-        : res.timedOut
-          ? "timed out"
-          : res.permissionDenied
-            ? "permission denied"
-            : `exit ${res.exitCode ?? "error"}`;
+      const ok = !res.friendlyError;
   
       const noteMsg: UiChatMessage = {
         id: crypto.randomUUID(),
         role: "assistant",
         content: ok
-          ? `Approved and completed \`${res.command}\` in ${res.displayWorkingDir} (${outcomeText}).`
-          : `Approved \`${res.command}\` in ${res.displayWorkingDir} (${outcomeText}).`,
+          ? `Done: ${res.command}`
+          : res.friendlyError ?? "That action didn't work.",
         localAction: true,
         createdAt: Date.now(),
       };
@@ -755,12 +770,8 @@ export function QuickBarView() {
                   ...m.terminalConfirmation,
                   status: ok ? ("approved" as const) : ("failed" as const),
                   exitCode: res.exitCode,
-                  output: res.output,
-                  error: res.timedOut
-                    ? res.output
-                    : res.permissionDenied
-                      ? "Blocked by OS privacy permissions."
-                      : null,
+                  output: ok ? res.output : null,
+                  error: ok ? null : res.friendlyError ?? null,
                 },
               }
             : m
@@ -831,10 +842,15 @@ export function QuickBarView() {
     document.body.classList.add("quickbar-transparent");
 
     invoke("set_quick_bar_see_screen", { enabled: seeScreenRef.current }).catch(() => {});
-    invoke<AssistantConfig>("get_assistant_config")
+    settingsLoadedRef.current = invoke<AssistantConfig>("get_assistant_config")
       .then((cfg) => {
+        // The refs too: a request waiting on this reads them before the next render.
+        allowOnlineRef.current = cfg.allowOnlineTools;
+        persistedUserNameRef.current = cfg.userName ?? null;
+        languageNameRef.current = languageNameFor(cfg.languageCode);
         setAllowOnline(cfg.allowOnlineTools);
         setPersistedUserName(cfg.userName ?? null);
+        setLanguageName(languageNameFor(cfg.languageCode));
       })
       .catch(() => {});
 
@@ -1048,6 +1064,7 @@ export function QuickBarView() {
      if (disposed) return;
      setAllowOnline(e.payload.allowOnlineTools);
      setPersistedUserName(e.payload.userName ?? null);
+     setLanguageName(languageNameFor(e.payload.languageCode));
    });
    if (disposed) return unCfg();
    unsubs.push(unCfg);
@@ -1373,9 +1390,17 @@ const unConfirmReq = await listen<TerminalConfirmationPayload>(
     };
 
     try {
-      await invoke("save_chat_thread", { thread: payload });
-    } catch {
-      // Proceed to main window even if save fails
+      // A new conversation: it must not exist on disk yet (revision 0).
+      await invoke("save_chat_thread", { thread: payload, expectedRevision: 0 });
+    } catch (err) {
+      // The main window could only open a conversation that was never saved. Keep it here, so
+      // nothing is lost, and let the user try again.
+      setErrorText(
+        `Couldn't move this conversation to the full window, so it stays here. ${stripErrorCode(
+          String(err)
+        )}`
+      );
+      return;
     }
 
     threadIdRef.current = crypto.randomUUID();
@@ -1547,7 +1572,19 @@ const unConfirmReq = await listen<TerminalConfirmationPayload>(
                       setAllowOnline(next);
                       void invoke("update_assistant_preferences", {
                         patch: { allowOnlineTools: next },
-                      }).catch(() => {});
+                      }).catch(() => {
+                        // Not saved: show the setting as it really is.
+                        void invoke<AssistantConfig>("get_assistant_config")
+                          .then((cfg) => cfg.allowOnlineTools)
+                          .catch(() => !next)
+                          .then((saved) => {
+                            allowOnlineRef.current = saved;
+                            setAllowOnline(saved);
+                            setErrorText(
+                              `Couldn't save the web search setting, so it's still ${saved ? "on" : "off"}. Please try again.`
+                            );
+                          });
+                      });
                     }}
                     aria-pressed={allowOnline}
                   >
@@ -1606,7 +1643,7 @@ const unConfirmReq = await listen<TerminalConfirmationPayload>(
         </div>
 
         {/* Inline OS Screen Recording Permission Banner */}
-        {!voice.isCallActive && seeScreen && permissionMissing && (
+        {seeScreen && permissionMissing && (
           <div className="quickbar-permission-banner" role="region" aria-label="Screen permission">
             <div className="quickbar-permission-copy">
               <strong>Screen Recording access needed</strong>
@@ -1928,7 +1965,9 @@ const unConfirmReq = await listen<TerminalConfirmationPayload>(
         {!voice.isCallActive && (messages.length > 0 || errorText || voice.voiceError) && (
           <div className="quickbar-body">
             {(errorText || voice.voiceError) && (
-              <div className="quickbar-error">{errorText || voice.voiceError}</div>
+              <div className="quickbar-error">
+                {stripErrorCode(errorText || voice.voiceError || "")}
+              </div>
             )}
 
             {messages.length > 1 && (

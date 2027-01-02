@@ -11,6 +11,7 @@ import type {
   ChatFilesLocatedPayload,
   ChatStreamPayload,
   ChatThreadSummary,
+  ChatThreadListing,
   DownloadProgressPayload,
   FriendlyError,
   LanguageOption,
@@ -26,6 +27,7 @@ import type {
   UiChatMessage,
 } from "../types";
 import { buildHistoryForApi, isVoiceContinuation } from "../lib/chatHistory";
+import { parseErrorCode, stripErrorCode, toFriendlyError } from "../lib/errorCodes";
 
 /** Extra details about a message being sent. */
 export interface SendMessageOptions {
@@ -57,34 +59,6 @@ function createFreshMeta(): ThreadMeta {
     id: crypto.randomUUID(),
     title: "New Chat",
     createdAt: Date.now(),
-  };
-}
-
-function toFriendlyError(raw: string): FriendlyError {
-  const lower = raw.toLowerCase();
-  if (lower.includes("network") || lower.includes("stalled") || lower.includes("interrupted")) {
-    return {
-      summary:
-        "Couldn't reach the download server. Check your Wi-Fi connection and click Continue — your progress is saved.",
-      detail: raw,
-    };
-  }
-  if (lower.includes("storage") || lower.includes("disk write") || lower.includes("space")) {
-    return {
-      summary:
-        "Your computer appears low on storage space. Free up around 3.5 GB of disk space and try again.",
-      detail: raw,
-    };
-  }
-  if (lower.includes("binary missing") || lower.includes("llama-server")) {
-    return {
-      summary: "The local assistant engine could not be started on this device.",
-      detail: raw,
-    };
-  }
-  return {
-    summary: "Something interrupted the assistant. Please try again in a moment.",
-    detail: raw,
   };
 }
 
@@ -182,6 +156,28 @@ async function stopRequest(requestId: string | null): Promise<void> {
   await invoke("stop_chat_stream", { requestId }).catch(() => {});
 }
 
+/**
+ * Adds the messages only the saved copy has (written by another window) to ours, each right
+ * after the message it followed on disk. A message both copies have keeps our version.
+ */
+function mergeThreadMessages(disk: UiChatMessage[], ours: UiChatMessage[]): UiChatMessage[] {
+  const ourIds = new Set(ours.map((m) => m.id));
+  const merged = ours.slice();
+  let insertAfter = -1;
+  for (const m of disk) {
+    if (ourIds.has(m.id)) {
+      insertAfter = merged.findIndex((x) => x.id === m.id);
+      continue;
+    }
+    merged.splice(insertAfter + 1, 0, m);
+    insertAfter += 1;
+  }
+  return merged;
+}
+
+/** How many stopped replies are remembered, so their late tool results can still be saved. */
+const STOPPED_REPLIES_KEPT = 20;
+
 export function useLocalAi() {
   const [loadingInit, setLoadingInit] = useState(true);
   const [modelReady, setModelReady] = useState(false);
@@ -190,9 +186,14 @@ export function useLocalAi() {
   const [speedBps, setSpeedBps] = useState(0);
   const [downloadStatus, setDownloadStatus] = useState<string>("idle");
   const [isDownloading, setIsDownloading] = useState(false);
+  /** Files are installed and the engine is starting for the first time, still on the setup screen. */
+  const [installStarting, setInstallStarting] = useState(false);
+  const downloadInFlightRef = useRef(false);
 
   const [serverStatus, setServerStatus] = useState<ServerStatus>("stopped");
-  const [allowOnlineTools, setAllowOnlineTools] = useState(true);
+  const [allowOnlineTools, setAllowOnlineTools] = useState(false);
+  const allowOnlineToolsRef = useRef(false);
+  allowOnlineToolsRef.current = allowOnlineTools;
   const [assistantMode, setAssistantModeState] = useState<AssistantModeId>("everyday");
   const [language, setLanguageState] = useState<LanguageOption>(LANGUAGE_OPTIONS[0]);
   const [userName, setUserName] = useState<string>(() => {
@@ -226,7 +227,14 @@ export function useLocalAi() {
   const threadWritesRef = useRef(new Map());
   // Conversations deleted in this session. A save asked for after the delete is dropped.
   const deletedThreadIdsRef = useRef<Set<string>>(new Set());
+  // The revision of each conversation as this window last read or wrote it. Every save names it,
+  // so the backend refuses a save based on a copy older than the one on disk.
+  const threadRevisionsRef = useRef<Map<string, number>>(new Map());
+  // The conversation of each reply stopped recently. A tool step that finishes after the stop
+  // is saved to that conversation, even when another one is open by then.
+  const stoppedRepliesRef = useRef<Map<string, string>>(new Map());
   const [timers, setTimers] = useState<TimerUpdatePayload[]>([]);
+  const dismissedTimersRef = useRef<Set<number>>(new Set());
 
   const updateMessages = useCallback(
     (updater: (prev: UiChatMessage[]) => UiChatMessage[]) => {
@@ -264,9 +272,25 @@ export function useLocalAi() {
     }
   }, []);
 
-  const persistPreferencesPatch = useCallback((patch: AssistantPreferencesPatch) => {
-    void invoke<AssistantConfig>("update_assistant_preferences", { patch }).catch(() => {});
-  }, []);
+  const persistPreferencesPatch = useCallback(
+    (patch: AssistantPreferencesPatch) => {
+      void invoke<AssistantConfig>("update_assistant_preferences", { patch }).catch(
+        async (err) => {
+          // The control already shows the new value; put it back to what is really saved.
+          try {
+            applyConfigToState(await invoke<AssistantConfig>("get_assistant_config"));
+          } catch {
+            // The saved settings can't be read either; the error below still says so.
+          }
+          setError({
+            summary: "Couldn't save that setting, so it was set back. Please try again.",
+            detail: stripErrorCode(String(err)),
+          });
+        }
+      );
+    },
+    [applyConfigToState]
+  );
 
   const setAssistantMode = useCallback(
     (mode: AssistantModeId) => {
@@ -285,11 +309,10 @@ export function useLocalAi() {
   );
 
   const toggleOnlineTools = useCallback(() => {
-    setAllowOnlineTools((prev) => {
-      const next = !prev;
-      persistPreferencesPatch({ allowOnlineTools: next });
-      return next;
-    });
+    const next = !allowOnlineToolsRef.current;
+    allowOnlineToolsRef.current = next;
+    setAllowOnlineTools(next);
+    persistPreferencesPatch({ allowOnlineTools: next });
   }, [persistPreferencesPatch]);
 
   const saveUserProfile = useCallback(
@@ -337,6 +360,55 @@ export function useLocalAi() {
     []
   );
 
+  /**
+   * Reads a conversation after every write of it still queued here (a save, or a late result
+   * written to it while it was closed), so the copy and its revision are the latest.
+   */
+  const loadThreadQueued = useCallback(
+    async (threadId: string): Promise<StoredChatThread> => {
+      const loaded = await queueThreadWrite(threadId, () =>
+        invoke<StoredChatThread>("load_chat_thread", { threadId })
+      );
+      threadRevisionsRef.current.set(loaded.id, loaded.revision ?? 0);
+      return loaded;
+    },
+    [queueThreadWrite]
+  );
+
+  /**
+   * Saves `thread` on top of the revision this window last saw. When another window wrote the
+   * conversation meanwhile, the messages only it has are merged in (and shown, if the
+   * conversation is open here) and the save is made again on top of that copy. Call only from
+   * inside `queueThreadWrite`.
+   */
+  const saveThreadRevisioned = useCallback(
+    async (thread: StoredChatThread): Promise<ChatThreadSummary> => {
+      const revisions = threadRevisionsRef.current;
+      const save = (payload: StoredChatThread, expectedRevision: number) =>
+        invoke<ChatThreadSummary>("save_chat_thread", { thread: payload, expectedRevision });
+
+      let summary: ChatThreadSummary;
+      try {
+        summary = await save(thread, revisions.get(thread.id) ?? 0);
+      } catch (err) {
+        if (parseErrorCode(String(err)).code !== "save_conflict") throw err;
+        const disk = await invoke<StoredChatThread>("load_chat_thread", { threadId: thread.id });
+        const merged = mergeThreadMessages(disk.messages, thread.messages);
+        if (
+          merged.length !== thread.messages.length &&
+          activeThreadMetaRef.current.id === thread.id
+        ) {
+          const diskMessages = normalizeLoadedMessages(disk.messages);
+          updateMessages((prev) => mergeThreadMessages(diskMessages, prev));
+        }
+        summary = await save({ ...thread, messages: merged }, disk.revision ?? 0);
+      }
+      revisions.set(thread.id, summary.revision);
+      return summary;
+    },
+    [updateMessages]
+  );
+
   const persistSnapshot = useCallback(
     async (meta: ThreadMeta, snapshot: UiChatMessage[]) => {
       const nonEmpty = snapshot.filter(
@@ -365,7 +437,7 @@ export function useLocalAi() {
       try {
         const summary = await queueThreadWrite(meta.id, async () => {
           if (deletedThreadIdsRef.current.has(meta.id)) return null;
-          return invoke<ChatThreadSummary>("save_chat_thread", { thread: payload });
+          return saveThreadRevisioned(payload);
         });
         if (!summary) return;
         if (activeThreadMetaRef.current.id === meta.id) {
@@ -376,8 +448,64 @@ export function useLocalAi() {
         // Non-blocking background persistence
       }
     },
+    [queueThreadWrite, saveThreadRevisioned, upsertThreadSummary]
+  );
+
+  /**
+   * Changes a saved conversation that is not open here: reads the saved copy, applies `change`
+   * and saves it, after any write of it still queued.
+   */
+  const patchStoredThread = useCallback(
+    (threadId: string, change: (messages: UiChatMessage[]) => UiChatMessage[]) =>
+      queueThreadWrite(threadId, async () => {
+        // A write from another window in between makes the save conflict; the change is then
+        // made again on the copy that window wrote.
+        for (let attempt = 0; ; attempt += 1) {
+          if (deletedThreadIdsRef.current.has(threadId)) return;
+          const disk = await invoke<StoredChatThread>("load_chat_thread", { threadId });
+          try {
+            const summary = await invoke<ChatThreadSummary>("save_chat_thread", {
+              thread: { ...disk, messages: change(disk.messages) },
+              expectedRevision: disk.revision ?? 0,
+            });
+            threadRevisionsRef.current.set(threadId, summary.revision);
+            upsertThreadSummary(summary);
+            return;
+          } catch (err) {
+            if (attempt >= 2 || parseErrorCode(String(err)).code !== "save_conflict") throw err;
+          }
+        }
+      }),
     [queueThreadWrite, upsertThreadSummary]
   );
+
+  /**
+   * Applies `change` to the conversation `threadId`, wherever it is by now: on screen (and then
+   * saved) when it is still open, otherwise to its saved copy.
+   */
+  const applyToThread = useCallback(
+    (threadId: string, change: (messages: UiChatMessage[]) => UiChatMessage[]) => {
+      if (activeThreadMetaRef.current.id === threadId) {
+        const next = updateMessages(change);
+        void persistSnapshot(activeThreadMetaRef.current, next);
+        return;
+      }
+      void patchStoredThread(threadId, change).catch(() => {});
+    },
+    [patchStoredThread, persistSnapshot, updateMessages]
+  );
+
+  /** Remembers which conversation a stopped reply belongs to (see stoppedRepliesRef). */
+  const rememberStoppedReply = useCallback((replyId: string, threadId: string) => {
+    const stopped = stoppedRepliesRef.current;
+    stopped.delete(replyId);
+    stopped.set(replyId, threadId);
+    while (stopped.size > STOPPED_REPLIES_KEPT) {
+      const oldest = stopped.keys().next().value;
+      if (oldest === undefined) break;
+      stopped.delete(oldest);
+    }
+  }, []);
 
   /**
    * Clears every "a reply is streaming" marker in one place, so the ref, the state and the
@@ -399,10 +527,11 @@ export function useLocalAi() {
     const replyId = activeRequestIdRef.current;
     finishStream();
     if (replyId) {
+      rememberStoppedReply(replyId, activeThreadMetaRef.current.id);
       updateMessages((prev) => markCutOff(prev, replyId));
     }
     return replyId;
-  }, [finishStream, updateMessages]);
+  }, [finishStream, rememberStoppedReply, updateMessages]);
 
   /**
    * Stops the reply in flight, if any, and saves the conversation it belongs to. Everything it
@@ -432,6 +561,11 @@ export function useLocalAi() {
         if (p.total > 0) setTotalBytes(p.total);
         setSpeedBps(p.speed_bps);
         setDownloadStatus(p.status);
+        if (p.status === "ready" && downloadInFlightRef.current) {
+          // Every file is installed; starting the engine is a separate step.
+          setModelReady(true);
+          setInstallStarting(true);
+        }
         if (p.status === "error" && p.message) {
           setError(toFriendlyError(p.message));
         }
@@ -475,11 +609,36 @@ export function useLocalAi() {
         // saw the stop before acting) did nothing. Same rule as the quick bar.
         if (!isActive) {
           if (status !== "done" || label === "Stopped") return;
+          // A late result only completes a step the reply already shows; it never adds one.
+          const completeStep = (list: UiChatMessage[]) =>
+            list.map((m) =>
+              m.id === request_id && (m.toolSteps ?? []).some((s) => s.stepId === step_id)
+                ? {
+                    ...m,
+                    toolSteps: (m.toolSteps ?? []).map((s) =>
+                      s.stepId === step_id ? { stepId: step_id, label, status } : s
+                    ),
+                  }
+                : m
+            );
           // Events of the quick bar's own requests reach this window too: no re-render for those.
           const known = messagesRef.current.some(
             (m) => m.id === request_id && (m.toolSteps ?? []).some((s) => s.stepId === step_id)
           );
-          if (!known) return;
+          if (known) {
+            const next = updateMessages(completeStep);
+            // A reply streaming now saves the conversation, this step included, when it ends.
+            if (!isStreamingRef.current) {
+              void persistSnapshot(activeThreadMetaRef.current, next);
+            }
+            return;
+          }
+          // The reply was stopped and its conversation left: the step is saved there.
+          const stoppedIn = stoppedRepliesRef.current.get(request_id);
+          if (stoppedIn && stoppedIn !== activeThreadMetaRef.current.id) {
+            void patchStoredThread(stoppedIn, completeStep).catch(() => {});
+          }
+          return;
         }
 
         updateMessages((prev) =>
@@ -487,8 +646,6 @@ export function useLocalAi() {
             if (m.id !== request_id) return m;
             const existing = m.toolSteps ?? [];
             const found = existing.some((s) => s.stepId === step_id);
-            // A late result only completes a step the reply already shows; it never adds one.
-            if (!isActive && !found) return m;
             const nextSteps = found
               ? existing.map((s) => (s.stepId === step_id ? { stepId: step_id, label, status } : s))
               : [...existing, { stepId: step_id, label, status }];
@@ -697,6 +854,7 @@ export function useLocalAi() {
       const unTimer = await listen<TimerUpdatePayload>("timer-updated", (e) => {
         if (disposed) return;
         const t = e.payload;
+        if (dismissedTimersRef.current.has(t.id)) return;
         setTimers((prev) => {
           const exists = prev.some((x) => x.id === t.id);
           return exists ? prev.map((x) => (x.id === t.id ? t : x)) : [...prev, t];
@@ -718,8 +876,10 @@ export function useLocalAi() {
         await stopAndSaveActive();
         try {
           const [loaded, refreshedThreads] = await Promise.all([
-            invoke<StoredChatThread>("load_chat_thread", { threadId }),
-            invoke<ChatThreadSummary[]>("list_chat_threads").catch(() => []),
+            loadThreadQueued(threadId),
+            invoke<ChatThreadListing>("list_chat_threads")
+              .then((l) => l.threads)
+              .catch(() => []),
           ]);
           if (disposed || loadSeq !== threadLoadSeqRef.current) return;
           // A message sent while the thread was loading belongs to the old conversation too.
@@ -743,9 +903,11 @@ export function useLocalAi() {
       unlisteners.push(unOpenThread);
 
       try {
-        const [boot, savedThreads, savedCfg] = await Promise.all([
+        const [boot, savedListing, savedCfg] = await Promise.all([
           invoke<AppBootstrap>("get_initial_state"),
-          invoke<ChatThreadSummary[]>("list_chat_threads").catch(() => []),
+          invoke<ChatThreadListing>("list_chat_threads").catch(
+            (): ChatThreadListing => ({ threads: [], unreadable: [] })
+          ),
           invoke<AssistantConfig>("get_assistant_config").catch(() => null),
         ]);
         if (disposed) return;
@@ -767,7 +929,7 @@ export function useLocalAi() {
         setTotalBytes(boot.total_bytes);
         setDownloadedBytes(boot.downloaded_bytes);
         setServerStatus(boot.server_status);
-        setThreads(savedThreads);
+        setThreads(savedListing.threads);
         if (savedCfg) {
           let legacyName = "";
           try {
@@ -782,7 +944,21 @@ export function useLocalAi() {
             applyConfigToState(savedCfg);
           }
         }
-        if (boot.last_error) setError(toFriendlyError(boot.last_error));
+        if (boot.last_error) {
+          setError(toFriendlyError(boot.last_error));
+        } else if (boot.shortcut_warning) {
+          setError({ summary: boot.shortcut_warning, detail: boot.shortcut_warning });
+        } else if (savedListing.unreadable.length > 0) {
+          const n = savedListing.unreadable.length;
+          const summary =
+            n === 1
+              ? "One saved chat couldn't be opened."
+              : `${n} saved chats couldn't be opened.`;
+          setError({
+            summary,
+            detail: `${summary} The damaged files were moved to the "chats/unreadable" folder in Local Desk's data folder, so nothing was deleted: ${savedListing.unreadable.join(", ")}`,
+          });
+        }
       } catch (err) {
         if (!disposed) setError(toFriendlyError(String(err)));
       } finally {
@@ -798,6 +974,8 @@ export function useLocalAi() {
   }, [
     applyConfigToState,
     finishStream,
+    loadThreadQueued,
+    patchStoredThread,
     persistPreferencesPatch,
     persistSnapshot,
     stopAndSaveActive,
@@ -808,16 +986,25 @@ export function useLocalAi() {
     setError(null);
     setIsDownloading(true);
     setDownloadStatus("downloading");
+    downloadInFlightRef.current = true;
     try {
       await invoke("download_model");
       setServerStatus("ready");
       setModelReady(true);
     } catch (err) {
       const msg = String(err);
-      if (!msg.toLowerCase().includes("paused")) {
+      const { code } = parseErrorCode(msg);
+      if (code === "sidecar_start" || code === "engine_missing") {
+        // The files are installed; only the engine failed. Don't ask to download again.
+        setModelReady(true);
+        setServerStatus("error");
+        setError(toFriendlyError(msg));
+      } else if (code !== "paused") {
         setError(toFriendlyError(msg));
       }
     } finally {
+      downloadInFlightRef.current = false;
+      setInstallStarting(false);
       setIsDownloading(false);
       setSpeedBps(0);
     }
@@ -837,6 +1024,7 @@ export function useLocalAi() {
       await invoke("ensure_sidecar_running");
       setServerStatus("ready");
     } catch (err) {
+      setServerStatus("error");
       setError(toFriendlyError(String(err)));
     }
   }, []);
@@ -865,7 +1053,7 @@ export function useLocalAi() {
 
       setError(null);
       try {
-        const loaded = await invoke<StoredChatThread>("load_chat_thread", { threadId });
+        const loaded = await loadThreadQueued(threadId);
         // The user picked another conversation while this one was loading.
         if (loadSeq !== threadLoadSeqRef.current) return;
         // A message sent while the thread was loading belongs to the conversation being left.
@@ -882,16 +1070,25 @@ export function useLocalAi() {
         setError(toFriendlyError(String(err)));
       }
     },
-    [stopAndSaveActive, updateMessages]
+    [loadThreadQueued, stopAndSaveActive, updateMessages]
   );
 
   const renameThread = useCallback(
     async (threadId: string, title: string) => {
       try {
-        const summary = await invoke<ChatThreadSummary>("rename_chat_thread", {
-          threadId,
-          title,
-        });
+        // Queued like saves, so a rename and a save of one conversation never cross.
+        const summary = await queueThreadWrite(threadId, () =>
+          invoke<ChatThreadSummary>("rename_chat_thread", {
+            threadId,
+            title,
+          })
+        );
+        // Only a rename of the copy this window has moves its revision on; if another window
+        // wrote it meanwhile, the next save still has to merge that in.
+        const revisions = threadRevisionsRef.current;
+        if (revisions.get(threadId) === summary.revision - 1) {
+          revisions.set(threadId, summary.revision);
+        }
         if (activeThreadMetaRef.current.id === threadId) {
           activeThreadMetaRef.current = {
             ...activeThreadMetaRef.current,
@@ -903,7 +1100,7 @@ export function useLocalAi() {
         setError(toFriendlyError(String(err)));
       }
     },
-    [upsertThreadSummary]
+    [queueThreadWrite, upsertThreadSummary]
   );
 
   const deleteThread = useCallback(
@@ -920,6 +1117,7 @@ export function useLocalAi() {
         await queueThreadWrite(threadId, async () => {
           await invoke("delete_chat_thread", { threadId });
           deletedThreadIdsRef.current.add(threadId);
+          threadRevisionsRef.current.delete(threadId);
         });
         setThreads((prev) => prev.filter((t) => t.id !== threadId));
 
@@ -969,6 +1167,7 @@ export function useLocalAi() {
       // This message cuts off the reply still streaming. It keeps what it said, marked as
       // stopped; an empty one is removed.
       const previousId = activeRequestIdRef.current;
+      if (previousId) rememberStoppedReply(previousId, currentMeta.id);
       let prior = previousId ? markCutOff(messagesRef.current, previousId) : messagesRef.current;
       prior = prior.filter((m) => !isEmptyReply(m));
 
@@ -1078,6 +1277,7 @@ export function useLocalAi() {
       finishStream,
       language.name,
       persistSnapshot,
+      rememberStoppedReply,
       updateMessages,
       userName,
     ]
@@ -1085,7 +1285,9 @@ export function useLocalAi() {
 
   const approveTerminalConfirmation = useCallback(
     async (confirmationId: string) => {
-      const meta = activeThreadMetaRef.current;
+      // The card's conversation. The user may open another one while the command runs; the
+      // result is then written to this one, never to whichever is open by then.
+      const threadId = activeThreadMetaRef.current.id;
       updateMessages((prev) =>
         prev.map((m) =>
           m.terminalConfirmation?.confirmationId === confirmationId
@@ -1103,21 +1305,22 @@ export function useLocalAi() {
 
       try {
         const res = await invoke<TerminalExecutionResult>("approve_terminal_command", {
-          threadId: meta.id,
+          threadId,
           confirmationId,
         });
-        const ok = !res.timedOut && !res.permissionDenied && res.exitCode === 0;
+        const ok = !res.friendlyError;
         const auditLine = ok
-          ? `Approved and completed \`${res.command}\` in ${res.displayWorkingDir} (exit 0).`
-          : `Approved \`${res.command}\` in ${res.displayWorkingDir} (${
-              res.timedOut
-                ? "timed out"
-                : res.permissionDenied
-                ? "permission denied"
-                : `exit ${res.exitCode ?? "error"}`
-            }).`;
+          ? `Done: ${res.command}`
+          : res.friendlyError ?? "That action didn't work.";
 
-        const next = updateMessages((prev) => [
+        const auditMessage: UiChatMessage = {
+          id: crypto.randomUUID(),
+          role: "assistant",
+          content: auditLine,
+          localAction: true,
+          createdAt: Date.now(),
+        };
+        applyToThread(threadId, (prev) => [
           ...prev.map((m) =>
             m.terminalConfirmation?.confirmationId === confirmationId
               ? {
@@ -1126,29 +1329,18 @@ export function useLocalAi() {
                     ...m.terminalConfirmation,
                     status: (ok ? "approved" : "failed") as "approved" | "failed",
                     exitCode: res.exitCode,
-                    output: res.output,
-                    error: res.timedOut
-                      ? res.output
-                      : res.permissionDenied
-                      ? "Blocked by OS privacy permissions."
-                      : null,
+                    output: ok ? res.output : null,
+                    error: ok ? null : res.friendlyError ?? null,
                   },
                 }
               : m
           ),
-          {
-            id: crypto.randomUUID(),
-            role: "assistant" as const,
-            content: auditLine,
-            localAction: true,
-            createdAt: Date.now(),
-          },
+          auditMessage,
         ]);
-        void persistSnapshot(meta, next);
       } catch (err) {
         const errText = String(err);
         const isExpired = errText.toLowerCase().includes("expired");
-        const next = updateMessages((prev) =>
+        applyToThread(threadId, (prev) =>
           prev.map((m) =>
             m.terminalConfirmation?.confirmationId === confirmationId
               ? {
@@ -1162,15 +1354,15 @@ export function useLocalAi() {
               : m
           )
         );
-        void persistSnapshot(meta, next);
       }
     },
-    [persistSnapshot, updateMessages]
+    [applyToThread, updateMessages]
   );
 
   const cancelTerminalConfirmation = useCallback(
     async (confirmationId: string) => {
-      const meta = activeThreadMetaRef.current;
+      // Read before the await, like approving: the result goes to this conversation.
+      const threadId = activeThreadMetaRef.current.id;
       let cancelledCmd = "";
       messagesRef.current.forEach((m) => {
         if (m.terminalConfirmation?.confirmationId === confirmationId) {
@@ -1179,11 +1371,18 @@ export function useLocalAi() {
       });
 
       await invoke("cancel_terminal_command", {
-        threadId: meta.id,
+        threadId,
         confirmationId,
       }).catch(() => {});
 
-      const next = updateMessages((prev) => [
+      const auditMessage: UiChatMessage = {
+        id: crypto.randomUUID(),
+        role: "assistant",
+        content: cancelledCmd ? `Cancelled action \`${cancelledCmd}\`.` : "Cancelled action.",
+        localAction: true,
+        createdAt: Date.now(),
+      };
+      applyToThread(threadId, (prev) => [
         ...prev.map((m) =>
           m.terminalConfirmation?.confirmationId === confirmationId
             ? {
@@ -1195,19 +1394,10 @@ export function useLocalAi() {
               }
             : m
         ),
-        {
-          id: crypto.randomUUID(),
-          role: "assistant" as const,
-          content: cancelledCmd
-            ? `Cancelled action \`${cancelledCmd}\`.`
-            : "Cancelled action.",
-          localAction: true,
-          createdAt: Date.now(),
-        },
+        auditMessage,
       ]);
-      void persistSnapshot(meta, next);
     },
-    [persistSnapshot, updateMessages]
+    [applyToThread]
   );
 
   const stopGeneration = useCallback(async () => {
@@ -1215,7 +1405,9 @@ export function useLocalAi() {
   }, [stopAndSaveActive]);
 
   const dismissTimer = useCallback((id: number) => {
+    dismissedTimersRef.current.add(id);
     setTimers((prev) => prev.filter((t) => t.id !== id));
+    void invoke("cancel_timer", { id }).catch(() => {});
   }, []);
 
   const reportClientError = useCallback((summary: string, detail?: string) => {
@@ -1227,6 +1419,7 @@ export function useLocalAi() {
   return {
     loadingInit,
     modelReady,
+    installStarting,
     downloadedBytes,
     totalBytes,
     speedBps,

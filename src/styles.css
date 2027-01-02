@@ -1395,6 +1395,12 @@ button:disabled {
   flex: 1;
 }
 
+.thread-main:focus-visible {
+  outline: 2px solid var(--black-solid);
+  outline-offset: 3px;
+  border-radius: 6px;
+}
+
 .thread-title-row {
   min-width: 0;
   display: flex;
@@ -1440,6 +1446,7 @@ button:disabled {
 }
 
 .thread-item:hover .thread-actions,
+.thread-item:focus-within .thread-actions,
 .thread-item.active .thread-actions {
   opacity: 1;
 }

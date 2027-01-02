@@ -27,6 +27,10 @@ const ALWAYS_INVENTED = [
   "see you in the next video",
   "ill see you in the next video",
   "see you next time",
+];
+
+/** Caption credits: invented when the whole short transcript starts with one ("subtitles by X"). */
+const INVENTED_CREDIT_PREFIXES = [
   "subtitles by the amara org community",
   "subtitles by",
   "transcribed by",
@@ -88,13 +92,26 @@ export function isLikelyInvented(text: string, voicedMs: number): boolean {
   const plain = comparable(text);
   if (!plain) return true;
 
-  if (ALWAYS_INVENTED.some((phrase) => plain === phrase || plain.startsWith(`${phrase} `))) {
+  // Only when the stock phrases are all there is: "Thanks for watching, now summarize the
+  // video" is a real request and must not be thrown away.
+  let rest = ` ${plain} `;
+  let before: string;
+  do {
+    before = rest;
+    for (const phrase of ALWAYS_INVENTED) rest = rest.replace(` ${phrase} `, " ");
+  } while (rest !== before);
+  if (!rest.trim()) return true;
+  const words = plain.split(" ");
+  if (
+    words.length <= 8 &&
+    INVENTED_CREDIT_PREFIXES.some((p) => plain === p || plain.startsWith(`${p} `))
+  ) {
     return true;
   }
   if (voicedMs > 0 && voicedMs < SHORT_SOUND_MS && INVENTED_WHEN_SHORT.has(plain)) {
     return true;
   }
-  return isRepetitionLoop(plain.split(" "));
+  return isRepetitionLoop(words);
 }
 
 /**

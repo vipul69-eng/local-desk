@@ -26,6 +26,7 @@ import { ChatSidebar } from "./ChatSidebar";
 import { LocatedFilesBar, TerminalConfirmationCard } from "./ActionCards";
 import {formatSafeToolBadgeLabel} from '../lib/toolHygiene'
 import { MarkdownMessage } from "./MarkdownMessage";
+import { stripErrorCode } from "../lib/errorCodes";
 
 interface PendingImage {
   id: string;
@@ -329,6 +330,16 @@ const activeToolLabel = rawToolLabel ? formatSafeToolBadgeLabel(rawToolLabel) : 
   const isHome = messages.length === 0;
   const activeModeObj =
     ASSISTANT_MODES.find((m) => m.id === assistantMode) ?? ASSISTANT_MODES[0];
+  const statusText =
+    serverStatus === "ready"
+      ? "Assistant ready locally"
+      : serverStatus === "starting"
+      ? "Warming up..."
+      : serverStatus === "sleeping"
+      ? "Resting to save battery"
+      : serverStatus === "error"
+      ? "Couldn't reach the assistant. Use Reconnect."
+      : "Assistant isn't running";
 
   async function refreshAttachments(threadId: string) {
     const [documents, attachments] = await Promise.all([
@@ -454,6 +465,7 @@ const activeToolLabel = rawToolLabel ? formatSafeToolBadgeLabel(rawToolLabel) : 
       window.removeEventListener("dragover", preventBrowserFileNav);
       window.removeEventListener("drop", preventBrowserFileNav);
       if (unlistenProgressFn) unlistenProgressFn();
+      if (unlistenAttachFn) unlistenAttachFn();
       if (unlistenDropFn) unlistenDropFn();
     };
   }, [onReportError]);
@@ -472,6 +484,24 @@ const activeToolLabel = rawToolLabel ? formatSafeToolBadgeLabel(rawToolLabel) : 
     window.addEventListener("click", closeMenus);
     return () => window.removeEventListener("click", closeMenus);
   }, []);
+
+  // Escape closes the topmost thing that is open: an image preview, then the profile or
+  // attachments dialog, then a menu.
+  useEffect(() => {
+    function onKeyDown(event: KeyboardEvent) {
+      if (event.key !== "Escape" || event.defaultPrevented) return;
+      if (previewImage) setPreviewImage(null);
+      else if (profileModalOpen) setProfileModalOpen(false);
+      else if (attachmentLibraryOpen) setAttachmentLibraryOpen(false);
+      else if (modeMenuOpen || langMenuOpen) {
+        setModeMenuOpen(false);
+        setLangMenuOpen(false);
+      } else return;
+      event.preventDefault();
+    }
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [previewImage, profileModalOpen, attachmentLibraryOpen, modeMenuOpen, langMenuOpen]);
 
   async function attachImageFile(file: File): Promise<void> {
     const targetThread = activeThreadIdRef.current;
@@ -812,35 +842,6 @@ const activeToolLabel = rawToolLabel ? formatSafeToolBadgeLabel(rawToolLabel) : 
                 ? "Microphone access needed"
                 : "Speech Recognition access needed"}
             </strong>
-            <span>Allow Local Desk in System Settings to use local voice chat.</span>
-          </div>
-          <div className="quickbar-permission-actions">
-            <button
-              type="button"
-              className="quickbar-perm-primary"
-              onClick={() => void voice.openPermissionSettings()}
-            >
-              Open System Settings
-            </button>
-            <button
-              type="button"
-              className="top-pill-btn"
-              onClick={() => void voice.checkPermissions(false)}
-            >
-              Retry
-            </button>
-          </div>
-        </div>
-      )}
-
-{voice.missingPermission && (
-        <div className="quickbar-permission-banner" style={{ margin: "8px 14px 0" }}>
-          <div className="quickbar-permission-copy">
-            <strong>
-              {voice.missingPermission === "microphone"
-                ? "Microphone access needed"
-                : "Speech Recognition access needed"}
-            </strong>
             <span>
               {voice.permissionDeniedHint && voice.missingPermission === "speech"
                 ? "Enable Speech Recognition in System Settings (in dev mode, run tauri dev from macOS Terminal.app rather than VS Code's terminal)."
@@ -908,7 +909,7 @@ const activeToolLabel = rawToolLabel ? formatSafeToolBadgeLabel(rawToolLabel) : 
             gap: "10px",
           }}
         >
-          <span>{voice.voiceError}</span>
+          <span>{stripErrorCode(voice.voiceError)}</span>
           <button
             type="button"
             className="btn-copy-subtle"
@@ -923,6 +924,7 @@ const activeToolLabel = rawToolLabel ? formatSafeToolBadgeLabel(rawToolLabel) : 
         ref={textareaRef}
         rows={isHome ? 2 : 1}
         className="composer-input"
+        aria-label="Message"
         placeholder="Ask AI anything, paste a screenshot, or drop a PDF/image"
         value={input}
         onChange={(e) => {
@@ -971,6 +973,9 @@ const activeToolLabel = rawToolLabel ? formatSafeToolBadgeLabel(rawToolLabel) : 
                 setLangMenuOpen(false);
               }}
               title="Response style"
+              aria-label={`Response style: ${activeModeObj.label}`}
+              aria-haspopup="true"
+              aria-expanded={modeMenuOpen}
             >
               <svg
                 width="14"
@@ -998,6 +1003,7 @@ const activeToolLabel = rawToolLabel ? formatSafeToolBadgeLabel(rawToolLabel) : 
                     key={m.id}
                     type="button"
                     className={`popover-item ${assistantMode === m.id ? "selected" : ""}`}
+                    aria-pressed={assistantMode === m.id}
                     onClick={() => {
                       onSelectMode(m.id);
                       setModeMenuOpen(false);
@@ -1022,6 +1028,7 @@ const activeToolLabel = rawToolLabel ? formatSafeToolBadgeLabel(rawToolLabel) : 
                 : "Web search: Off (click to enable live web lookups)"
             }
             aria-pressed={allowOnlineTools}
+            aria-label="Web search"
           >
             <svg
               width="15"
@@ -1049,6 +1056,8 @@ const activeToolLabel = rawToolLabel ? formatSafeToolBadgeLabel(rawToolLabel) : 
                 setModeMenuOpen(false);
               }}
               title="Response language"
+              aria-label={`Response language: ${language.name}`}
+              aria-haspopup="true"
               aria-expanded={langMenuOpen}
             >
               <span>{language.name}</span>
@@ -1065,6 +1074,7 @@ const activeToolLabel = rawToolLabel ? formatSafeToolBadgeLabel(rawToolLabel) : 
                     className={`popover-item popover-item-row ${
                       language.code === opt.code ? "selected" : ""
                     }`}
+                    aria-pressed={language.code === opt.code}
                     onClick={() => {
                       onSelectLanguage(opt);
                       setLangMenuOpen(false);
@@ -1112,6 +1122,7 @@ const activeToolLabel = rawToolLabel ? formatSafeToolBadgeLabel(rawToolLabel) : 
                 : "Spoken replies: Off (click to read answers aloud)"
             }
             aria-pressed={voice.ttsEnabled}
+            aria-label={voice.isSpeaking ? "Stop audio" : "Spoken replies"}
           >
             <svg
               width="15"
@@ -1155,6 +1166,13 @@ const activeToolLabel = rawToolLabel ? formatSafeToolBadgeLabel(rawToolLabel) : 
                 : "Start live two-way voice chat"
             }
             aria-pressed={voice.isCallActive}
+            aria-label={
+              voice.isCallActive
+                ? voice.liveTranscript
+                  ? "Send spoken sentence now"
+                  : "End voice chat"
+                : "Start voice chat"
+            }
           >
             <svg
               width="15"
@@ -1179,6 +1197,7 @@ const activeToolLabel = rawToolLabel ? formatSafeToolBadgeLabel(rawToolLabel) : 
             disabled={isPreparingAttachments}
             onClick={() => fileInputRef.current?.click()}
             title="Attach PDF, Word, image, CSV, Markdown, or text files"
+            aria-label="Attach files"
           >
             <svg
               width="15"
@@ -1201,6 +1220,7 @@ const activeToolLabel = rawToolLabel ? formatSafeToolBadgeLabel(rawToolLabel) : 
               className="circle-send-btn"
               onClick={stopReply}
               title="Stop generating"
+              aria-label="Stop generating"
             >
               <span className="stop-square" />
             </button>
@@ -1211,6 +1231,7 @@ const activeToolLabel = rawToolLabel ? formatSafeToolBadgeLabel(rawToolLabel) : 
               onClick={handleSubmit}
               disabled={!canSend}
               title="Send message"
+              aria-label="Send message"
             >
               <svg
                 width="15"
@@ -1390,16 +1411,9 @@ const activeToolLabel = rawToolLabel ? formatSafeToolBadgeLabel(rawToolLabel) : 
             <span className="craft-brand-text">Local Desk</span>
             <span
               className={`status-pip pip-${serverStatus}`}
-              title={
-                serverStatus === "ready"
-                  ? "Assistant ready locally"
-                  : serverStatus === "starting"
-                  ? "Warming up..."
-                  : serverStatus === "sleeping"
-                  ? "Resting to save battery"
-                  : "Click to reconnect"
-              }
+              title={statusText}
             />
+            <span className="activity-step-sr">{statusText}</span>
           </button>
 
           {(archivedAttachments.length > 0 || attachmentError !== null) && (
@@ -1430,6 +1444,7 @@ const activeToolLabel = rawToolLabel ? formatSafeToolBadgeLabel(rawToolLabel) : 
                 type="button"
                 className="timer-close"
                 onClick={() => onDismissTimer(t.id)}
+                aria-label={`Dismiss timer ${t.label}`}
               >
                 ×
               </button>
@@ -1452,7 +1467,7 @@ const activeToolLabel = rawToolLabel ? formatSafeToolBadgeLabel(rawToolLabel) : 
       </header>
 
       {error && (
-        <div className="error-banner floating-error">
+        <div className="error-banner floating-error" role="alert">
           <div>
             <div>{error.summary}</div>
             <button
@@ -1500,7 +1515,12 @@ const activeToolLabel = rawToolLabel ? formatSafeToolBadgeLabel(rawToolLabel) : 
       ) : (
         <main className="conversation-stage">
           <div className="messages-scroll">
-            <div className="messages-column">
+            <div
+              className="messages-column"
+              role="log"
+              aria-label="Conversation"
+              aria-busy={isStreaming}
+            >
               {messages.map((m, idx) => {
                 const isLast = idx === messages.length - 1;
                 const isStreamingHere = isStreaming && m.role === "assistant" && isLast;
@@ -1694,8 +1714,14 @@ const activeToolLabel = rawToolLabel ? formatSafeToolBadgeLabel(rawToolLabel) : 
       {/* Local Profile ("Log In") Modal */}
       {profileModalOpen && (
         <div className="modal-backdrop" onClick={() => setProfileModalOpen(false)}>
-          <div className="modal-card" onClick={(e) => e.stopPropagation()}>
-            <h3>Local Profile</h3>
+          <div
+            className="modal-card"
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="profile-modal-title"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <h3 id="profile-modal-title">Local Profile</h3>
             <p className="muted">
               No cloud account needed. Set a display name stored privately on your computer so the
               assistant can personalize replies.
@@ -1704,6 +1730,8 @@ const activeToolLabel = rawToolLabel ? formatSafeToolBadgeLabel(rawToolLabel) : 
               type="text"
               className="modal-input"
               placeholder="Your first name (optional)"
+              aria-label="Display name"
+              maxLength={80}
               value={draftName}
               autoFocus
               onChange={(e) => setDraftName(e.target.value)}

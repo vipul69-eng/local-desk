@@ -122,6 +122,7 @@ export function ChatSidebar({
                   {isEditing ? (
                     <input
                       className="thread-rename-input"
+                      aria-label="Chat name"
                       value={draftTitle}
                       autoFocus
                       onClick={(event) => event.stopPropagation()}
@@ -134,7 +135,19 @@ export function ChatSidebar({
                     />
                   ) : (
                     <>
-                      <div className="thread-main">
+                      <div
+                        className="thread-main"
+                        role="button"
+                        tabIndex={0}
+                        aria-current={isActive ? "true" : undefined}
+                        aria-label={`Open chat: ${thread.title}`}
+                        onKeyDown={(event) => {
+                          if (event.key === "Enter" || event.key === " ") {
+                            event.preventDefault();
+                            onSelectThread(thread.id);
+                          }
+                        }}
+                      >
                         <div className="thread-title-row">
                           <div className="thread-title" title={thread.title}>
                             {thread.title}
@@ -154,6 +167,7 @@ export function ChatSidebar({
                           type="button"
                           className="icon-btn"
                           title="Rename"
+                          aria-label={`Rename chat: ${thread.title}`}
                           onClick={() => beginRename(thread)}
                         >
                           ✎
@@ -162,6 +176,7 @@ export function ChatSidebar({
                           type="button"
                           className="icon-btn icon-btn-danger"
                           title="Delete"
+                          aria-label={`Delete chat: ${thread.title}`}
                           onClick={() => onDeleteThread(thread.id)}
                         >
                           ×

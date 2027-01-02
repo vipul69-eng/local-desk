@@ -43,7 +43,7 @@ function MainWindowApp() {
     );
   }
 
-  if (!ai.modelReady) {
+  if (!ai.modelReady || ai.installStarting) {
     return (
       <ModelSetupCard
         downloadedBytes={ai.downloadedBytes}
@@ -51,6 +51,7 @@ function MainWindowApp() {
         speedBps={ai.speedBps}
         downloadStatus={ai.downloadStatus}
         isDownloading={ai.isDownloading}
+        installStarting={ai.installStarting}
         error={ai.error}
         onStartOrResume={ai.startOrResumeDownload}
         onPause={ai.pauseDownload}

@@ -7,6 +7,8 @@ interface Props {
   speedBps: number;
   downloadStatus: string;
   isDownloading: boolean;
+  /** Every file is installed and the engine is starting. */
+  installStarting: boolean;
   error: FriendlyError | null;
   onStartOrResume: () => void;
   onPause: () => void;
@@ -33,6 +35,7 @@ export function ModelSetupCard({
   speedBps,
   downloadStatus,
   isDownloading,
+  installStarting,
   error,
   onStartOrResume,
   onPause,
@@ -66,26 +69,37 @@ export function ModelSetupCard({
             locally on your computer with zero subscriptions.
           </p>
 
-          {(isDownloading || hasPartial || downloadStatus === "verifying") && (
-            <div className="progress-box">
+          {installStarting ? (
+            <div className="progress-box" role="status">
               <div className="progress-meta">
-                <span>
-                  {downloadStatus === "verifying"
-                    ? "Finishing setup and verifying files..."
-                    : `${formatSize(downloadedBytes)} of ${formatSize(totalBytes)} (${pct}%)`}
-                </span>
-                <span>
-                  {eta
-                    ? eta
-                    : isDownloading && speedBps > 0
-                    ? `${(speedBps / (1024 * 1024)).toFixed(1)} MB/s`
-                    : ""}
-                </span>
+                <span>Model installed — starting…</span>
               </div>
               <div className="progress-track">
-                <div className="progress-fill" style={{ width: `${pct}%` }} />
+                <div className="progress-fill" style={{ width: "100%" }} />
               </div>
             </div>
+          ) : (
+            (isDownloading || hasPartial || downloadStatus === "verifying") && (
+              <div className="progress-box">
+                <div className="progress-meta">
+                  <span>
+                    {downloadStatus === "verifying"
+                      ? "Finishing setup and verifying files..."
+                      : `${formatSize(downloadedBytes)} of ${formatSize(totalBytes)} (${pct}%)`}
+                  </span>
+                  <span>
+                    {eta
+                      ? eta
+                      : isDownloading && speedBps > 0
+                      ? `${(speedBps / (1024 * 1024)).toFixed(1)} MB/s`
+                      : ""}
+                  </span>
+                </div>
+                <div className="progress-track">
+                  <div className="progress-fill" style={{ width: `${pct}%` }} />
+                </div>
+              </div>
+            )
           )}
 
           {error && (
@@ -103,7 +117,7 @@ export function ModelSetupCard({
           )}
 
           <div className="actions">
-            {!isDownloading ? (
+            {installStarting ? null : !isDownloading ? (
               <button className="btn-dark btn-full" onClick={onStartOrResume}>
                 {hasPartial ? `Continue Setup (${pct}%)` : error ? "Try Again" : "Download & Start"}
               </button>

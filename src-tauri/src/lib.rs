@@ -223,6 +223,7 @@ struct ToolCallAccum {
 #[derive(Default)]
 struct ContentSanitizer {
     buf: String,
+    extracted_tool_calls: Vec<String>,
 }
 
 impl ContentSanitizer {
@@ -234,28 +235,30 @@ impl ContentSanitizer {
             if self.buf.is_empty() {
                 break;
             }
-            if self.buf.contains("<|\"|>") {
-                self.buf = self.buf.replace("<|\"|>", "");
-                if self.buf.is_empty() {
-                    break;
-                }
-            }
 
             if let Some(idx) = self.buf.find("<|channel>") {
-                out.push_str(&self.buf[..idx]);
-                self.buf.drain(..idx);
-                if let Some(end_idx) = self.buf.find("<channel|>") {
-                    self.buf.drain(..end_idx + "<channel|>".len());
-                    continue;
-                } else {
+                let Some(end_rel) = self.buf[idx + "<|channel>".len()..].find("<channel|>") else {
+                    let before = self.buf[..idx].replace("<|\"|>", "");
+                    out.push_str(&before);
+                    self.buf.drain(..idx);
                     break;
-                }
+                };
+                let before = self.buf[..idx].replace("<|\"|>", "");
+                out.push_str(&before);
+                let drain_to = idx + "<|channel>".len() + end_rel + "<channel|>".len();
+                self.buf.drain(..drain_to);
+                continue;
             }
 
             if let Some(idx) = self.buf.find("<|tool_call>") {
-                out.push_str(&self.buf[..idx]);
+                let before = self.buf[..idx].replace("<|\"|>", "");
+                out.push_str(&before);
                 self.buf.drain(..idx);
                 if let Some(end_idx) = self.buf.find("<tool_call|>") {
+                    let inner = self.buf["<|tool_call>".len()..end_idx].trim().to_string();
+                    if !inner.is_empty() {
+                        self.extracted_tool_calls.push(inner);
+                    }
                     self.buf.drain(..end_idx + "<tool_call|>".len());
                     continue;
                 } else {
@@ -265,7 +268,7 @@ impl ContentSanitizer {
 
             let hold_from = self.buf.rfind('<').and_then(|pos| {
                 let tail = &self.buf[pos..];
-                if tail.len() <= 12
+                if tail.len() <= 14
                     && ("<|channel>".starts_with(tail)
                         || "<|tool_call>".starts_with(tail)
                         || "<|\"|>".starts_with(tail))
@@ -277,11 +280,12 @@ impl ContentSanitizer {
             });
 
             if let Some(pos) = hold_from {
-                out.push_str(&self.buf[..pos]);
+                let ready = self.buf[..pos].replace("<|\"|>", "");
+                out.push_str(&ready);
                 self.buf.drain(..pos);
                 break;
             } else {
-                out.push_str(&self.buf);
+                out.push_str(&self.buf.replace("<|\"|>", ""));
                 self.buf.clear();
                 break;
             }
@@ -290,13 +294,25 @@ impl ContentSanitizer {
     }
 
     fn flush(&mut self) -> String {
-        if self.buf.starts_with("<|channel>") || self.buf.starts_with("<|tool_call>") {
+        if self.buf.starts_with("<|channel>") {
+            self.buf.clear();
+            return String::new();
+        }
+        if let Some(rest) = self.buf.strip_prefix("<|tool_call>") {
+            let inner = rest.trim().trim_end_matches("<tool_call|>").trim().to_string();
+            if !inner.is_empty() {
+                self.extracted_tool_calls.push(inner);
+            }
             self.buf.clear();
             return String::new();
         }
         let cleaned = self.buf.replace("<|\"|>", "");
         self.buf.clear();
         cleaned
+    }
+
+    fn take_tool_calls(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.extracted_tool_calls)
     }
 }
 
@@ -2065,7 +2081,11 @@ async fn clear_chat_memory(thread_id: Option<String>) -> Result<(), String> {
 fn tool_must_finish(name: &str) -> bool {
     matches!(
         name,
-        "manage_records" | "index_local_document" | "attach_files_to_chat" | "set_timer"
+        "manage_records"
+            | "index_local_document"
+            | "attach_files_to_chat"
+            | "write_local_file"
+            | "set_timer"
     )
 }
 
@@ -2208,6 +2228,38 @@ async fn send_chat_stream(
         voice_mode.unwrap_or(false),
     );
 
+let latest_user_raw = clean_history
+        .iter()
+        .rev()
+        .find(|m| m.role == "user")
+        .map(|m| m.content.clone())
+        .unwrap_or_default();
+
+    let mut pre_resolved_confirmation = false;
+    if let Some((badge_label, resolution_note)) =
+        tools::try_resolve_spoken_or_typed_confirmation(&app, &thread_id, &request_id, &latest_user_raw)
+            .await
+    {
+        pre_resolved_confirmation = true;
+        let _ = app.emit(
+            "chat-tool-activity",
+            ToolActivityPayload {
+                request_id: request_id.clone(),
+                step_id: "confirm_direct_exec".into(),
+                label: badge_label,
+                status: "done".into(),
+            },
+        );
+        system_prompt.push_str("\n\n");
+        system_prompt.push_str(&resolution_note);
+    } else if let Some(pending_summary) = tools::describe_pending_confirmation(&thread_id) {
+        system_prompt.push_str(&format!(
+            "\n\n=== ACTIVE PENDING CONFIRMATION ON THIS CHAT ===\n\
+{pending_summary}\n\
+If the user is asking to modify the action or path, call `write_local_file` or `run_terminal_command` with the updated parameters."
+        ));
+    }
+
     if screen_context.is_some() {
         system_prompt.push_str("\n\n=== DYNAMIC LIVE SCREEN MODE ===\n");
         system_prompt.push_str(
@@ -2229,20 +2281,15 @@ if voice_mode.unwrap_or(false) {
         if screen_context.is_some() {
             system_prompt.push_str(
                 "You are in a real-time two-way voice conversation while seeing the user's active screen, and your reply streams directly into Text-to-Speech.\n\
-- Start with a natural, direct opening clause so speech begins right away.\n\
+- CRITICAL: Whenever a tool is needed (writing/finding/attaching files, checking system info, running commands, timers, or notes), emit the tool call FIRST with NO preceding words; speak only after receiving the tool output.\n\
 - Give only the next 1 or 2 steps for the user to perform, using exact visible button labels. Never operate the screen yourself.\n\
-- Summarize any system or file tool results in 1 to 3 natural spoken sentences, naming at most 1 or 2 short filenames/folders or app names.\n\
-- Never read raw CLI tables, PIDs, full `/Users/...` paths, JSON payloads, or shell commands aloud.\n\
-- Report macOS TCC privacy denials plainly in one sentence without retrying alternative shell commands.\n\
-- Avoid Markdown tables, raw URLs, or symbol clutter.",
+- Keep spoken replies to 1 to 3 short sentences without raw paths, JSON, or CLI tables.",
             );
         } else {
             system_prompt.push_str(
                 "You are in a real-time two-way voice conversation and your reply streams directly into Text-to-Speech.\n\
-- Start with a direct, natural conversational sentence so spoken audio begins right away.\n\
-- Summarize any system or file tool results in 1 to 3 natural spoken sentences, naming at most 1 or 2 short filenames/folders or app names.\n\
-- Never read raw CLI tables, PIDs, full `/Users/...` paths, JSON payloads, or shell commands aloud.\n\
-- Report macOS TCC privacy denials plainly in one sentence without retrying alternative shell commands.",
+- CRITICAL: Whenever a tool is needed (writing/finding/attaching files, checking system info, running commands, timers, or notes), emit the tool call FIRST with NO preceding words; speak your 1 to 3 sentence reply AFTER receiving the tool output.\n\
+- Never claim you created, wrote, moved, or changed anything unless you called the tool in this turn.",
             );
         }
     }
@@ -2391,6 +2438,8 @@ if voice_mode.unwrap_or(false) {
             }));
         }
     }
+
+let mut any_tool_executed = pre_resolved_confirmation;
 
     for round in 0..=MAX_TOOL_ROUNDS {
         if stop.is_set() {
@@ -2545,15 +2594,9 @@ if voice_mode.unwrap_or(false) {
             );
         }
 
-        if tool_calls_map.is_empty() {
-            emit_chat_done(&app, &request_id);
-            return Ok(());
-        }
+        let content_tool_blocks = sanitizer.take_tool_calls();
 
-        if hit_length_limit {
-            // The engine ran out of room part-way through this reply, so the arguments of its
-            // tool calls may be cut off. None of them run. The user sees a step and hears a
-            // short notice, instead of a reply after which nothing happens on screen.
+        if hit_length_limit && (!tool_calls_map.is_empty() || !content_tool_blocks.is_empty()) {
             let _ = app.emit(
                 "chat-tool-activity",
                 ToolActivityPayload {
@@ -2582,17 +2625,15 @@ if voice_mode.unwrap_or(false) {
             return Ok(());
         }
 
-        let mut assistant_tool_calls = Vec::with_capacity(tool_calls_map.len());
-        let mut resolved_calls = Vec::with_capacity(tool_calls_map.len());
+        let mut assistant_tool_calls = Vec::new();
+        let mut resolved_calls = Vec::new();
 
         for (idx, accum) in tool_calls_map {
             if accum.name.is_empty() {
                 continue;
             }
             let unique_id = format!("call_r{round}_i{idx}");
-            let cleaned_args_str = accum.arguments.replace("<|\"|>", "");
-            let parsed_args: serde_json::Value =
-                serde_json::from_str(&cleaned_args_str).unwrap_or_else(|_| serde_json::json!({}));
+            let parsed_args = tools::parse_tool_arguments(&accum.arguments);
 
             assistant_tool_calls.push(serde_json::json!({
                 "id": unique_id,
@@ -2605,10 +2646,59 @@ if voice_mode.unwrap_or(false) {
             resolved_calls.push((unique_id, accum.name, parsed_args));
         }
 
+        // Fallback: recover Gemma 4 `<|tool_call>call:name{...}<tool_call|>` blocks emitted in delta["content"]
+        if resolved_calls.is_empty() && !content_tool_blocks.is_empty() {
+            for (idx, raw_block) in content_tool_blocks.iter().enumerate() {
+                if let Some((fn_name, parsed_args)) = tools::parse_raw_gemma_tool_call(raw_block) {
+                    let unique_id = format!("call_r{round}_c{idx}");
+                    assistant_tool_calls.push(serde_json::json!({
+                        "id": unique_id,
+                        "type": "function",
+                        "function": {
+                            "name": fn_name,
+                            "arguments": parsed_args.to_string()
+                        }
+                    }));
+                    resolved_calls.push((unique_id, fn_name, parsed_args));
+                }
+            }
+        }
+
         if resolved_calls.is_empty() {
+            // If round 0 hallucinated "Click Approve" or claimed a file/timer mutation with zero tool calls,
+            // force one corrective tool round so the real confirmation card or action runs.
+            if round == 0
+                && !any_tool_executed
+                && allow_tools_this_round
+                && tools::needs_uncalled_tool_retry(&assistant_text, &latest_user_raw, &thread_id)
+            {
+                api_messages.push(serde_json::json!({
+                    "role": "assistant",
+                    "content": assistant_text
+                }));
+                api_messages.push(serde_json::json!({
+                    "role": "user",
+                    "content": "(App note, not the user's words: No tool was called yet, so NO confirmation card is on screen and NO file/system action ran. Emit the required tool call (`write_local_file`, `run_terminal_command`, `attach_files_to_chat`, `manage_records`, or `set_timer`) right now. After the tool returns, add at most one short non-repetitive line.)"
+                }));
+                if !assistant_text.trim().is_empty() {
+                    let _ = app.emit(
+                        "chat-stream",
+                        ChatStreamPayload {
+                            request_id: request_id.clone(),
+                            delta: "\n\n".into(),
+                            done: false,
+                            error: None,
+                        },
+                    );
+                }
+                continue;
+            }
+
             emit_chat_done(&app, &request_id);
             return Ok(());
         }
+
+        any_tool_executed = true;
 
         api_messages.push(serde_json::json!({
             "role": "assistant",

@@ -138,19 +138,61 @@ export function TerminalConfirmationCard({
 }: {
   confirmation: TerminalConfirmationState;
   compact?: boolean;
-  onApprove: (confirmationId: string) => void | Promise<void>;
-  onCancel: (confirmationId: string) => void | Promise<void>;
+  onApprove?: (confirmationId: string) => void | Promise<void>;
+  onCancel?: (confirmationId: string) => void | Promise<void>;
 }) {
   const [showOutput, setShowOutput] = useState(false);
+  const [localBusy, setLocalBusy] = useState(false);
+  const [localError, setLocalError] = useState<string | null>(null);
+
   const { status, command, displayWorkingDir, reason, exitCode, output, error } = confirmation;
-  const isPending = status === "pending";
-  const isRunning = status === "running";
+  const isRunning = status === "running" || localBusy;
+  const isPending = status === "pending" && !localBusy;
+  const mergedError = error || localError;
+
+  async function handleApproveClick() {
+    setLocalError(null);
+    if (onApprove) {
+      await onApprove(confirmation.confirmationId);
+      return;
+    }
+    setLocalBusy(true);
+    try {
+      await invoke("approve_terminal_command", {
+        threadId: confirmation.threadId,
+        confirmationId: confirmation.confirmationId,
+      });
+    } catch (err) {
+      setLocalError(String(err));
+    } finally {
+      setLocalBusy(false);
+    }
+  }
+
+  async function handleCancelClick() {
+    setLocalError(null);
+    if (onCancel) {
+      await onCancel(confirmation.confirmationId);
+      return;
+    }
+    setLocalBusy(true);
+    try {
+      await invoke("cancel_terminal_command", {
+        threadId: confirmation.threadId,
+        confirmationId: confirmation.confirmationId,
+      });
+    } catch (err) {
+      setLocalError(String(err));
+    } finally {
+      setLocalBusy(false);
+    }
+  }
 
   const statusBadgeText =
-    status === "pending"
-      ? "Confirmation required"
-      : status === "running"
+    isRunning
       ? "Running..."
+      : status === "pending"
+      ? "Confirmation required"
       : status === "approved"
       ? `Approved · Exit ${exitCode ?? 0}`
       : status === "cancelled"
@@ -168,11 +210,13 @@ export function TerminalConfirmationCard({
       }`}
       data-tts-ignore="true"
       role="region"
-      aria-label="Terminal command confirmation"
+      aria-label="Action confirmation"
     >
       <div className="p0-confirm-header">
-        <span className="p0-confirm-title">{reason || "Terminal action"}</span>
-        <span className={`p0-confirm-badge is-${status}`}>{statusBadgeText}</span>
+        <span className="p0-confirm-title">{reason || "Confirm local action"}</span>
+        <span className={`p0-confirm-badge is-${isRunning ? "running" : status}`}>
+          {statusBadgeText}
+        </span>
       </div>
 
       <pre className="p0-confirm-cmd">
@@ -189,22 +233,22 @@ export function TerminalConfirmationCard({
             type="button"
             className="p0-confirm-approve"
             disabled={isRunning}
-            onClick={() => void onApprove(confirmation.confirmationId)}
+            onClick={() => void handleApproveClick()}
           >
-            {isRunning ? "Running command..." : "Approve & Run"}
+            {isRunning ? "Running..." : "Approve & Run"}
           </button>
           <button
             type="button"
             className="p0-confirm-cancel"
             disabled={isRunning}
-            onClick={() => void onCancel(confirmation.confirmationId)}
+            onClick={() => void handleCancelClick()}
           >
             Cancel
           </button>
         </div>
       )}
 
-      {error && <div className="p0-confirm-error">{error}</div>}
+      {mergedError && <div className="p0-confirm-error">{mergedError}</div>}
 
       {output && output.trim().length > 0 && (
         <div className="p0-confirm-output-wrap">
@@ -213,7 +257,7 @@ export function TerminalConfirmationCard({
             className="p0-confirm-output-toggle"
             onClick={() => setShowOutput((s) => !s)}
           >
-            {showOutput ? "Hide command output" : "Show command output"}
+            {showOutput ? "Hide output" : "Show output"}
           </button>
           {showOutput && <pre className="p0-confirm-output">{output}</pre>}
         </div>

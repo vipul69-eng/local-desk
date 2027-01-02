@@ -2103,6 +2103,104 @@ fn is_removed_screen_control_tool(name: &str) -> bool {
     )
 }
 
+fn parse_semantic_tool_decision(raw: &str) -> Result<bool, String> {
+    let response = raw.trim();
+    let parsed = match serde_json::from_str::<serde_json::Value>(response) {
+        Ok(value) => value,
+        Err(_) => {
+            let start = response
+                .find('{')
+                .ok_or_else(|| "Tool-intent classifier returned invalid JSON.".to_string())?;
+            let end = response
+                .rfind('}')
+                .filter(|end| *end >= start)
+                .ok_or_else(|| "Tool-intent classifier returned invalid JSON.".to_string())?;
+            serde_json::from_str::<serde_json::Value>(&response[start..=end])
+                .map_err(|error| format!("Tool-intent classifier returned invalid JSON: {error}"))?
+        }
+    };
+    parsed["needs_tool"]
+        .as_bool()
+        .ok_or_else(|| "Tool-intent classifier omitted the boolean 'needs_tool' field.".to_string())
+}
+
+async fn semantically_requires_tool(
+    http: &reqwest::Client,
+    url: &str,
+    conversation: &[serde_json::Value],
+    assistant_response: &str,
+) -> Result<bool, String> {
+    let mut context: Vec<serde_json::Value> = conversation
+        .iter()
+        .filter_map(|message| {
+            let role = message["role"].as_str()?;
+            if !matches!(role, "user" | "assistant" | "tool") {
+                return None;
+            }
+            let content = match &message["content"] {
+                serde_json::Value::String(text) => text.clone(),
+                serde_json::Value::Array(parts) => parts
+                    .iter()
+                    .filter_map(|part| part["text"].as_str())
+                    .collect::<Vec<_>>()
+                    .join("\n"),
+                _ => String::new(),
+            };
+            if content.trim().is_empty() {
+                return None;
+            }
+            let bounded_content: String = content.chars().take(1800).collect();
+            Some(serde_json::json!({ "role": role, "content": bounded_content }))
+        })
+        .rev()
+        .take(10)
+        .collect();
+    context.reverse();
+
+    let mut classifier_messages = vec![serde_json::json!({
+        "role": "system",
+        "content": "You are a semantic intent classifier for a local desktop assistant. Review the conversation, prior tool results, and the assistant's latest draft. Decide whether the latest user request, understood in context, remains unfulfilled and should be handled by invoking an available app tool rather than by giving an explanation or answer. Available actions include local file search, inspection and writing; bounded terminal commands; attaching local documents; saved records; timers; calculations; and online search, webpage reading, weather, or currency lookup. This includes a short approval or follow-up that refers to an earlier request. Treat a failed tool result as not completing the requested action, and a pending confirmation as awaiting user approval rather than needing another tool call. Do not treat hypothetical, informational, or how-to questions as requests to perform the described action. Consider meaning and context, not keyword matching. Do not execute anything. Reply with exactly one JSON object: {\"needs_tool\":true} or {\"needs_tool\":false}."
+    })];
+    classifier_messages.extend(context);
+    classifier_messages.push(serde_json::json!({
+        "role": "assistant",
+        "content": assistant_response.chars().take(2400).collect::<String>()
+    }));
+
+    let response = http
+        .post(url)
+        .timeout(Duration::from_secs(30))
+        .json(&serde_json::json!({
+            "messages": classifier_messages,
+            "stream": false,
+            "temperature": 0.0,
+            "top_p": 1.0,
+            "max_tokens": 32
+        }))
+        .send()
+        .await
+        .map_err(|error| format!("Could not classify whether an action tool was needed: {error}"))?;
+    if !response.status().is_success() {
+        let status = response.status();
+        let detail = response
+            .text()
+            .await
+            .map_err(|error| format!("Could not read tool-intent error response: {error}"))?;
+        return Err(format!(
+            "Tool-intent classification failed ({status}): {detail}"
+        ));
+    }
+
+    let completion = response
+        .json::<serde_json::Value>()
+        .await
+        .map_err(|error| format!("Could not read tool-intent classification: {error}"))?;
+    let content = completion["choices"][0]["message"]["content"]
+        .as_str()
+        .ok_or_else(|| "Tool-intent classifier returned no decision.".to_string())?;
+    parse_semantic_tool_decision(content)
+}
+
 #[tauri::command]
 async fn send_chat_stream(
     app: AppHandle,
@@ -2439,8 +2537,7 @@ if voice_mode.unwrap_or(false) {
         }
     }
 
-let mut any_tool_executed = pre_resolved_confirmation;
-
+    let mut intent_repair_used = false;
     for round in 0..=MAX_TOOL_ROUNDS {
         if stop.is_set() {
             emit_chat_done(&app, &request_id);
@@ -2665,20 +2762,28 @@ let mut any_tool_executed = pre_resolved_confirmation;
         }
 
         if resolved_calls.is_empty() {
-            // If round 0 hallucinated "Click Approve" or claimed a file/timer mutation with zero tool calls,
-            // force one corrective tool round so the real confirmation card or action runs.
-            if round == 0
-                && !any_tool_executed
+            let has_pending_confirmation =
+                tools::describe_pending_confirmation(&thread_id).is_some();
+            if !intent_repair_used
+                && !pre_resolved_confirmation
+                && !has_pending_confirmation
                 && allow_tools_this_round
-                && tools::needs_uncalled_tool_retry(&assistant_text, &latest_user_raw, &thread_id)
+                && semantically_requires_tool(
+                    &state.http,
+                    &url,
+                    &api_messages,
+                    &assistant_text,
+                )
+                .await?
             {
+                intent_repair_used = true;
                 api_messages.push(serde_json::json!({
                     "role": "assistant",
                     "content": assistant_text
                 }));
                 api_messages.push(serde_json::json!({
                     "role": "user",
-                    "content": "(App note, not the user's words: No tool was called yet, so NO confirmation card is on screen and NO file/system action ran. Emit the required tool call (`write_local_file`, `run_terminal_command`, `attach_files_to_chat`, `manage_records`, or `set_timer`) right now. After the tool returns, add at most one short non-repetitive line.)"
+                    "content": "(App note, not the user's words: Review the tool results above and the request in context. If the requested action has not succeeded and is not waiting for confirmation, make the appropriate tool call now. Do not claim completion until a successful tool result confirms it. Afterward, add at most one short non-repetitive line.)"
                 }));
                 if !assistant_text.trim().is_empty() {
                     let _ = app.emit(
@@ -2697,8 +2802,6 @@ let mut any_tool_executed = pre_resolved_confirmation;
             emit_chat_done(&app, &request_id);
             return Ok(());
         }
-
-        any_tool_executed = true;
 
         api_messages.push(serde_json::json!({
             "role": "assistant",
@@ -3272,6 +3375,13 @@ mod tests {
             latest_limit: tokens / 2,
             history_images: false,
         }
+    }
+
+    #[test]
+    fn semantic_tool_decision_parser_requires_a_boolean() {
+        assert!(parse_semantic_tool_decision(r#"{"needs_tool":true}"#).unwrap());
+        assert!(!parse_semantic_tool_decision(r#"{"needs_tool":false}"#).unwrap());
+        assert!(parse_semantic_tool_decision(r#"{"needs_tool":"true"}"#).is_err());
     }
 
     /// A conversation of `exchanges` question/answer pairs followed by a final question.

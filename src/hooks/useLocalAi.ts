@@ -1108,7 +1108,7 @@ export function useLocalAi() {
         });
         const ok = !res.timedOut && !res.permissionDenied && res.exitCode === 0;
         const auditLine = ok
-          ? `Approved and ran \`${res.command}\` in ${res.displayWorkingDir} (exit 0).`
+          ? `Approved and completed \`${res.command}\` in ${res.displayWorkingDir} (exit 0).`
           : `Approved \`${res.command}\` in ${res.displayWorkingDir} (${
               res.timedOut
                 ? "timed out"
@@ -1199,8 +1199,8 @@ export function useLocalAi() {
           id: crypto.randomUUID(),
           role: "assistant" as const,
           content: cancelledCmd
-            ? `Cancelled terminal command \`${cancelledCmd}\`.`
-            : "Cancelled terminal command.",
+            ? `Cancelled action \`${cancelledCmd}\`.`
+            : "Cancelled action.",
           localAction: true,
           createdAt: Date.now(),
         },

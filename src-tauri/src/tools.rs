@@ -20,6 +20,15 @@ static NEXT_WEBVIEW_ID: AtomicU64 = AtomicU64::new(1);
 static NEXT_CONFIRM_ID: AtomicU64 = AtomicU64::new(1);
 
 const TERMINAL_CONFIRM_TTL_SECS: u64 = 600;
+const MAX_FILE_WRITE_BATCH: usize = 50;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct PendingFileWrite {
+    target_path: PathBuf,
+    parent_dir: PathBuf,
+    content: String,
+    append: bool,
+}
 
 #[derive(Clone, Debug)]
 enum PendingActionKind {
@@ -28,12 +37,7 @@ enum PendingActionKind {
         working_dir: PathBuf,
         timeout_secs: u64,
     },
-    WriteFile {
-        target_path: PathBuf,
-        parent_dir: PathBuf,
-        content: String,
-        append: bool,
-    },
+    WriteFile { writes: Vec<PendingFileWrite> },
 }
 
 #[derive(Clone, Debug)]
@@ -262,8 +266,8 @@ Current local clock: {today_human} ({today_iso}), {time_now}.\n\
 Operating principles:\n\
 - {CONVERSATION_RULE}\n\
 - Anchor temporal reasoning to {today_iso}: dates earlier than {today_iso} are in the past; dates after {today_iso} are in the future.\n\
-- Local system & file tools: use `find_local_files` to locate files/folders; `inspect_local_file` to preview files; `write_local_file` whenever the user asks to create, save, write, or append text/code/notes into a file inside `$HOME`; `get_system_info` for hardware/OS/storage/battery/process checks; and `run_terminal_command` for CLI checks or shell actions (mv, cp, mkdir, rm, open).\n\
-- CRITICAL tool-first & confirmation rules: The Approve/Cancel confirmation card ONLY appears in the UI when you actually call `write_local_file` or `run_terminal_command`. NEVER tell the user to "click Approve", NEVER mention a confirmation card, and NEVER claim you created, wrote, moved, or changed a file or ran a command unless you called the tool in this turn. Always call the tool FIRST.\n\
+- Local system & file tools: use `find_local_files` to locate files/folders; `inspect_local_file` to preview files; `write_local_file` whenever the user asks to create, save, write, or append text/code/notes into files inside `$HOME` (use its `files` array for multiple files so they share one approval); `get_system_info` for hardware/OS/storage/battery/process checks; and `run_terminal_command` for CLI checks or shell actions (mv, cp, mkdir, rm, open). `write_local_file` is a tool, not a shell command—never put its name inside a terminal command.\n\
+- CRITICAL tool-first & confirmation rules: The Approve/Cancel confirmation card ONLY appears in the UI when you actually call `write_local_file` or `run_terminal_command`. NEVER tell the user to \"click Approve\", NEVER mention a confirmation card, and NEVER claim you created, wrote, moved, or changed a file or ran a command unless you called the tool in this turn. Always call the tool FIRST.\n\
 - If any tool returns `permission_denied` (macOS TCC privacy restriction), state plainly which folder or resource macOS blocked instead of looping on alternative shell commands.\n\
 - Attaching local files & images to chat: when the user asks (by voice or text) to attach, add, load, or pull local files, PDFs, Word docs, CSVs, code files, screenshots, or images into this chat for RAG or visual analysis—even without giving an exact path (e.g., 'attach the latest PDF from Downloads' or 'attach the two images on my Desktop')—call `attach_files_to_chat` directly.\n\
 - Other local tools: use `index_local_document` only when the user wants you to read or summarise a specific rich document/image by path; use `search_documents`, `read_document_pages`, `read_document_chunks`, or `inspect_pdf_page_visually` for indexed documents; `evaluate_math` for exact arithmetic; `manage_records` for Local Desk's own saved lists/notes; and `set_timer` for countdowns.\n\
@@ -464,7 +468,7 @@ pub fn tool_definitions(allow_online: bool, has_indexed_docs: bool) -> Vec<Value
             "type": "function",
             "function": {
                 "name": "write_local_file",
-                "description": "Create, overwrite, or append text/code/markdown/JSON/CSV content to a local file inside $HOME (such as '~/Desktop/notes.txt' or '~/Documents/todo.md'). Automatically displays an Approve/Cancel confirmation card in the UI before writing to disk. Always call this tool instead of shell echo/cat redirects when writing files.",
+                "description": "Create, overwrite, or append text/code/markdown/JSON/CSV content to local files inside $HOME. For one file, provide file_path and content; for multiple files, provide files as an array of {file_path, content, mode} objects. A batch produces one Approve/Cancel confirmation for the whole batch. This is an app tool, not a shell command: never place write_local_file inside run_terminal_command. Always use this tool instead of shell redirects when writing files.",
                 "parameters": {
                     "type": "object",
                     "properties": {
@@ -488,9 +492,30 @@ pub fn tool_definitions(allow_online: bool, has_indexed_docs: bool) -> Vec<Value
                         "confirmed": {
                             "type": "boolean",
                             "description": "Set true ONLY after the user explicitly approved a prior confirmation prompt."
+                        },
+                        "files": {
+                            "type": "array",
+                            "description": "For a multi-file write, the complete list of files to write together under one approval.",
+                            "minItems": 1,
+                            "maxItems": 50,
+                            "items": {
+                                "type": "object",
+                                "properties": {
+                                    "file_path": { "type": "string" },
+                                    "content": { "type": "string" },
+                                    "mode": {
+                                        "type": "string",
+                                        "enum": ["overwrite", "append"]
+                                    }
+                                },
+                                "required": ["file_path", "content"]
+                            }
                         }
                     },
-                    "required": ["file_path", "content"]
+                    "anyOf": [
+                        { "required": ["file_path", "content"] },
+                        { "required": ["files"] }
+                    ]
                 }
             }
         }),
@@ -2183,6 +2208,23 @@ fn truncate_chars(s: &str, max_chars: usize) -> &str {
     }
 }
 
+pub fn parse_tool_arguments(raw: &str) -> Value {
+    let cleaned = raw.replace("<|\"|>", "\"").trim().to_string();
+    serde_json::from_str(&cleaned).unwrap_or_else(|_| json!({}))
+}
+
+pub fn parse_raw_gemma_tool_call(raw: &str) -> Option<(String, Value)> {
+    let raw = raw.trim().strip_prefix("call:")?;
+    let open = raw.find('{')?;
+    let name = raw[..open].trim();
+    if name.is_empty() || !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+        return None;
+    }
+
+    let args = parse_tool_arguments(&raw[open..]);
+    args.is_object().then(|| (name.to_string(), args))
+}
+
 // ---------------- 8. LOCAL SYSTEM NAVIGATION, DIAGNOSTICS & BOUNDED TERMINAL ----------------
 
 fn pending_confirmations() -> &'static StdMutex<HashMap<String, PendingTerminalCommand>> {
@@ -2194,6 +2236,100 @@ pub fn clear_pending_confirmation(thread_id: &str) {
         .lock()
         .unwrap_or_else(|p| p.into_inner());
     map.remove(thread_id);
+}
+
+pub fn describe_pending_confirmation(thread_id: &str) -> Option<String> {
+    let map = pending_confirmations()
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    let pending = map.get(thread_id)?;
+    if Instant::now() > pending.expires_at {
+        return None;
+    }
+    Some(format!(
+        "Pending action: {}. Reason: {}. This action expires in up to 10 minutes.",
+        pending.display_command, pending.reason
+    ))
+}
+
+fn confirmation_reply(text: &str) -> Option<bool> {
+    let normalized = text
+        .trim()
+        .chars()
+        .map(|character| {
+            if character.is_ascii_punctuation() && character != '\'' {
+                ' '
+            } else {
+                character
+            }
+        })
+        .collect::<String>()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_ascii_lowercase();
+    match normalized.as_str() {
+        "yes" | "yes please" | "approve" | "approved" | "confirm" | "confirmed" | "do it"
+        | "do it then" | "yes do it" | "go ahead" | "proceed" | "that's fine"
+        | "that is fine" => Some(true),
+        "no" | "no thanks" | "cancel" | "cancel it" | "don't" | "dont" | "don't do it"
+        | "dont do it" | "never mind" | "nevermind" => Some(false),
+        _ => None,
+    }
+}
+
+pub async fn try_resolve_spoken_or_typed_confirmation(
+    app: &AppHandle,
+    thread_id: &str,
+    _request_id: &str,
+    user_text: &str,
+) -> Option<(String, String)> {
+    let approve = confirmation_reply(user_text)?;
+    let confirmation_id = {
+        let map = pending_confirmations()
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let pending = map.get(thread_id)?;
+        if Instant::now() > pending.expires_at {
+            return None;
+        }
+        pending.confirmation_id.clone()
+    };
+
+    if approve {
+        match approve_terminal_command(
+            app.clone(),
+            thread_id.to_string(),
+            confirmation_id,
+        )
+        .await
+        {
+            Ok(result) => Some((
+                "Approved and completed the pending action".into(),
+                format!(
+                    "The user explicitly approved the pending action, and it completed with exit code {}. Output: {}",
+                    result.exit_code.unwrap_or(-1),
+                    truncate_chars(&result.output, 1200)
+                ),
+            )),
+            Err(error) => Some((
+                "Could not complete the pending action".into(),
+                format!("The user approved the pending action, but it did not complete: {error}"),
+            )),
+        }
+    } else {
+        match cancel_terminal_command(app.clone(), thread_id.to_string(), confirmation_id).await {
+            Ok(()) => Some((
+                "Cancelled the pending action".into(),
+                "The user declined the pending action, so it was cancelled and not executed."
+                    .into(),
+            )),
+            Err(error) => Some((
+                "Could not cancel the pending action".into(),
+                format!("The pending action could not be cancelled: {error}"),
+            )),
+        }
+    }
 }
 
 fn strip_windows_verbatim_prefix(path: &Path) -> PathBuf {
@@ -4350,16 +4486,40 @@ enum ConfirmationCheck {
     },
 }
 
-fn check_or_stage_terminal_confirmation(
+fn pending_action_matches(left: &PendingActionKind, right: &PendingActionKind) -> bool {
+    match (left, right) {
+        (
+            PendingActionKind::Shell {
+                command: left_command,
+                working_dir: left_dir,
+                timeout_secs: left_timeout,
+            },
+            PendingActionKind::Shell {
+                command: right_command,
+                working_dir: right_dir,
+                timeout_secs: right_timeout,
+            },
+        ) => left_command == right_command && left_dir == right_dir && left_timeout == right_timeout,
+        (
+            PendingActionKind::WriteFile { writes: left_writes },
+            PendingActionKind::WriteFile {
+                writes: right_writes,
+            },
+        ) => left_writes == right_writes,
+        _ => false,
+    }
+}
+
+fn check_or_stage_action_confirmation(
     thread_id: &str,
     request_id: &str,
-    command_str: &str,
+    display_command: &str,
     working_dir: &Path,
     reason: &str,
-    timeout_secs: u64,
+    kind: PendingActionKind,
     confirmed_arg: bool,
 ) -> ConfirmationCheck {
-    let normalized_cmd = normalize_command_for_binding(command_str);
+    let display_command = display_command.trim().to_string();
     let now = Instant::now();
     let mut map = pending_confirmations()
         .lock()
@@ -4380,7 +4540,9 @@ fn check_or_stage_terminal_confirmation(
                 PriorMatch::SameTurn(existing.confirmation_id.clone())
             } else if now > existing.expires_at {
                 PriorMatch::Expired
-            } else if existing.command == normalized_cmd && existing.working_dir == working_dir {
+            } else if pending_action_matches(&existing.kind, &kind)
+                && existing.working_dir == working_dir
+            {
                 PriorMatch::Approved(existing.confirmation_id.clone())
             } else {
                 PriorMatch::Drifted
@@ -4415,10 +4577,7 @@ fn check_or_stage_terminal_confirmation(
         }
     }
 
-    let confirmation_id = format!(
-        "confirm_{}",
-        NEXT_CONFIRM_ID.fetch_add(1, Ordering::SeqCst)
-    );
+    let confirmation_id = format!("confirm_{}", NEXT_CONFIRM_ID.fetch_add(1, Ordering::SeqCst));
     let expires_at = now + Duration::from_secs(TERMINAL_CONFIRM_TTL_SECS);
     let expires_at_ms = Utc::now().timestamp_millis() + (TERMINAL_CONFIRM_TTL_SECS as i64 * 1000);
 
@@ -4428,10 +4587,10 @@ fn check_or_stage_terminal_confirmation(
             confirmation_id: confirmation_id.clone(),
             thread_id: thread_id.to_string(),
             request_id: request_id.to_string(),
-            command: normalized_cmd,
+            display_command,
             working_dir: working_dir.to_path_buf(),
             reason: reason.to_string(),
-            timeout_secs,
+            kind,
             expires_at,
         },
     );
@@ -4441,6 +4600,391 @@ fn check_or_stage_terminal_confirmation(
         expires_at_ms,
         mismatch_notice,
     }
+}
+
+#[cfg(test)]
+fn check_or_stage_terminal_confirmation(
+    thread_id: &str,
+    request_id: &str,
+    command_str: &str,
+    working_dir: &Path,
+    reason: &str,
+    timeout_secs: u64,
+    confirmed_arg: bool,
+) -> ConfirmationCheck {
+    check_or_stage_action_confirmation(
+        thread_id,
+        request_id,
+        command_str,
+        working_dir,
+        reason,
+        PendingActionKind::Shell {
+            command: normalize_command_for_binding(command_str),
+            working_dir: working_dir.to_path_buf(),
+            timeout_secs,
+        },
+        confirmed_arg,
+    )
+}
+
+fn resolve_write_target(
+    raw_path: &str,
+    canonical_home: &Path,
+) -> Result<(PathBuf, PathBuf), HomePathError> {
+    let trimmed = raw_path.trim().trim_matches('"').trim_matches('\'');
+    if trimmed.is_empty() || contains_parent_traversal(trimmed) {
+        return Err(HomePathError::Invalid(
+            "A non-empty file path without '..' traversal is required.".into(),
+        ));
+    }
+
+    let candidate = if let Some(rest) = trimmed
+        .strip_prefix("~/")
+        .or_else(|| trimmed.strip_prefix("~\\"))
+    {
+        canonical_home.join(rest)
+    } else if trimmed.starts_with('~') {
+        return Err(HomePathError::Invalid(
+            "Accessing another user's home directory is not allowed.".into(),
+        ));
+    } else if Path::new(trimmed).is_absolute() {
+        PathBuf::from(trimmed)
+    } else {
+        canonical_home.join(trimmed)
+    };
+    let file_name = candidate
+        .file_name()
+        .filter(|name| !name.is_empty())
+        .ok_or_else(|| HomePathError::Invalid("A file name is required.".into()))?;
+    let parent = candidate
+        .parent()
+        .ok_or_else(|| HomePathError::Invalid("The file path has no parent directory.".into()))?;
+    let canonical_parent = std::fs::canonicalize(parent).map_err(|e| {
+        if e.kind() == std::io::ErrorKind::PermissionDenied || is_tcc_permission_text(&e.to_string())
+        {
+            HomePathError::PermissionDenied(format!(
+                "macOS blocked access to '{}'. Grant access in System Settings > Privacy & Security > Files and Folders (or Full Disk Access).",
+                parent.display()
+            ))
+        } else {
+            HomePathError::Invalid(format!("Cannot access '{}': {e}", parent.display()))
+        }
+    })?;
+    if !canonical_parent.starts_with(canonical_home) {
+        return Err(HomePathError::Invalid(
+            "File writes must stay inside the user's home directory.".into(),
+        ));
+    }
+
+    let requested_target = canonical_parent.join(file_name);
+    let target_path = match std::fs::symlink_metadata(&requested_target) {
+        Ok(metadata) => {
+            let canonical_target = std::fs::canonicalize(&requested_target).map_err(|e| {
+                HomePathError::Invalid(format!(
+                    "Cannot resolve '{}': {e}",
+                    requested_target.display()
+                ))
+            })?;
+            if !canonical_target.starts_with(canonical_home) || !metadata.is_file() {
+                return Err(HomePathError::Invalid(
+                    "The target must be a regular file inside the user's home directory.".into(),
+                ));
+            }
+            canonical_target
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => requested_target,
+        Err(error) => {
+            return Err(HomePathError::Invalid(format!(
+                "Cannot access '{}': {error}",
+                requested_target.display()
+            )))
+        }
+    };
+    Ok((target_path, canonical_parent))
+}
+
+fn build_pending_file_writes(
+    args: &Value,
+    canonical_home: &Path,
+) -> Result<Vec<PendingFileWrite>, HomePathError> {
+    let files = match args.get("files") {
+        Some(Value::Array(files)) => {
+            if args.get("file_path").is_some() || args.get("content").is_some() {
+                return Err(HomePathError::Invalid(
+                    "Provide either 'files' or a single 'file_path' and 'content', not both."
+                        .into(),
+                ));
+            }
+            if files.is_empty() || files.len() > MAX_FILE_WRITE_BATCH {
+                return Err(HomePathError::Invalid(format!(
+                    "A file write batch must contain between 1 and {MAX_FILE_WRITE_BATCH} files."
+                )));
+            }
+            files.iter().collect::<Vec<_>>()
+        }
+        Some(_) => {
+            return Err(HomePathError::Invalid(
+                "Parameter 'files' must be an array.".into(),
+            ))
+        }
+        None => vec![args],
+    };
+
+    let mut writes = Vec::with_capacity(files.len());
+    let mut targets = HashSet::with_capacity(files.len());
+    for file in files {
+        let raw_path = file["file_path"].as_str().ok_or_else(|| {
+            HomePathError::Invalid("Every file requires a string 'file_path'.".into())
+        })?;
+        let content = file["content"].as_str().ok_or_else(|| {
+            HomePathError::Invalid("Every file requires string 'content'.".into())
+        })?;
+        let mode = file
+            .get("mode")
+            .or_else(|| args.get("mode"))
+            .map(|value| {
+                value.as_str().ok_or_else(|| {
+                    HomePathError::Invalid("Parameter 'mode' must be a string.".into())
+                })
+            })
+            .transpose()?
+            .unwrap_or("overwrite");
+        if !matches!(mode, "overwrite" | "append") {
+            return Err(HomePathError::Invalid(
+                "Parameter 'mode' must be 'overwrite' or 'append'.".into(),
+            ));
+        }
+        let (target_path, parent_dir) = resolve_write_target(raw_path, canonical_home)?;
+        if !targets.insert(target_path.clone()) {
+            return Err(HomePathError::Invalid(format!(
+                "The file write batch contains duplicate target '{}'.",
+                target_path.display()
+            )));
+        }
+        writes.push(PendingFileWrite {
+            target_path,
+            parent_dir,
+            content: content.to_string(),
+            append: mode == "append",
+        });
+    }
+
+    Ok(writes)
+}
+
+fn file_write_action_label(writes: &[PendingFileWrite], canonical_home: &Path) -> String {
+    if writes.len() == 1 {
+        return format!(
+            "{} file {}",
+            if writes[0].append { "Append to" } else { "Write" },
+            display_home_path(&writes[0].target_path, canonical_home)
+        );
+    }
+
+    let sample_names = writes
+        .iter()
+        .take(3)
+        .map(|write| friendly_basename(&write.target_path.to_string_lossy()))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let extra_count = writes.len().saturating_sub(3);
+    if extra_count == 0 {
+        format!("Write {} files: {sample_names}", writes.len())
+    } else {
+        format!(
+            "Write {} files: {sample_names}, and {extra_count} more",
+            writes.len()
+        )
+    }
+}
+
+async fn run_write_local_file(
+    app: &AppHandle,
+    thread_id: &str,
+    request_id: &str,
+    args: &Value,
+) -> String {
+    let canonical_home = match canonical_home_dir() {
+        Ok(home) => home,
+        Err(error) => return error.into_json_string(),
+    };
+    let writes = match build_pending_file_writes(args, &canonical_home) {
+        Ok(writes) => writes,
+        Err(error) => return error.into_json_string(),
+    };
+    let reason = args["reason"]
+        .as_str()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .unwrap_or("Write local files");
+    let display_command = file_write_action_label(&writes, &canonical_home);
+    let confirmed = args["confirmed"].as_bool().unwrap_or(false);
+    let kind = PendingActionKind::WriteFile {
+        writes: writes.clone(),
+    };
+
+    match check_or_stage_action_confirmation(
+        thread_id,
+        request_id,
+        &display_command,
+        &canonical_home,
+        reason,
+        kind,
+        confirmed,
+    ) {
+        ConfirmationCheck::Approved(confirmation_id) => {
+            let result = execute_pending_file_writes(&writes, &canonical_home).await;
+            match result {
+                Ok(output) => {
+                    let _ = app.emit(
+                        "terminal-confirmation-resolved",
+                        TerminalConfirmationResolvedPayload {
+                            confirmation_id,
+                            thread_id: thread_id.to_string(),
+                            status: "approved".into(),
+                            exit_code: Some(0),
+                            output: Some(output.clone()),
+                            error: None,
+                        },
+                    );
+                    json!({ "written": true, "output": output }).to_string()
+                }
+                Err(error) => {
+                    let _ = app.emit(
+                        "terminal-confirmation-resolved",
+                        TerminalConfirmationResolvedPayload {
+                            confirmation_id,
+                            thread_id: thread_id.to_string(),
+                            status: "failed".into(),
+                            exit_code: None,
+                            output: None,
+                            error: Some(error.clone()),
+                        },
+                    );
+                    json!({ "error": error }).to_string()
+                }
+            }
+        }
+        ConfirmationCheck::NeedsPrompt {
+            confirmation_id,
+            expires_at_ms,
+            mismatch_notice,
+        } => {
+            let _ = app.emit(
+                "terminal-confirmation-requested",
+                TerminalConfirmationPayload {
+                    confirmation_id: confirmation_id.clone(),
+                    thread_id: thread_id.to_string(),
+                    request_id: request_id.to_string(),
+                    command: display_command.clone(),
+                    working_dir: canonical_home.to_string_lossy().into_owned(),
+                    display_working_dir: display_home_path(&canonical_home, &canonical_home),
+                    reason: reason.to_string(),
+                    expires_at_ms,
+                },
+            );
+            json!({
+                "needs_confirmation": true,
+                "confirmation_id": confirmation_id,
+                "command": display_command,
+                "working_dir": display_home_path(&canonical_home, &canonical_home),
+                "reason": reason,
+                "instruction": mismatch_notice.unwrap_or(
+                    "Do not write yet. Briefly explain the proposed file change and wait for explicit user confirmation."
+                )
+            })
+            .to_string()
+        }
+    }
+}
+
+async fn execute_pending_file_writes(
+    writes: &[PendingFileWrite],
+    canonical_home: &Path,
+) -> Result<String, String> {
+    let mut completed = 0usize;
+    for write in writes {
+        if let Err(error) = execute_pending_file_write(
+            &write.target_path,
+            &write.parent_dir,
+            &write.content,
+            write.append,
+            canonical_home,
+        )
+        .await
+        {
+            return Err(if completed == 0 {
+                error
+            } else {
+                format!("Completed {completed} of {} file writes; {error}", writes.len())
+            });
+        }
+        completed += 1;
+    }
+    Ok(format!("Wrote {} file(s).", writes.len()))
+}
+
+async fn execute_pending_file_write(
+    target_path: &Path,
+    parent_dir: &Path,
+    content: &str,
+    append: bool,
+    canonical_home: &Path,
+) -> Result<String, String> {
+    let canonical_parent = fs::canonicalize(parent_dir)
+        .await
+        .map_err(|error| format!("Cannot access '{}': {error}", parent_dir.display()))?;
+    if !canonical_parent.starts_with(canonical_home) {
+        return Err("File writes must stay inside the user's home directory.".into());
+    }
+
+    let file_name = target_path
+        .file_name()
+        .ok_or_else(|| "The staged file path is invalid.".to_string())?;
+    let safe_target = canonical_parent.join(file_name);
+    match fs::symlink_metadata(&safe_target).await {
+        Ok(metadata) => {
+            if !metadata.is_file() || metadata.file_type().is_symlink() {
+                return Err("The target must be a regular file, not a link or directory.".into());
+            }
+            let canonical_target = fs::canonicalize(&safe_target)
+                .await
+                .map_err(|error| format!("Cannot resolve '{}': {error}", safe_target.display()))?;
+            if !canonical_target.starts_with(canonical_home) {
+                return Err("File writes must stay inside the user's home directory.".into());
+            }
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => {
+            return Err(format!(
+                "Cannot access '{}': {error}",
+                safe_target.display()
+            ))
+        }
+    }
+
+    if append {
+        use tokio::io::AsyncWriteExt;
+        let mut file = fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&safe_target)
+            .await
+            .map_err(|error| format!("Could not open '{}': {error}", safe_target.display()))?;
+        file.write_all(content.as_bytes())
+            .await
+            .map_err(|error| format!("Could not append to '{}': {error}", safe_target.display()))?;
+    } else {
+        fs::write(&safe_target, content)
+            .await
+            .map_err(|error| format!("Could not write '{}': {error}", safe_target.display()))?;
+    }
+
+    Ok(format!(
+        "{} {} byte(s).",
+        if append { "Appended" } else { "Wrote" },
+        content.len()
+    ))
 }
 
 async fn run_terminal_command(
@@ -4502,13 +5046,17 @@ async fn run_terminal_command(
     let mut approved_cid: Option<String> = None;
 
     if !is_read_only {
-        match check_or_stage_terminal_confirmation(
+        match check_or_stage_action_confirmation(
             thread_id,
             request_id,
             command_str,
             &working_dir,
             reason,
-            timeout_secs,
+            PendingActionKind::Shell {
+                command: normalize_command_for_binding(command_str),
+                working_dir: working_dir.clone(),
+                timeout_secs,
+            },
             confirmed_arg,
         ) {
             ConfirmationCheck::Approved(cid) => {
@@ -4664,10 +5212,6 @@ pub async fn approve_terminal_command(
         return Err("Confirmation expired. Ask the assistant to propose the action again.".into());
     }
 
-    if let Some(blocked) = check_hard_blocklist(&entry.command) {
-        return Err(format!("Blocked command: {blocked}"));
-    }
-
     let canonical_home = canonical_home_dir().map_err(|e| match e {
         HomePathError::PermissionDenied(d) | HomePathError::Invalid(d) => d,
     })?;
@@ -4676,22 +5220,71 @@ pub async fn approve_terminal_command(
     }
 
     let display_wd = display_home_path(&entry.working_dir, &canonical_home);
-    let exec =
-        execute_validated_shell_command(&entry.command, &entry.working_dir, entry.timeout_secs)
-            .await?;
+    let (command, exit_code, output, truncated, permission_denied, timed_out) = match entry.kind {
+        PendingActionKind::Shell {
+            command,
+            working_dir,
+            timeout_secs,
+        } => {
+            if let Some(blocked) = check_hard_blocklist(&command) {
+                return Err(format!("Blocked command: {blocked}"));
+            }
+            if !working_dir.starts_with(&canonical_home) || !working_dir.is_dir() {
+                return Err("Working directory is invalid or outside $HOME.".into());
+            }
+            let exec = execute_validated_shell_command(&command, &working_dir, timeout_secs)
+                .await
+                .map_err(|error| error.to_string())?;
+            (
+                command,
+                exec.exit_code,
+                exec.output,
+                exec.truncated,
+                exec.permission_denied,
+                exec.timed_out,
+            )
+        }
+        PendingActionKind::WriteFile { writes } => {
+            let result = execute_pending_file_writes(&writes, &canonical_home).await;
+            match result {
+                Ok(output) => (
+                    entry.display_command.clone(),
+                    Some(0),
+                    output,
+                    false,
+                    false,
+                    false,
+                ),
+                Err(error) => {
+                    let _ = app.emit(
+                        "terminal-confirmation-resolved",
+                        TerminalConfirmationResolvedPayload {
+                            confirmation_id: entry.confirmation_id.clone(),
+                            thread_id: entry.thread_id.clone(),
+                            status: "failed".into(),
+                            exit_code: None,
+                            output: None,
+                            error: Some(error.clone()),
+                        },
+                    );
+                    return Err(error);
+                }
+            }
+        }
+    };
 
-    let succeeded = !exec.timed_out && !exec.permission_denied && exec.exit_code == Some(0);
+    let succeeded = !timed_out && !permission_denied && exit_code == Some(0);
     let _ = app.emit(
         "terminal-confirmation-resolved",
         TerminalConfirmationResolvedPayload {
             confirmation_id: entry.confirmation_id.clone(),
             thread_id: entry.thread_id.clone(),
             status: if succeeded { "approved" } else { "failed" }.into(),
-            exit_code: exec.exit_code,
-            output: Some(exec.output.clone()),
-            error: if exec.timed_out {
-                Some(exec.output.clone())
-            } else if exec.permission_denied {
+            exit_code,
+            output: Some(output.clone()),
+            error: if timed_out {
+                Some(output.clone())
+            } else if permission_denied {
                 Some("Blocked by OS privacy permissions.".into())
             } else {
                 None
@@ -4702,13 +5295,13 @@ pub async fn approve_terminal_command(
     Ok(TerminalExecutionResult {
         confirmation_id: entry.confirmation_id,
         thread_id: entry.thread_id,
-        command: entry.command,
+        command,
         display_working_dir: display_wd,
-        exit_code: exec.exit_code,
-        output: exec.output,
-        truncated: exec.truncated,
-        permission_denied: exec.permission_denied,
-        timed_out: exec.timed_out,
+        exit_code,
+        output,
+        truncated,
+        permission_denied,
+        timed_out,
     })
 }
 
@@ -4824,6 +5417,107 @@ mod system_tools_tests {
             false,
         );
         assert_eq!(find_label, "Searching Downloads for \"invoice\"...");
+    }
+
+    #[test]
+    fn tool_argument_parsers_recover_json_and_gemma_calls() {
+        assert_eq!(
+            parse_tool_arguments(r#"{"query":"invoice","limit":2}"#),
+            json!({ "query": "invoice", "limit": 2 })
+        );
+        assert_eq!(
+            parse_tool_arguments(r#"{"query":<|"|>invoice<|"|>}"#),
+            json!({ "query": "invoice" })
+        );
+        assert_eq!(
+            parse_raw_gemma_tool_call(r#"call:find_local_files{"query":"invoice"}"#),
+            Some(("find_local_files".into(), json!({ "query": "invoice" })))
+        );
+        assert!(parse_raw_gemma_tool_call(r#"call:bad-name{"query":"invoice"}"#).is_none());
+    }
+
+    #[test]
+    fn confirmation_reply_requires_a_clear_approval_or_cancellation() {
+        assert_eq!(confirmation_reply(" Yes, please! "), Some(true));
+        assert_eq!(confirmation_reply("yes, but change the path"), None);
+        assert_eq!(confirmation_reply("cancel"), Some(false));
+        assert_eq!(confirmation_reply("do it then"), Some(true));
+    }
+
+    #[test]
+    fn file_write_target_must_be_inside_home_and_have_an_existing_parent() {
+        let home = std::env::temp_dir().join(format!(
+            "local-desk-write-path-test-{}",
+            NEXT_CONFIRM_ID.fetch_add(1, Ordering::SeqCst)
+        ));
+        std::fs::create_dir_all(&home).unwrap();
+        let canonical_home = std::fs::canonicalize(&home).unwrap();
+        let target = home.join("notes.txt");
+
+        let (resolved, parent) =
+            resolve_write_target(target.to_str().unwrap(), &canonical_home).unwrap();
+        assert_eq!(resolved, canonical_home.join("notes.txt"));
+        assert_eq!(parent, canonical_home);
+        assert!(resolve_write_target("../outside.txt", &canonical_home).is_err());
+        assert!(resolve_write_target(
+            home.parent().unwrap().join("outside.txt").to_str().unwrap(),
+            &canonical_home
+        )
+        .is_err());
+
+        std::fs::remove_dir_all(&home).unwrap();
+    }
+
+    #[tokio::test]
+    async fn approved_file_write_overwrites_and_appends() {
+        let home = std::env::temp_dir().join(format!(
+            "local-desk-write-content-test-{}",
+            NEXT_CONFIRM_ID.fetch_add(1, Ordering::SeqCst)
+        ));
+        std::fs::create_dir_all(&home).unwrap();
+        let canonical_home = std::fs::canonicalize(&home).unwrap();
+        let target = canonical_home.join("notes.txt");
+
+        execute_pending_file_write(&target, &canonical_home, "hello", false, &canonical_home)
+            .await
+            .unwrap();
+        execute_pending_file_write(&target, &canonical_home, " world", true, &canonical_home)
+            .await
+            .unwrap();
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "hello world");
+
+        std::fs::remove_dir_all(&home).unwrap();
+    }
+
+    #[tokio::test]
+    async fn approved_file_batch_writes_all_targets_together() {
+        let home = std::env::temp_dir().join(format!(
+            "local-desk-write-batch-test-{}",
+            NEXT_CONFIRM_ID.fetch_add(1, Ordering::SeqCst)
+        ));
+        std::fs::create_dir_all(&home).unwrap();
+        let canonical_home = std::fs::canonicalize(&home).unwrap();
+        let files = (0..10)
+            .map(|index| {
+                json!({
+                    "file_path": canonical_home.join(format!("file-{index}.ts")),
+                    "content": ""
+                })
+            })
+            .collect::<Vec<_>>();
+        let writes = build_pending_file_writes(&json!({ "files": files }), &canonical_home)
+            .unwrap();
+
+        assert_eq!(writes.len(), 10);
+        assert_eq!(
+            execute_pending_file_writes(&writes, &canonical_home)
+                .await
+                .unwrap(),
+            "Wrote 10 file(s)."
+        );
+        assert!(writes.iter().all(|write| write.target_path.is_file()));
+
+        std::fs::remove_dir_all(&home).unwrap();
     }
 
     #[test]

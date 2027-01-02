@@ -740,7 +740,7 @@ export function QuickBarView() {
         id: crypto.randomUUID(),
         role: "assistant",
         content: ok
-          ? `Approved and ran \`${res.command}\` in ${res.displayWorkingDir} (${outcomeText}).`
+          ? `Approved and completed \`${res.command}\` in ${res.displayWorkingDir} (${outcomeText}).`
           : `Approved \`${res.command}\` in ${res.displayWorkingDir} (${outcomeText}).`,
         localAction: true,
         createdAt: Date.now(),
@@ -818,8 +818,8 @@ export function QuickBarView() {
         id: crypto.randomUUID(),
         role: "assistant",
         content: cancelledCmd
-          ? `Cancelled terminal command \`${cancelledCmd}\`.`
-          : "Cancelled terminal command.",
+          ? `Cancelled action \`${cancelledCmd}\`.`
+          : "Cancelled action.",
         localAction: true,
         createdAt: Date.now(),
       },

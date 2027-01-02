@@ -68,8 +68,8 @@ interface Props {
   onDismissTimer: (id: number) => void;
   onReportError: (summary: string, detail?: string) => void;
   onDismissError: () => void;
-  approveTerminalConfirmation: any;
-  cancelTerminalConfirmation:any;
+  onApproveTerminalConfirmation: any;
+  onCancelTerminalConfirmation:any;
 }
 
 const ASSISTANT_MODES: Array<{ id: AssistantModeId; label: string; desc: string }> = [
@@ -217,8 +217,8 @@ export function ChatView({
   onDismissTimer,
   onReportError,
   onDismissError,
-  cancelTerminalConfirmation,
-  approveTerminalConfirmation
+  onCancelTerminalConfirmation,
+  onApproveTerminalConfirmation
 }: Props) {
   const [input, setInput] = useState("");
   const [sidebarExpanded, setSidebarExpanded] = useState(true);
@@ -244,9 +244,19 @@ export function ChatView({
   const bottomRef = useRef<HTMLDivElement | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
+  const promptHistoryIndexRef = useRef<number | null>(null);
+  const promptDraftRef = useRef("");
 
   const pendingImagesRef = useRef<PendingImage[]>([]);
   pendingImagesRef.current = pendingImages;
+
+  const promptHistory = useMemo(
+    () =>
+      messages
+        .filter((message) => message.role === "user" && message.content.trim().length > 0)
+        .map((message) => message.content),
+    [messages]
+  );
 
 const lastMessage = messages.length > 0 ? messages[messages.length - 1] : null;
   const hasStreamingText = Boolean(
@@ -270,6 +280,8 @@ const activeToolLabel = rawToolLabel ? formatSafeToolBadgeLabel(rawToolLabel) : 
       // earlier reply can never be read out as the answer to this question.
       const assistantId = crypto.randomUUID();
       voice.prepareTurnForSpeech(assistantId);
+      promptHistoryIndexRef.current = null;
+      promptDraftRef.current = "";
       onSend(transcript, undefined, imgs.length > 0 ? imgs : undefined, true, {
         assistantId,
         fromVoice: true,
@@ -333,6 +345,8 @@ const activeToolLabel = rawToolLabel ? formatSafeToolBadgeLabel(rawToolLabel) : 
   // Sync indexed documents and reset pending image thumbnails when switching chats
   useEffect(() => {
     activeThreadIdRef.current = activeThreadId;
+    promptHistoryIndexRef.current = null;
+    promptDraftRef.current = "";
     setPendingImages([]);
     setIndexingStatus(null);
     setIndexedDocs([]);
@@ -677,8 +691,48 @@ const activeToolLabel = rawToolLabel ? formatSafeToolBadgeLabel(rawToolLabel) : 
       imagesToSend.length > 0 ? imagesToSend : undefined,
       voice.ttsEnabled
     );
+    promptHistoryIndexRef.current = null;
+    promptDraftRef.current = "";
     setInput("");
     setPendingImages([]);
+  }
+
+  function navigatePromptHistory(direction: -1 | 1) {
+    if (promptHistory.length === 0) return;
+
+    const currentIndex = promptHistoryIndexRef.current;
+    if (direction === -1) {
+      if (currentIndex === null) {
+        promptDraftRef.current = input;
+        promptHistoryIndexRef.current = promptHistory.length - 1;
+      } else {
+        promptHistoryIndexRef.current = Math.max(0, currentIndex - 1);
+      }
+    } else {
+      if (currentIndex === null) return;
+      if (currentIndex < promptHistory.length - 1) {
+        promptHistoryIndexRef.current = currentIndex + 1;
+      } else {
+        promptHistoryIndexRef.current = null;
+        const draft = promptDraftRef.current;
+        promptDraftRef.current = "";
+        setInput(draft);
+        requestAnimationFrame(() => {
+          const textarea = textareaRef.current;
+          textarea?.setSelectionRange(draft.length, draft.length);
+        });
+        return;
+      }
+    }
+
+    const selectedIndex = promptHistoryIndexRef.current;
+    if (selectedIndex === null) return;
+    const selectedPrompt = promptHistory[selectedIndex];
+    setInput(selectedPrompt);
+    requestAnimationFrame(() => {
+      const textarea = textareaRef.current;
+      textarea?.setSelectionRange(selectedPrompt.length, selectedPrompt.length);
+    });
   }
 
   async function copyReply(id: string, text: string) {
@@ -871,9 +925,33 @@ const activeToolLabel = rawToolLabel ? formatSafeToolBadgeLabel(rawToolLabel) : 
         className="composer-input"
         placeholder="Ask AI anything, paste a screenshot, or drop a PDF/image"
         value={input}
-        onChange={(e) => setInput(e.target.value)}
+        onChange={(e) => {
+          promptHistoryIndexRef.current = null;
+          promptDraftRef.current = "";
+          setInput(e.target.value);
+        }}
         onPaste={(e) => void handleComposerPaste(e)}
         onKeyDown={(e) => {
+          if (
+            (e.key === "ArrowUp" || e.key === "ArrowDown") &&
+            !e.altKey &&
+            !e.ctrlKey &&
+            !e.metaKey &&
+            !e.shiftKey &&
+            e.currentTarget.selectionStart === e.currentTarget.selectionEnd
+          ) {
+            const isUp = e.key === "ArrowUp";
+            const hasMultipleLines = input.includes("\n");
+            const atPromptBoundary = isUp
+              ? !hasMultipleLines || e.currentTarget.selectionStart === 0
+              : !hasMultipleLines ||
+                e.currentTarget.selectionEnd === e.currentTarget.value.length;
+            if (atPromptBoundary && promptHistory.length > 0) {
+              e.preventDefault();
+              navigatePromptHistory(isUp ? -1 : 1);
+              return;
+            }
+          }
           if (e.key === "Enter" && !e.shiftKey) {
             e.preventDefault();
             handleSubmit();
@@ -1514,8 +1592,8 @@ const activeToolLabel = rawToolLabel ? formatSafeToolBadgeLabel(rawToolLabel) : 
       {m.terminalConfirmation && (
         <TerminalConfirmationCard
           confirmation={m.terminalConfirmation}
-          onApprove={approveTerminalConfirmation}
-          onCancel={cancelTerminalConfirmation}
+          onApprove={onApproveTerminalConfirmation}
+          onCancel={onCancelTerminalConfirmation}
         />
       )}
 

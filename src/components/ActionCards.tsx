@@ -235,7 +235,7 @@ export function TerminalConfirmationCard({
             disabled={isRunning}
             onClick={() => void handleApproveClick()}
           >
-            {isRunning ? "Running..." : "Approve & Run"}
+            {isRunning ? "Working..." : "Approve"}
           </button>
           <button
             type="button"

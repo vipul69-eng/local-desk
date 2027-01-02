@@ -173,8 +173,11 @@ static void resolve_target_display_and_front_window(
             NSString *winTitle = entry[(__bridge NSString *)kCGWindowName];
             uint32_t winID = [entry[(__bridge NSString *)kCGWindowNumber] unsignedIntValue];
 
-            // If an external app (e.g. Safari) currently owns macOS focus, lock directly onto its topmost window
-            if (activeExternalPid > 0 && ownerPid == activeExternalPid) {
+            // The focused app's topmost window, but only when it is on the display Quick Bar and
+            // the accessibility reader use (the cursor's), so screenshot and controls match.
+            BOOL onCursorDisplay = CGRectIsEmpty(cursorDisplayBounds) ||
+                                   CGRectIntersectsRect(cursorDisplayBounds, winRect);
+            if (activeExternalPid > 0 && ownerPid == activeExternalPid && onCursorDisplay) {
                 resolvedApp = ownerName;
                 resolvedTitle = winTitle;
                 resolvedWinID = winID;
@@ -212,7 +215,7 @@ static void resolve_target_display_and_front_window(
             resolvedTitle = onCursorTitle;
             resolvedWinID = onCursorWinID;
             chosenDisplay = cursorDisplayID;
-        } else if (anyDisplayApp) {
+        } else if (anyDisplayApp && CGRectIsEmpty(cursorDisplayBounds)) {
             resolvedApp = anyDisplayApp;
             resolvedTitle = anyDisplayTitle;
             resolvedWinID = anyDisplayWinID;
@@ -225,7 +228,8 @@ static void resolve_target_display_and_front_window(
                 count > 0) {
                 chosenDisplay = winDisplay;
             }
-        } else if (activeExternalPid > 0 && workspaceFront.localizedName.length > 0) {
+        } else if (activeExternalPid > 0 && workspaceFront.localizedName.length > 0 &&
+                   CGRectIsEmpty(cursorDisplayBounds)) {
             resolvedApp = workspaceFront.localizedName;
         } else {
             resolvedApp = @"Desktop";

@@ -214,7 +214,14 @@ fn render_markdown_table(block: &[VisualRow]) -> Vec<String> {
         anchors.push(x);
     }
 
-    let col_count = anchors.len().clamp(2, 12);
+    // Cells that looked separate can still share one column anchor; that's not a table.
+    if anchors.len() < 2 {
+        return block
+            .iter()
+            .map(|r| r.cells.iter().map(|c| c.text.as_str()).collect::<Vec<_>>().join(" "))
+            .collect();
+    }
+    let col_count = anchors.len().min(12);
     let anchors = &anchors[..col_count];
 
     let mut md_rows: Vec<String> = Vec::with_capacity(block.len() + 1);
@@ -555,4 +562,25 @@ fn platform_render_pdf_page_jpeg(
     _max_dim: u32,
 ) -> Result<Vec<u8>, String> {
     Err("Native OS PDF page rendering is built in on macOS and Windows.".into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn b(text: &str, x: f32, y: f32, w: f32) -> OcrBox {
+        OcrBox { text: text.into(), x, y, w, h: 0.02 }
+    }
+
+    #[test]
+    fn cells_sharing_one_column_anchor_do_not_panic() {
+        let boxes = vec![
+            b("a", 0.10, 0.10, 0.005),
+            b("b", 0.13, 0.10, 0.05),
+            b("c", 0.10, 0.125, 0.005),
+            b("d", 0.13, 0.125, 0.05),
+        ];
+        let out = reconstruct_layout_markdown(boxes);
+        assert!(out.contains('a') && out.contains('d'));
+    }
 }

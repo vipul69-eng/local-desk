@@ -392,7 +392,6 @@ async fn fetch_model(app: &AppHandle, model: &WhisperModel) -> Result<(), String
 
     let final_path = dir.join(model.file_name);
     let part_path = dir.join(format!("{}.part", model.file_name));
-    let stamp_path = dir.join(format!("{}.verified", model.file_name));
 
     let http = app.state::<crate::AppState>().http.clone();
     let resp = http
@@ -473,7 +472,7 @@ async fn fetch_model(app: &AppHandle, model: &WhisperModel) -> Result<(), String
         .await
         .map_err(|e| format!("Could not finalize the speech model: {e}"))?;
     // Same stamp format `is_file_verified` reads, so the file is not hashed again on every check.
-    let _ = tokio::fs::write(&stamp_path, format!("{}:{}", model.sha256, model.bytes)).await;
+    crate::write_stamp(&dir, &as_model_file(model)).await;
     Ok(())
 }
 

@@ -86,7 +86,21 @@ pub struct RetrievedPassage {
     pub chunk_index: usize,
     pub score: f32,
     pub content: String,
+    /// True when the embedding model was unavailable and only keyword matching was used.
+    pub keyword_only: bool,
 }
+
+/// PDFs have real pages; everything else is split by length, so call those units "sections".
+pub fn location_unit(file_name: &str) -> &'static str {
+    if file_name.to_ascii_lowercase().ends_with(".pdf") {
+        "page"
+    } else {
+        "section"
+    }
+}
+
+const MAX_DOCX_XML_BYTES: u64 = 64 * 1024 * 1024;
+const MAX_DOCX_IMAGE_BYTES: u64 = 15 * 1024 * 1024;
 
 enum EmbedHttpError {
     Transport(String),
@@ -97,31 +111,29 @@ pub type RagCache = RwLock<HashMap<String, ThreadRagIndex>>;
 
 // ---------------- 1. STORAGE PATHS & PERSISTENCE ----------------
 
-fn sanitize_id(raw: &str) -> String {
-    let cleaned: String = raw
-        .chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
-                c
-            } else {
-                '_'
-            }
-        })
-        .collect();
-    if cleaned.is_empty() {
-        "default".into()
-    } else {
-        cleaned
+/// Rejects (rather than rewrites) unsafe ids so two different chats can never share a folder.
+fn validate_rag_thread_id(raw: &str) -> Result<&str, String> {
+    if raw.is_empty()
+        || raw.len() > 80
+        || !raw
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+    {
+        return Err("Invalid conversation identifier.".into());
     }
+    Ok(raw)
 }
 
 fn thread_rag_dir(app: &AppHandle, thread_id: &str) -> Result<PathBuf, String> {
+    let id = validate_rag_thread_id(thread_id)?;
     let base = app
         .path()
         .app_local_data_dir()
         .map_err(|e| format!("Could not resolve app local data directory: {e}"))?;
-    Ok(base.join("rag").join(sanitize_id(thread_id)))
+    Ok(base.join("rag").join(id))
 }
+
+const DAMAGED_INDEX_MESSAGE: &str = "The saved search index for this chat's documents is damaged. Remove the documents and attach them again to rebuild it.";
 
 async fn load_or_init_thread_index(
     app: &AppHandle,
@@ -143,18 +155,27 @@ async fn load_or_init_thread_index(
     let meta_raw = fs::read_to_string(&meta_path)
         .await
         .map_err(|e| format!("Failed reading RAG metadata: {e}"))?;
-    let meta: StoredIndexMeta = serde_json::from_str(&meta_raw)
-        .map_err(|e| format!("Corrupted RAG metadata JSON: {e}"))?;
+    let meta: StoredIndexMeta =
+        serde_json::from_str(&meta_raw).map_err(|_| DAMAGED_INDEX_MESSAGE.to_string())?;
 
-    let vec_bytes = fs::read(&vec_path).await.unwrap_or_default();
+    if meta.chunks.is_empty() {
+        return Ok(ThreadRagIndex {
+            documents: meta.documents,
+            ..ThreadRagIndex::default()
+        });
+    }
+
+    let vec_bytes = fs::read(&vec_path)
+        .await
+        .map_err(|_| DAMAGED_INDEX_MESSAGE.to_string())?;
     let mut vectors = Vec::with_capacity(vec_bytes.len() / 4);
     for chunk in vec_bytes.chunks_exact(4) {
         vectors.push(f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]));
     }
 
     let expected_floats = meta.chunks.len().saturating_mul(meta.embedding_dim);
-    if meta.embedding_dim == 0 || vectors.len() != expected_floats {
-        return Ok(ThreadRagIndex::default());
+    if meta.embedding_dim == 0 || vectors.len() != expected_floats || vec_bytes.len() % 4 != 0 {
+        return Err(DAMAGED_INDEX_MESSAGE.into());
     }
 
     let loaded = ThreadRagIndex {
@@ -194,8 +215,16 @@ async fn persist_thread_index(
         raw_vec.extend_from_slice(&v.to_le_bytes());
     }
 
-    let meta_tmp = dir.join("index.json.tmp");
-    let vec_tmp = dir.join("vectors.f32.tmp");
+    let unique = format!(
+        "{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0)
+    );
+    let meta_tmp = dir.join(format!("index.json.{unique}.tmp"));
+    let vec_tmp = dir.join(format!("vectors.f32.{unique}.tmp"));
     fs::write(&meta_tmp, meta_json)
         .await
         .map_err(|e| format!("Failed writing RAG metadata: {e}"))?;
@@ -492,15 +521,34 @@ pub async fn ingest_bytes(
     hasher.update(&bytes);
     let sha256 = format!("{:x}", hasher.finalize());
 
-    let existing_idx = load_or_init_thread_index(app, &state.rag_cache, thread_id).await?;
-    if let Some(existing) = existing_idx
-        .documents
-        .iter()
-        .find(|d| d.sha256 == sha256)
-        .cloned()
-    {
+    let mut existing_idx = load_or_init_thread_index(app, &state.rag_cache, thread_id).await?;
+    if let Some(pos) = existing_idx.documents.iter().position(|d| d.sha256 == sha256) {
+        // Same bytes: no re-indexing, but cite the name the user attached it under now.
+        let new_name = attachment_file_name(file_name);
+        if existing_idx.documents[pos].file_name != new_name {
+            let doc_id = existing_idx.documents[pos].doc_id.clone();
+            existing_idx.documents[pos].file_name = new_name.clone();
+            for ch in existing_idx.chunks.iter_mut().filter(|c| c.doc_id == doc_id) {
+                ch.file_name = new_name.clone();
+            }
+            persist_thread_index(app, &state.rag_cache, thread_id, &existing_idx).await?;
+        }
+        let existing = existing_idx.documents[pos].clone();
         save_archived_attachment(app, thread_id, &existing, &bytes).await?;
         return Ok(existing);
+    }
+
+    if matches!(
+        Path::new(file_name)
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(str::to_ascii_lowercase)
+            .as_deref(),
+        Some("xlsx" | "xls" | "xlsm" | "numbers" | "pptx" | "ppt" | "key" | "pages" | "doc")
+    ) {
+        return Err(format!(
+            "'{file_name}' can't be read yet. Export it as PDF or CSV (for spreadsheets) and attach that instead."
+        ));
     }
 
     let doc_id = format!("doc_{}", &sha256[..12]);
@@ -521,13 +569,14 @@ pub async fn ingest_bytes(
     let app_for_parse = app.clone();
     let tid_for_parse = thread_id.to_string();
     let name_owned = file_name.to_string();
-    let pages = tokio::task::spawn_blocking(move || {
-        extract_document_pages(
-            &app_for_parse,
-            &tid_for_parse,
-            &name_owned,
-            &bytes,
-        )
+    let (pages, physical_pages) = tokio::task::spawn_blocking(move || {
+        let physical = if name_owned.to_ascii_lowercase().ends_with(".pdf") {
+            crate::ocr::pdf_page_count(&bytes)
+        } else {
+            0
+        };
+        extract_document_pages(&app_for_parse, &tid_for_parse, &name_owned, &bytes)
+            .map(|pages| (pages, physical))
     })
     .await
     .map_err(|e| format!("Document parser worker failed: {e}"))?
@@ -535,11 +584,18 @@ pub async fn ingest_bytes(
         emit_progress(app, thread_id, file_name, "error", 0, 0, Some(err.clone()));
         err
     })?;
+    // Blank PDF pages are dropped from `pages`, so count from real page numbers instead.
+    let page_count = pages
+        .iter()
+        .filter_map(|(p, _)| *p)
+        .max()
+        .unwrap_or(pages.len())
+        .max(physical_pages);
 
     let total_chars: usize = pages.iter().map(|(_, t)| t.chars().count()).sum();
     if total_chars == 0 {
         let err = format!(
-            "No readable text was detected in '{file_name}' after parsing and local OCR."
+            "No readable text was found in '{file_name}', even after text recognition. It may be blank, a photo without text, or password-protected."
         );
         emit_progress(app, thread_id, file_name, "error", 0, 0, Some(err.clone()));
         return Err(err);
@@ -571,6 +627,9 @@ pub async fn ingest_bytes(
             .collect();
 
         let batch_vecs = embed_texts_local(app, state, &inputs).await.map_err(|e| {
+            let e = format!(
+                "'{file_name}' couldn't be indexed because the local search model isn't running. Wait for the model to finish starting, then attach it again. ({e})"
+            );
             emit_progress(
                 app,
                 thread_id,
@@ -611,7 +670,7 @@ pub async fn ingest_bytes(
         doc_id: doc_id.clone(),
         file_name: archived_document.file_name,
         sha256,
-        page_count: pages.len(),
+        page_count,
         chunk_count: total_chunks,
         total_chars,
         added_at: Local::now().format("%Y-%m-%d %H:%M").to_string(),
@@ -694,7 +753,11 @@ fn extract_document_pages(
         "pdf" => extract_pdf_pages_with_ocr(app, thread_id, file_name, bytes),
         "png" | "jpg" | "jpeg" | "webp" | "heic" | "heif" | "tiff" | "tif" | "bmp" => {
             emit_progress(app, thread_id, file_name, "ocr", 0, 1, None);
-            let text = crate::ocr::ocr_image_bytes_to_markdown(bytes).unwrap_or_default();
+            let text = crate::ocr::ocr_image_bytes_to_markdown(bytes).map_err(|_| {
+                format!(
+                    "Text recognition isn't available for '{file_name}' on this computer, so the image couldn't be read."
+                )
+            })?;
             let cleaned = normalize_document_text(&text);
             emit_progress(app, thread_id, file_name, "ocr", 1, 1, None);
             if cleaned.is_empty() {
@@ -942,6 +1005,26 @@ fn is_ocr_line_duplicate(line: &str, existing_text: &str) -> bool {
 }
 
 #[cfg(test)]
+mod rag_safety_tests {
+    use super::{location_unit, validate_rag_thread_id};
+
+    #[test]
+    fn thread_ids_are_rejected_not_rewritten() {
+        assert!(validate_rag_thread_id("a_b").is_ok());
+        assert!(validate_rag_thread_id("a/b").is_err());
+        assert!(validate_rag_thread_id("../x").is_err());
+        assert!(validate_rag_thread_id("").is_err());
+    }
+
+    #[test]
+    fn only_pdfs_have_pages() {
+        assert_eq!(location_unit("Report.PDF"), "page");
+        assert_eq!(location_unit("notes.docx"), "section");
+        assert_eq!(location_unit("data.csv"), "section");
+    }
+}
+
+#[cfg(test)]
 mod pdf_ocr_tests {
     use super::merge_ocr_text;
 
@@ -977,9 +1060,13 @@ fn extract_docx_text(bytes: &[u8]) -> Result<String, String> {
         let mut doc_xml = archive
             .by_name("word/document.xml")
             .map_err(|_| "DOCX is missing word/document.xml".to_string())?;
-        doc_xml
+        (&mut doc_xml)
+            .take(MAX_DOCX_XML_BYTES + 1)
             .read_to_string(&mut xml)
             .map_err(|e| format!("Failed reading DOCX XML stream: {e}"))?;
+    }
+    if xml.len() as u64 > MAX_DOCX_XML_BYTES {
+        return Err("This Word document's text is too large to read (over 64 MB uncompressed).".into());
     }
 
     let mut reader = Reader::from_str(&xml);
@@ -1068,7 +1155,7 @@ fn extract_docx_text_and_images(bytes: &[u8]) -> Result<String, String> {
                         || low.ends_with(".tif")
                         || low.ends_with(".tiff"))
                     && entry.size() >= 8_192
-                    && entry.size() <= 15 * 1024 * 1024
+                    && entry.size() <= MAX_DOCX_IMAGE_BYTES
                 {
                     Some(name)
                 } else {
@@ -1081,7 +1168,11 @@ fn extract_docx_text_and_images(bytes: &[u8]) -> Result<String, String> {
         for media_path in media_names {
             if let Ok(mut entry) = archive.by_name(&media_path) {
                 let mut img_bytes = Vec::new();
-                if entry.read_to_end(&mut img_bytes).is_ok() {
+                if (&mut entry)
+                    .take(MAX_DOCX_IMAGE_BYTES)
+                    .read_to_end(&mut img_bytes)
+                    .is_ok()
+                {
                     if let Ok(ocr_md) = crate::ocr::ocr_image_bytes_to_markdown(&img_bytes) {
                         let clean = ocr_md.trim();
                         if clean.len() >= 15 {
@@ -1555,7 +1646,7 @@ pub async fn search_thread_documents(
     top_k: usize,
 ) -> Result<Vec<RetrievedPassage>, String> {
     let idx = load_or_init_thread_index(app, &state.rag_cache, thread_id).await?;
-    if idx.chunks.is_empty() || idx.embedding_dim == 0 {
+    if idx.chunks.is_empty() {
         return Ok(Vec::new());
     }
 
@@ -1566,14 +1657,14 @@ pub async fn search_thread_documents(
 
     let bounded_q: String = trimmed_q.chars().take(600).collect();
     let prefixed_query = format!("{BGE_QUERY_PREFIX}{bounded_q}");
-    let q_vecs = embed_texts_local(app, state, &[prefixed_query]).await?;
-    let Some(q_vec) = q_vecs.first() else {
-        return Ok(Vec::new());
+    // If the embedding model is down, fall back to keyword matching instead of returning nothing.
+    let q_vec: Option<Vec<f32>> = match embed_texts_local(app, state, &[prefixed_query]).await {
+        Ok(mut v) if !v.is_empty() && idx.embedding_dim > 0 && v[0].len() == idx.embedding_dim => {
+            Some(v.swap_remove(0))
+        }
+        _ => None,
     };
-
-    if q_vec.len() != idx.embedding_dim {
-        return Err("Query vector dimension did not match stored thread index.".into());
-    }
+    let keyword_only = q_vec.is_none();
 
     let query_terms = tokenize_terms(&bounded_q);
     let total_n = idx.chunks.len().max(1) as f32;
@@ -1604,16 +1695,24 @@ pub async fn search_thread_documents(
             }
         }
 
-        let start = i * dim;
-        let end = start + dim;
-        if end > idx.vectors.len() {
-            break;
-        }
-
-        let dense_sim = dot_product(q_vec, &idx.vectors[start..end]);
         let lexical_sim =
             compute_idf_lexical_score(&lower_chunks[i], &term_idfs, total_idf, &lower_phrase);
-        let hybrid_score = 0.76 * dense_sim + 0.24 * lexical_sim;
+        let hybrid_score = match &q_vec {
+            Some(q) => {
+                let start = i * dim;
+                let end = start + dim;
+                if end > idx.vectors.len() {
+                    break;
+                }
+                0.76 * dot_product(q, &idx.vectors[start..end]) + 0.24 * lexical_sim
+            }
+            None => {
+                if lexical_sim <= 0.0 {
+                    continue;
+                }
+                lexical_sim
+            }
+        };
 
         scored.push((hybrid_score, i));
     }
@@ -1672,6 +1771,7 @@ pub async fn search_thread_documents(
             chunk_index: ch.chunk_index,
             score,
             content: ch.content.clone(),
+            keyword_only,
         });
     }
 
@@ -1745,6 +1845,7 @@ pub async fn read_document_pages(
 
         pages_out.push(json!({
             "page_number": page_no,
+            "unit": location_unit(&doc.file_name),
             "content": merged
         }));
     }

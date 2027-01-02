@@ -1,4 +1,5 @@
 use serde::Serialize;
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
@@ -212,6 +213,12 @@ fn current_stt_language() -> String {
 /// Call whenever the microphone is switched off. Drops results still in flight and unloads the
 /// Whisper engine if voice stays off for a while.
 fn note_listening_stopped() {
+    // A half-heard utterance doesn't carry its window over to the next listening session.
+    let _ = system_utterance_window(true);
+    utterance_windows()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .clear();
     if !STT_ACTIVE.swap(false, Ordering::SeqCst) {
         return;
     }
@@ -224,11 +231,46 @@ fn note_listening_stopped() {
     });
 }
 
+/// The window that owned the microphone when each Whisper utterance began. A transcript goes
+/// there even if another window takes voice over while it is still being transcribed.
+fn utterance_windows() -> &'static Mutex<HashMap<u64, String>> {
+    static MAP: OnceLock<Mutex<HashMap<u64, String>>> = OnceLock::new();
+    MAP.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Records (first call) or returns the window an utterance belongs to. `finished` forgets it.
+fn utterance_window(utterance_id: u64, finished: bool) -> String {
+    let mut map = utterance_windows()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let window = map
+        .entry(utterance_id)
+        .or_insert_with(active_stt_window)
+        .clone();
+    if finished {
+        map.remove(&utterance_id);
+        // Utterances whose final never came (listening stopped) are not kept forever.
+        map.retain(|id, _| *id > utterance_id.saturating_sub(32));
+    }
+    window
+}
+
+/// Same for the system recognizer, which reports one utterance at a time.
+fn system_utterance_window(finished: bool) -> String {
+    static CURRENT: Mutex<Option<String>> = Mutex::new(None);
+    let mut slot = CURRENT.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    let window = slot.get_or_insert_with(active_stt_window).clone();
+    if finished {
+        *slot = None;
+    }
+    window
+}
+
 fn emit_whisper_transcript(app: &AppHandle, audio: &CapturedAudio, text: String) {
     let _ = app.emit(
         "voice-transcript",
         VoiceTranscriptPayload {
-            window_label: active_stt_window(),
+            window_label: utterance_window(audio.utterance_id, audio.is_final),
             text,
             is_final: audio.is_final,
             engine: "whisper".into(),
@@ -254,6 +296,8 @@ pub(crate) fn submit_captured_audio(audio: CapturedAudio) {
 
     if audio.is_final {
         LAST_FINAL_UTTERANCE.fetch_max(audio.utterance_id, Ordering::SeqCst);
+        // Pin the window now, before transcription, in case voice moves meanwhile.
+        let _ = utterance_window(audio.utterance_id, false);
         tauri::async_runtime::spawn(async move {
             transcribe_final(app, audio, listen_gen).await;
         });
@@ -261,8 +305,10 @@ pub(crate) fn submit_captured_audio(audio: CapturedAudio) {
     }
 
     if PARTIAL_BUSY.swap(true, Ordering::SeqCst) {
+        let _ = utterance_window(audio.utterance_id, false);
         return;
     }
+    let _ = utterance_window(audio.utterance_id, false);
     tauri::async_runtime::spawn(async move {
         let _slot = PartialSlotGuard;
         transcribe_partial(app, audio, listen_gen).await;
@@ -461,6 +507,32 @@ fn looks_like_inline_shell_command(span: &str) -> bool {
     )
 }
 
+/// Words that should not be read out as written: email addresses and long digit runs (IDs, card
+/// or phone numbers) point to the chat instead. Keeps trailing punctuation.
+fn speakable_replacement(word: &str) -> Option<String> {
+    let core = word.trim_matches(|c: char| matches!(c, '(' | ')' | '"' | '\'' | ',' | '.' | ';' | ':' | '!' | '?' | '<' | '>'));
+    if core.is_empty() {
+        return None;
+    }
+    let tail: String = word
+        .chars()
+        .rev()
+        .take_while(|c| matches!(c, '.' | ',' | ';' | ':' | '!' | '?'))
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .collect();
+    if let Some((user, domain)) = core.split_once('@') {
+        if !user.is_empty() && domain.contains('.') && !domain.starts_with('.') {
+            return Some(format!("the email address in chat{tail}"));
+        }
+    }
+    if core.len() >= 9 && core.chars().all(|c| c.is_ascii_digit()) {
+        return Some(format!("the number shown in chat{tail}"));
+    }
+    None
+}
+
 fn collapse_filesystem_token(word: &str) -> Option<String> {
     let trimmed_start = word.trim_start_matches(['(', '"', '\'']);
     let prefix_len = word.len() - trimmed_start.len();
@@ -484,8 +556,10 @@ fn collapse_filesystem_token(word: &str) -> Option<String> {
         && bytes[1] == b':'
         && bytes[2] == b'\\'
         && core.matches('\\').count() >= 2;
+    // `\\server\share\file`
+    let is_unc_path = core.starts_with("\\\\") && core.matches('\\').count() >= 4;
 
-    if !is_unix_path && !is_win_path {
+    if !is_unix_path && !is_win_path && !is_unc_path {
         return None;
     }
 
@@ -612,9 +686,18 @@ pub fn sanitize_text_for_speech(raw: &str) -> String {
     }
 
     let mut cleaned_lines = Vec::new();
+    let mut table_mentioned = false;
     for line in link_cleaned.lines() {
         let trimmed = line.trim();
         if trimmed.is_empty() || is_raw_cli_dump_line(trimmed) {
+            continue;
+        }
+        // A Markdown table row: read once as a pointer to the chat, never cell by cell.
+        if trimmed.starts_with('|') && trimmed.ends_with('|') && trimmed.matches('|').count() >= 3 {
+            if !table_mentioned {
+                cleaned_lines.push("See the table in chat".to_string());
+                table_mentioned = true;
+            }
             continue;
         }
         if trimmed
@@ -637,6 +720,10 @@ pub fn sanitize_text_for_speech(raw: &str) -> String {
         let mut spoken_tokens: Vec<String> = Vec::new();
         for raw_word in stripped_bullet.split_whitespace() {
             if raw_word.starts_with("http://") || raw_word.starts_with("https://") {
+                continue;
+            }
+            if let Some(spoken) = speakable_replacement(raw_word) {
+                spoken_tokens.push(spoken);
                 continue;
             }
             let path_shortened =
@@ -874,14 +961,14 @@ mod macos_impl {
 
         match event_type {
             1 => {
-                let win = active_stt_window();
+                let win = super::system_utterance_window(false);
                 let _ = app.emit(
                     "voice-transcript",
                     VoiceTranscriptPayload::from_system(win, text, false),
                 );
             }
             2 => {
-                let win = active_stt_window();
+                let win = super::system_utterance_window(true);
                 let _ = app.emit(
                     "voice-transcript",
                     VoiceTranscriptPayload::from_system(win, text, true),
@@ -1200,6 +1287,40 @@ fn platform_stop_speaking(_for_barge_in: bool, _epoch: u64) {}
 #[cfg(test)]
 mod tests {
     use super::sanitize_text_for_speech;
+
+    #[test]
+    fn utterance_stays_with_the_window_it_started_in() {
+        let set_owner = |w: &str| super::routing_lock().lock().unwrap().stt_window = w.into();
+        set_owner("main");
+        let id = 9_000_001;
+        assert_eq!(super::utterance_window(id, false), "main");
+        set_owner("quick-bar");
+        assert_eq!(super::utterance_window(id, false), "main");
+        assert_eq!(super::utterance_window(id, true), "main");
+        // A new utterance goes to the new owner.
+        assert_eq!(super::utterance_window(id + 1, true), "quick-bar");
+        set_owner("main");
+    }
+
+    #[test]
+    fn speech_points_to_chat_for_emails_numbers_tables_and_network_paths() {
+        let spoken = sanitize_text_for_speech(
+            "Mail ann.lee@example.com, ref 123456789012.\n| Name | Size |\n|---|---|\n| a | 1 |\nOpen \\\\server\\share\\team\\plan.docx",
+        );
+        assert!(!spoken.contains('@'), "{spoken}");
+        assert!(spoken.contains("email address in chat"), "{spoken}");
+        assert!(!spoken.contains("123456789"), "{spoken}");
+        assert_eq!(spoken.matches("See the table in chat").count(), 1, "{spoken}");
+        assert!(!spoken.contains("Size"), "{spoken}");
+        assert!(spoken.contains("plan.docx") && !spoken.contains("server"), "{spoken}");
+        assert!(sanitize_text_for_speech("It costs 1,250 dollars").contains("1,250"));
+    }
+
+    #[test]
+    fn unclosed_code_fence_is_never_read_out() {
+        let spoken = sanitize_text_for_speech("Run this:\n```bash\nrm -rf ~/tmp");
+        assert!(!spoken.contains("rm"), "{spoken}");
+    }
 
     #[test]
     fn strips_markdown_citations_and_code_blocks_for_clean_tts() {

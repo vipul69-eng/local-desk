@@ -576,22 +576,44 @@ export function useLocalAi() {
           const p = e.payload;
           if (p.threadId !== activeThreadMetaRef.current.id) return;
 
-          updateMessages((prev) =>
-            prev.map((m) => {
-              if (m.id === p.requestId) {
-                return {
-                  ...m,
-                  terminalConfirmation: {
-                    confirmationId: p.confirmationId,
-                    threadId: p.threadId,
-                    command: p.command,
-                    workingDir: p.workingDir,
-                    displayWorkingDir: p.displayWorkingDir,
-                    reason: p.reason,
-                    expiresAtMs: p.expiresAtMs,
-                    status: "pending",
-                  },
-                };
+        updateMessages((prev) => {
+            const cardState = {
+              confirmationId: p.confirmationId,
+              threadId: p.threadId,
+              command: p.command,
+              workingDir: p.workingDir,
+              displayWorkingDir: p.displayWorkingDir,
+              reason: p.reason,
+              expiresAtMs: p.expiresAtMs,
+              status: "pending" as const,
+            };
+
+            let targetId = prev.some((m) => m.id === p.requestId) ? p.requestId : null;
+            if (!targetId) {
+              for (let i = prev.length - 1; i >= 0; i -= 1) {
+                if (prev[i].role === "assistant") {
+                  targetId = prev[i].id;
+                  break;
+                }
+              }
+            }
+
+            if (!targetId) {
+              return [
+                ...prev,
+                {
+                  id: p.requestId,
+                  role: "assistant",
+                  content: "",
+                  terminalConfirmation: cardState,
+                  createdAt: Date.now(),
+                },
+              ];
+            }
+
+            return prev.map((m) => {
+              if (m.id === targetId) {
+                return { ...m, terminalConfirmation: cardState };
               }
               if (m.terminalConfirmation?.status === "pending") {
                 return {
@@ -603,8 +625,8 @@ export function useLocalAi() {
                 };
               }
               return m;
-            })
-          );
+            });
+          });
         }
       );
       if (disposed) {

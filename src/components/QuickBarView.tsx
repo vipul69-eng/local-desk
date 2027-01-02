@@ -595,7 +595,15 @@ export function QuickBarView() {
       ? lastMsg.toolSteps?.find((s) => s.status === "running")?.label ?? null
       : null;
   const activeToolLabel = rawToolLabel ? formatSafeToolBadgeLabel(rawToolLabel) : null;
-
+  const activeVoiceConfirmation =
+      [...messages]
+        .reverse()
+        .find(
+          (m) =>
+            m.terminalConfirmation &&
+            (m.terminalConfirmation.status === "pending" ||
+              m.terminalConfirmation.status === "running")
+        )?.terminalConfirmation ?? null;
   
 
   const voice = useLocalVoice({
@@ -798,7 +806,7 @@ export function QuickBarView() {
       ...prev.map((m) =>
         m.terminalConfirmation?.confirmationId === confirmationId
           ? {
-              ...m,
+              ...m, 
               terminalConfirmation: {
                 ...m.terminalConfirmation,
                 status: "cancelled" as const,
@@ -857,8 +865,12 @@ export function QuickBarView() {
     let targetWidth = QUICK_WIDTH;
     let targetHeight = 124;
     if (voice.isCallActive) {
-      targetWidth = optionsOpen ? VOICE_OPTIONS_WIDTH : VOICE_PANEL_WIDTH;
-      targetHeight = VOICE_PANEL_HEIGHT;
+      targetWidth = optionsOpen
+        ? VOICE_OPTIONS_WIDTH
+        : activeVoiceConfirmation
+          ? 440
+          : VOICE_PANEL_WIDTH;
+      targetHeight = activeVoiceConfirmation ? VOICE_PANEL_HEIGHT + 185 : VOICE_PANEL_HEIGHT;
     } else {
       if (optionsOpen) targetHeight += 320;
       if (hasConversation) {
@@ -1785,6 +1797,14 @@ const unConfirmReq = await listen<TerminalConfirmationPayload>(
             </div>
             {voice.phase === "listening" && voice.liveTranscript.trim() && (
               <p className="quickbar-voice-transcript">{voice.liveTranscript}</p>
+            )}
+            {activeVoiceConfirmation && (
+              <TerminalConfirmationCard
+                compact
+                confirmation={activeVoiceConfirmation}
+                onApprove={handleApproveConfirm}
+                onCancel={handleCancelConfirm}
+              />
             )}
             <div className="quickbar-voice-controls">
               <button

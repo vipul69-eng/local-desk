@@ -87,8 +87,8 @@ function MainWindowApp() {
       onDismissTimer={ai.dismissTimer}
       onReportError={ai.reportClientError}
       onDismissError={ai.dismissError}
-      cancelTerminalConfirmation={ai.cancelTerminalConfirmation}
-      approveTerminalConfirmation={ai.approveTerminalConfirmation}
+      onCancelTerminalConfirmation={ai.cancelTerminalConfirmation}
+      onApproveTerminalConfirmation={ai.approveTerminalConfirmation}
     />
   );
 }

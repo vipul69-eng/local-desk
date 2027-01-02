@@ -45,7 +45,7 @@ A failed action such as opening a browser must produce a brief, human-friendly e
 Review supported document and image formats, attachment discovery, parsing, OCR, indexing, local semantic and keyword retrieval, page and chunk reading, visual PDF inspection, citations, and attachment removal or refresh.
 Consider improvements to indexing progress, duplicate/stale index handling, retrieval relevance, citation accuracy, OCR/table quality, and clear explanations when a document cannot be read. Ensure answers distinguish source content from interpretation.
 
-### 8. Web search — including Tavily
+### 8. Web search — use Tavily and remove others
 Review the `web_search` tool, provider selection, result extraction, time filters, webpage reading, citations, failure handling, and privacy boundaries.
 
 Verify the actual provider in code before describing it. The source inspected so far appears to use optional SearXNG and DuckDuckGo/Brave fallbacks; do not claim Tavily is already integrated unless the implementation proves that.
